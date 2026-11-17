@@ -1,0 +1,959 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A5 · Evaluation: thresholds, costs and fairness — I2DS exam prep</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-page="a5b">
+<main class="page">
+
+<header class="page-head">
+  <p class="eyebrow">Auditory exercise 5 · part II</p>
+  <h1>Evaluation: thresholds, costs and fairness</h1>
+  <p class="lede">A classifier outputs a probability; a <em>decision</em> needs a threshold, and the right threshold depends on what each error costs. This half of Exercise 5 walks through the German credit data: error costs, threshold curves (ROC, precision-recall), calibration, the cost-optimal threshold, class imbalance, fairness across groups, and Cohen's kappa. Part I (the tumour data, the four classifiers, cross-validation, pipelines and tuning) is on <a href="a5a.html">the previous page</a>.</p>
+</header>
+
+<div class="callout key">
+  <strong class="callout-title">What you must know for the exam</strong>
+  <ul>
+    <li>Build the credit pipeline, read its confusion matrix and compute accuracy, precision, recall, specificity, balanced accuracy, F1 and the <strong>cost per applicant</strong> from the cost matrix (FN costs 5, FP costs 1).</li>
+    <li>Use <code>predict_proba(...)[:, 1]</code>, move the threshold and say what happens to precision, recall and the false positive rate; read <code>roc_curve</code>, <code>precision_recall_curve</code>, <code>roc_auc_score</code>, <code>average_precision_score</code>.</li>
+    <li>Explain calibration, compute a Brier score, and say when <code>CalibratedClassifierCV</code> (sigmoid or isotonic) helps and what it does to the AUC.</li>
+    <li>Derive \( t^* = C_{FP}/(C_{FP}+C_{FN}) = 1/6 \), choose a threshold on out-of-fold probabilities (never on the test set), and use <code>TunedThresholdClassifierCV</code>.</li>
+    <li>Handle imbalance correctly (class weights, resampling inside the training folds only) and pick metrics that are not fooled by it.</li>
+    <li>Compare groups with selection rate, TPR, FPR and precision; name demographic parity, equalized odds and predictive parity; explain leakage, covariate shift and concept drift; compute Cohen's \( \kappa \) by hand.</li>
+  </ul>
+</div>
+
+<section id="s1">
+  <h2>The credit data and its costs</h2>
+  <p>The second half of the exercise leaves the tumour data and evaluates classifiers on <code>data/german-credit.csv</code> <a class="sref" data-p="51-53"></a>. It has 1,000 loan applicants described by 20 columns (status of the checking account, loan duration and amount, savings, employment, age, housing, ...) and a target <code>risk</code> that is <code>good</code> or <code>bad</code>. The case we must <em>detect</em> is the bad customer, who will not repay, so <strong>bad is the positive class 1</strong>. The documentation of the data states how much each mistake costs:</p>
+
+  <table class="tbl num">
+    <thead><tr><th></th><th>predicted good (approve), 0</th><th>predicted bad (refuse), 1</th></tr></thead>
+    <tbody>
+      <tr><th>actually good, 0</th><td class="good">TN: cost 0</td><td class="bad">FP: cost 1 (a good customer refused)</td></tr>
+      <tr><th>actually bad, 1</th><td class="bad">FN: cost 5 (a bad customer approved)</td><td class="good">TP: cost 0</td></tr>
+    </tbody>
+  </table>
+  <p>The costs are <strong>asymmetric</strong>: a bad customer who is approved is five times worse than a good one who is refused. Everything in this half of the exercise follows from that one fact: accuracy treats both errors alike and is therefore the wrong yardstick, and the default threshold 0.5 is the wrong decision rule.</p>
+
+  <div class="formula">
+    \[ \text{cost per applicant} = \frac{C_{FN}\cdot FN + C_{FP}\cdot FP}{n} = \frac{5\,FN + 1\,FP}{n} \]
+    <span class="cap">Right answers (TN, TP) cost nothing. "Total cost" is the numerator; "average cost" divides by the number of applicants.</span>
+  </div>
+
+  <h3>Load, split, prepare</h3>
+  <pre class="code" data-title="Section 10: data, target, split"><code>credit = pd.read_csv(DATA / "german-credit.csv")
+X_credit = credit.drop(columns="risk")
+y_credit = (credit["risk"] == "bad").astype(int)
+X_credit_fit, X_credit_test, y_credit_fit, y_credit_test = train_test_split(
+    X_credit, y_credit, test_size=0.25, stratify=y_credit, random_state=SEED)
+credit.shape, round(y_credit.mean(), 3), len(X_credit_fit), len(X_credit_test)</code></pre>
+  <pre class="output">((1000, 21), np.float64(0.3), 750, 250)</pre>
+  <ol class="steps">
+    <li><code>drop(columns="risk")</code> keeps the 20 predictors; the target is removed from <code>X</code>.</li>
+    <li><code>(credit["risk"] == "bad").astype(int)</code> turns the label into 0/1 with <strong>bad = 1</strong>. The mean of a 0/1 column is the share of ones, so <code>y_credit.mean()</code> is the <strong>prevalence</strong> of the positive class: 0.3 (300 bad, 700 good). That is a mild imbalance.</li>
+    <li><code>stratify=y_credit</code> keeps 30 % bad in both parts: 750 rows to fit (225 bad), 250 to test (75 bad). The test set is touched once, at the end.</li>
+  </ol>
+
+  <p>The columns are of two kinds, so the preparation is a <code>ColumnTransformer</code> (the pipeline idea of <a href="a5a.html">part I</a>): text columns are one-hot encoded, numbers are standardized, and the logistic regression sits behind it in one <code>Pipeline</code>, so every fold refits the preparation on its own training rows.</p>
+  <pre class="code" data-title="the mixed-type pipeline"><code>credit_labels  = list(X_credit.select_dtypes(exclude="number").columns)   # 13 text columns
+credit_numbers = list(X_credit.select_dtypes(include="number").columns)   # 7 numeric columns
+credit_preparation = ColumnTransformer([
+    ("labels",  OneHotEncoder(handle_unknown="ignore"), credit_labels),
+    ("numbers", StandardScaler(), credit_numbers),
+])
+credit_model = make_pipeline(credit_preparation, LogisticRegression(max_iter=1000))
+credit_model.fit(X_credit_fit, y_credit_fit)
+credit_predictions = credit_model.predict(X_credit_test)
+confusion_matrix(y_credit_test, credit_predictions)</code></pre>
+  <pre class="output">array([[147,  28],
+       [ 37,  38]])</pre>
+  <ul>
+    <li><code>select_dtypes(exclude="number")</code> picks the label columns without typing 13 names; <code>include="number"</code> picks the numeric ones. Note <code>installment_rate</code>, <code>residence_since</code>, <code>existing_credits</code> are stored as numbers and are scaled as such.</li>
+    <li><code>handle_unknown="ignore"</code>: a category that appears only in the test fold becomes an all-zero row instead of an error.</li>
+    <li><code>max_iter=1000</code> only gives the solver enough steps to converge.</li>
+    <li><code>confusion_matrix(y_true, y_pred)</code> has <strong>actual classes in the rows</strong>, predicted in the columns, class 0 first: <code>[[TN, FP], [FN, TP]]</code>. So TN = 147, FP = 28, FN = 37, TP = 38.</li>
+  </ul>
+
+  <div class="callout exam"><strong class="callout-title">Exam trap: reading the matrix</strong><p>The second row is the <em>bad</em> customers: 37 + 38 = 75 of them. The 37 in the bottom-left are bad customers the model <strong>approved</strong> (false negatives), the expensive error. The 28 in the top-right are good customers it refused. <code>.ravel()</code> returns <code>tn, fp, fn, tp</code> in that order.</p></div>
+
+  <h3>All the rates of one matrix</h3>
+  <pre class="code" data-title="metrics of the default model on the 250 test applicants"><code>tn, fp, fn, tp = confusion_matrix(y_credit_test, credit_predictions).ravel()
+pd.Series({"accuracy": accuracy_score(y_credit_test, credit_predictions),
+           "precision": precision_score(y_credit_test, credit_predictions),
+           "recall": recall_score(y_credit_test, credit_predictions),
+           "specificity": tn / (tn + fp),
+           "balanced accuracy": balanced_accuracy_score(y_credit_test, credit_predictions),
+           "F1": f1_score(y_credit_test, credit_predictions),
+           "cost per applicant": (5 * fn + fp) / len(y_credit_test)}).round(3)</code></pre>
+  <pre class="output">accuracy              0.740
+precision             0.576
+recall                0.507
+specificity           0.840
+balanced accuracy     0.673
+F1                    0.539
+cost per applicant    0.852
+dtype: float64</pre>
+
+  <table class="tbl compact num">
+    <thead><tr><th>Metric</th><th>Formula</th><th>With TN=147, FP=28, FN=37, TP=38</th><th>Reads as</th></tr></thead>
+    <tbody>
+      <tr><th>accuracy</th><td>\( (TP+TN)/n \)</td><td>185/250 = 0.740</td><td>share of correct decisions</td></tr>
+      <tr><th>precision</th><td>\( TP/(TP+FP) \)</td><td>38/66 = 0.576</td><td>of those refused, share truly bad</td></tr>
+      <tr><th>recall = TPR</th><td>\( TP/(TP+FN) \)</td><td>38/75 = 0.507</td><td>share of bad customers caught</td></tr>
+      <tr><th>specificity = TNR</th><td>\( TN/(TN+FP) \)</td><td>147/175 = 0.840</td><td>share of good customers approved</td></tr>
+      <tr><th>FPR</th><td>\( FP/(FP+TN) = 1-\text{spec.} \)</td><td>28/175 = 0.160</td><td>share of good customers refused</td></tr>
+      <tr><th>balanced accuracy</th><td>\( (\text{recall}+\text{spec.})/2 \)</td><td>(0.507+0.840)/2 = 0.673</td><td>a constant prediction scores 0.5</td></tr>
+      <tr><th>F1</th><td>\( 2PR/(P+R) \)</td><td>0.539</td><td>harmonic mean of precision and recall</td></tr>
+      <tr><th>cost per applicant</th><td>\( (5FN+FP)/n \)</td><td>(185+28)/250 = 0.852</td><td>average money lost per applicant</td></tr>
+    </tbody>
+  </table>
+  <p>The total cost is \( 5\cdot 37 + 1\cdot 28 = 213 \), the average \( 213/250 = 0.852 \). Is that good? Compare with two constant decisions <a class="sref" data-p="56"></a>. <em>Refuse everyone</em> has no false negatives and 175 false positives: \( 175/250 = 0.7 \), which is the share of good applicants, <code>(y_credit_test == 0).mean()</code>. <em>Approve everyone</em> misses all 75 bad customers: \( 5\cdot 75/250 = 1.5 \). So the fitted model (0.852) is <strong>worse than refusing everybody</strong> (0.7), even though its accuracy of 0.74 looks respectable.</p>
+
+  <div class="callout key"><strong class="callout-title">Where the fault lies</strong><p>Not in the probabilities, but in the <em>decision rule</em>. <code>predict</code> flags a customer only when \( P(\text{bad}) \ge 0.5 \). With costs 5 against 1, a customer who is only 20 % likely to be bad already deserves a refusal. Sections 3 to 5 find the better rule.</p></div>
+
+  <div class="callout warn"><strong class="callout-title">Common mistakes</strong><p>(1) Reading the matrix transposed. (2) Calling the good customer the positive class: then recall and precision would describe the wrong group. (3) Reporting accuracy for a cost problem. (4) Using the test set to choose anything (it is used once, at the end).</p></div>
+
+  <details class="reveal task">
+    <summary>Exam-style task: a confusion matrix <code>[[90, 10], [8, 12]]</code> (actual rows, class 1 = bad). Costs: FN 5, FP 1. Compute the accuracy, recall, specificity and the cost per applicant, and compare with refusing everyone.</summary>
+    <p>TN = 90, FP = 10, FN = 8, TP = 12, n = 120. Accuracy = 102/120 = 0.85. Recall = 12/20 = 0.60. Specificity = 90/100 = 0.90. Cost = (5·8 + 10)/120 = 50/120 = 0.417. Refusing everyone: FP = 100, cost 100/120 = 0.833; approving everyone: 5·20/120 = 0.833. The model is about twice as good as either constant rule.</p>
+  </details>
+
+  <div class="quiz" data-section="s1"></div>
+</section>
+
+<section id="s2">
+  <h2>Thresholds: from probability to decision</h2>
+  <p>A logistic regression (or any model with <code>predict_proba</code>) really outputs \( P(\text{bad}\mid x) \). A <strong>threshold</strong> \( t \) turns it into a decision: flag (refuse) when \( P(\text{bad}) \ge t \) <a class="sref" data-p="57-58"></a>. <code>predict</code> is the special case \( t = 0.5 \). <code>predict_proba(X)</code> returns two columns, class 0 and class 1; the probability of the positive class is column 1, hence <code>[:, 1]</code>.</p>
+
+  <h3>Choose without the test set: out-of-fold probabilities</h3>
+  <p>To pick a threshold we need a probability for every training customer that did not come from a model that saw that customer. <code>cross_val_predict(..., method="predict_proba")</code> does that: each fold is predicted by a model fitted on the other four folds. These are the <strong>out-of-fold</strong> (OOF) probabilities.</p>
+  <pre class="code" data-title="Section 11: a table of thresholds"><code>out_of_fold = cross_val_predict(credit_model, X_credit_fit, y_credit_fit, cv=strata,
+                                method="predict_proba")[:, 1]
+thresholds = np.arange(0.1, 0.91, 0.2)
+good = (y_credit_fit == 0).to_numpy()
+pd.DataFrame({t: {"precision": precision_score(y_credit_fit, out_of_fold &gt;= t, zero_division=0),
+                  "recall": recall_score(y_credit_fit, out_of_fold &gt;= t),
+                  "false positive rate": (out_of_fold[good] &gt;= t).mean(),
+                  "F1": f1_score(y_credit_fit, out_of_fold &gt;= t)} for t in thresholds.round(1)}).round(3)</code></pre>
+  <pre class="output">                       0.1    0.3    0.5    0.7    0.9
+precision            0.383  0.506  0.601  0.653  0.800
+recall               0.916  0.707  0.476  0.218  0.053
+false positive rate  0.632  0.295  0.135  0.050  0.006
+F1                   0.540  0.590  0.531  0.327  0.100</code></pre>
+  <ul>
+    <li><code>strata</code> is the <code>StratifiedKFold(5, shuffle=True, random_state=SEED)</code> of part I; <code>[:, 1]</code> keeps the positive-class column, a 750-vector.</li>
+    <li><code>out_of_fold &gt;= t</code> is a Boolean vector, "flagged"; metric functions accept it as predictions (True = 1).</li>
+    <li><code>good</code> marks the good customers; flagging one of them is a false positive, so <code>(out_of_fold[good] &gt;= t).mean()</code> is \( FP/(FP+TN) \), the false positive rate. There is no sklearn function for it in this cell, hence the manual line.</li>
+    <li><code>zero_division=0</code>: at a very high threshold nobody is flagged, \( TP+FP = 0 \), and precision would be 0/0.</li>
+    <li>The dictionary-of-dictionaries becomes a DataFrame whose columns are the thresholds. <strong>Read it column by column</strong>: each column is one decision rule.</li>
+  </ul>
+
+  <div class="callout example"><strong class="callout-title">Interpretation</strong><p>At 0.5 the model finds 47.6 % of the bad customers and wrongly flags 13.5 % of the good ones. At 0.1 it finds 91.6 % of the bad ones but flags 63.2 % of the good ones. As \( t \) falls: recall and FPR rise together (always, they are both \( P(\text{score}\ge t) \) for different groups), precision usually falls (more false alarms), F1 peaks in the middle (0.590 at 0.3).</p></div>
+
+  <h3>The picture: a threshold is a vertical line</h3>
+  <p>Draw the OOF probabilities of the good and of the bad customers as two histograms. The good customers pile up near 0, the bad ones are spread out towards 1, but the two clouds <strong>overlap</strong>, so no vertical line separates them perfectly <a class="sref" data-p="59"></a>. Every customer to the right of the line is flagged. The notebook draws two lines: 0.5 (dashed) and 1/6 (dotted), the cost-optimal threshold of section 5. Slide 59 and the explorer below show the same idea; in the explorer the two score distributions are idealized normal curves so that you can change how well they separate.</p>
+
+  <div class="callout warn"><strong class="callout-title">Pitfall: precision is not monotone</strong><p>Precision <em>usually</em> falls as the threshold falls, but it can wobble (see the PR curve's sawtooth). Recall and FPR, in contrast, never decrease when the threshold is lowered. Precision also depends on the prevalence; recall and FPR do not.</p></div>
+
+  <div class="quiz" data-section="s2"></div>
+</section>
+
+<section id="s3">
+  <h2>ROC and precision-recall curves</h2>
+  <p>A table shows five thresholds; a curve shows <strong>all</strong> of them at once <a class="sref" data-p="60"></a>. Sweep \( t \) from high to low and plot a point per threshold:</p>
+  <table class="tbl compact">
+    <thead><tr><th>Curve</th><th>x-axis</th><th>y-axis</th><th>Summary</th><th>Random ranking</th></tr></thead>
+    <tbody>
+      <tr><th>ROC</th><td>FPR \( = FP/(FP+TN) \)</td><td>TPR = recall \( = TP/(TP+FN) \)</td><td><strong>ROC AUC</strong>: chance that a random positive outranks a random negative</td><td>the diagonal, AUC 0.5</td></tr>
+      <tr><th>Precision-recall</th><td>recall</td><td>precision</td><td><strong>average precision</strong> (AP)</td><td>a horizontal line at the prevalence (0.3 here)</td></tr>
+    </tbody>
+  </table>
+
+  <pre class="code" data-title="the two curves of the credit model (out-of-fold scores)"><code>fpr, tpr, _ = roc_curve(y_credit_fit, out_of_fold)
+precision_curve, recall_curve, _ = precision_recall_curve(y_credit_fit, out_of_fold)
+fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+axes[0].plot(fpr, tpr, color=PALETTE[0])
+axes[0].plot([0, 1], [0, 1], color=GRID, linestyle="--")          # random ranking
+axes[0].set(xlabel="False positive rate", ylabel="True positive rate (recall)",
+            title=f"ROC curve, AUC {roc_auc_score(y_credit_fit, out_of_fold):.3f}")
+axes[1].plot(recall_curve, precision_curve, color=PALETTE[1])
+axes[1].axhline(y_credit_fit.mean(), color=GRID, linestyle="--")   # baseline = prevalence
+axes[1].set(xlabel="Recall", ylabel="Precision",
+            title=f"Precision-recall curve, AP {average_precision_score(y_credit_fit, out_of_fold):.3f}")</code></pre>
+  <pre class="output">ROC curve, AUC 0.775        Precision-recall curve, AP 0.582</pre>
+  <p>(The notebook draws the figure on slide 61; the titles carry the two numbers: <strong>AUC 0.775</strong> and <strong>AP 0.582</strong>, both computed from the 750 out-of-fold scores.)</p>
+
+  <h3>The API you must know</h3>
+  <table class="tbl compact">
+    <thead><tr><th>Call</th><th>Returns</th><th>Notes</th></tr></thead>
+    <tbody>
+      <tr><td><code>fpr, tpr, thr = roc_curve(y, p)</code></td><td>three arrays of equal length, one point per distinct score</td><td>thresholds are <em>decreasing</em>; the first is <code>inf</code> (nobody flagged: point (0, 0)); <code>fpr</code> and <code>tpr</code> are non-decreasing. For the credit OOF scores: 273 points.</td></tr>
+      <tr><td><code>roc_auc_score(y, p)</code></td><td>one number</td><td>takes <em>scores</em>, not hard 0/1 predictions (those give a one-point curve). 0.775 here.</td></tr>
+      <tr><td><code>pr, rc, thr = precision_recall_curve(y, p)</code></td><td>precision and recall have <strong>one more</strong> element than <code>thr</code></td><td>the last point is (recall 0, precision 1) with no threshold. Recall is decreasing as the index grows.</td></tr>
+      <tr><td><code>average_precision_score(y, p)</code></td><td>one number</td><td>\( \sum_k (R_k - R_{k-1}) P_k \), a step-wise area under the PR curve; scoring name <code>average_precision</code>.</td></tr>
+      <tr><td><code>RocCurveDisplay.from_predictions(y, p)</code></td><td>draws the ROC curve</td><td>also <code>PrecisionRecallDisplay.from_predictions</code>; they only plot, the numbers come from the functions above.</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Reading the ROC curve</h3>
+  <ul>
+    <li>Top-left corner (FPR 0, TPR 1) is a perfect classifier; the diagonal is a coin flip; below the diagonal the ranking is <em>inverted</em> (flip the scores).</li>
+    <li>Each point is a threshold. Start at \( t=\infty \): point (0, 0). Lower \( t \): every positive passed lifts the curve up, every negative passed moves it right.</li>
+    <li><strong>ROC AUC</strong> = the probability that a randomly chosen bad customer gets a higher score than a randomly chosen good one (ties count half). Our model: 77.5 %. It is <em>threshold-free</em> (no \( t \) is chosen) and <em>insensitive to the class balance</em> (TPR and FPR are each computed inside one class), but it only measures the <strong>ranking</strong>: it says nothing about whether probabilities are right or which threshold to use.</li>
+  </ul>
+
+  <div class="callout example"><strong class="callout-title">AUC by hand</strong><p>Positives (bad) have scores 0.9, 0.6, 0.4; negatives (good) 0.5, 0.3. There are \( 3\times 2 = 6 \) pairs. The positive wins in: 0.9 vs 0.5, 0.9 vs 0.3, 0.6 vs 0.5, 0.6 vs 0.3, 0.4 vs 0.3 = 5 pairs; it loses 0.4 vs 0.5. \( AUC = 5/6 = 0.833 \), and <code>roc_auc_score([1,1,1,0,0],[.9,.6,.4,.5,.3])</code> prints exactly that. <code>roc_curve</code> gives <code>fpr = [0, 0, 0, .5, .5, 1]</code>, <code>tpr = [0, .33, .67, .67, 1, 1]</code>, <code>thresholds = [inf, .9, .6, .5, .4, .3]</code>.</p></div>
+
+  <h3>Why also a precision-recall curve?</h3>
+  <p>The ROC curve hides the <em>number</em> of false alarms behind the FPR. When the positive class is rare, 1 % FPR of a huge negative class can still be many more false alarms than there are true positives, and the ROC curve looks fine while the precision is terrible. The PR curve uses precision, which <strong>does</strong> feel the prevalence: a random ranking has precision equal to the prevalence everywhere, so its baseline is the horizontal line at \( \pi = 0.3 \) (the dashed line on slide 61), and AP of a random ranking \( \approx \pi \). <strong>PR is the better view when the positive class is rare and the positives are what you care about</strong> (fraud, a rare disease); ROC is fine for balanced problems and for comparing rankings across different class mixes.</p>
+
+  <div class="callout key"><strong class="callout-title">Neither curve tells you the threshold</strong><p>They show the whole trade-off. Choosing the point on it is a business decision (section 5), and whether a probability like 0.3 can be believed is a different question (section 4).</p></div>
+
+  <div class="widget" id="w-thr">
+    <div class="widget-title">Threshold explorer: two score distributions, one threshold</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Threshold \( t \) <input type="range" name="t" min="-3" max="5" step="0.05" value="1"> <output data-for="t"></output></label>
+        <label>Separation \( d \) <input type="range" name="d" min="0" max="4" step="0.1" value="1.5"> <output data-for="d"></output></label>
+        <label>Prevalence \( \pi \) <input type="range" name="pi" min="0.02" max="0.6" step="0.01" value="0.3"> <output data-for="pi"></output></label>
+      </div>
+      <div class="grid3">
+        <div class="plot-host" id="w-thr-dist"></div>
+        <div class="plot-host" id="w-thr-roc"></div>
+        <div class="plot-host" id="w-thr-pr"></div>
+      </div>
+      <div class="readout">
+        <div class="stat"><b data-out="tp"></b><span>TP of 1000</span></div>
+        <div class="stat"><b data-out="fp"></b><span>FP</span></div>
+        <div class="stat"><b data-out="fn"></b><span>FN</span></div>
+        <div class="stat"><b data-out="tn"></b><span>TN</span></div>
+        <div class="stat"><b data-out="tpr"></b><span>recall = TPR</span></div>
+        <div class="stat"><b data-out="fpr"></b><span>FPR</span></div>
+        <div class="stat"><b data-out="prec"></b><span>precision</span></div>
+        <div class="stat"><b data-out="auc"></b><span>ROC AUC</span></div>
+        <div class="stat"><b data-out="ap"></b><span>average precision</span></div>
+      </div>
+      <p class="note">Good customers (blue) score \( N(0,1) \), bad ones (orange) \( N(d,1) \), scaled by prevalence. Drag \( t \) left: recall and FPR rise together, the dot slides up-right on the ROC curve, precision falls. Set \( d = 0 \): ROC is the diagonal (AUC 0.5) and the PR curve is flat at the prevalence. Now lower \( \pi \) to 0.02 with \( d \) fixed: the ROC curve and AUC do not move at all, but precision and AP collapse. That is why PR is preferred for rare classes.</p>
+    </div>
+  </div>
+
+  <div class="quiz" data-section="s3"></div>
+</section>
+
+<section id="s4">
+  <h2>Calibration</h2>
+  <p>A model is <strong>calibrated</strong> when its probabilities can be taken at face value: among the customers given 0.3, about 30 % should turn out bad <a class="sref" data-p="62"></a>. Ranking quality (AUC) and calibration are different properties. Calibration matters whenever a probability is used as a <em>number</em>: the cost rule of section 5 multiplies probabilities by costs, so a model that says 0.9 when the truth is 0.6 makes wrong decisions even if it ranks every customer correctly.</p>
+
+  <h3>Measuring it: reliability diagram, Brier score, log loss</h3>
+  <ul>
+    <li><strong>Reliability diagram</strong> (calibration curve): bin the predicted probabilities, then plot the observed share of positives in each bin (y) against the mean predicted probability in it (x). A calibrated model lies on the diagonal. Above the diagonal: the model <em>under</em>-estimates the risk; below: it over-estimates.</li>
+    <li><strong>Brier score</strong>: the mean squared difference between the probability and the 0-or-1 outcome. Lower is better; 0 is perfect.</li>
+    <li><strong>Log loss</strong> (the loss of logistic regression, section 2 of part I): \( -\frac1n\sum [y\ln p + (1-y)\ln(1-p)] \). It punishes a confident wrong probability very hard, which is why the badly calibrated naive Bayes has a log loss of 3.57.</li>
+  </ul>
+  <div class="formula">
+    \[ \text{Brier} = \frac1n\sum_{i=1}^{n}(p_i - y_i)^2 \]
+    <span class="cap">\( p_i \) = predicted probability of the positive class, \( y_i\in\{0,1\} \). A model that always says the prevalence 0.3 on a 30 % data set scores \( 0.3\cdot0.7 = 0.21 \).</span>
+  </div>
+  <div class="callout example"><strong class="callout-title">Brier by hand</strong><p>\( p = (0.9, 0.2, 0.6, 0.1) \), \( y = (1, 0, 0, 0) \). Squared errors: \( 0.1^2 = 0.01 \), \( 0.2^2 = 0.04 \), \( 0.6^2 = 0.36 \), \( 0.1^2 = 0.01 \). Mean \( = 0.42/4 = 0.105 \). <code>brier_score_loss(y, p)</code> prints 0.105 (log loss of the same data: 0.338).</p></div>
+
+  <h3>The experiment of the notebook</h3>
+  <pre class="code" data-title="Section 12: three models, same folds"><code>naive_credit = make_pipeline(ColumnTransformer([
+    ("labels", OneHotEncoder(handle_unknown="ignore", sparse_output=False), credit_labels),
+    ("numbers", StandardScaler(), credit_numbers),
+]), GaussianNB())
+calibration_models = {
+    "logistic regression": credit_model,
+    "Gaussian naive Bayes": naive_credit,
+    "naive Bayes, isotonic": CalibratedClassifierCV(naive_credit, method="isotonic", cv=strata),
+}
+calibrated = {}
+for name, model in calibration_models.items():
+    calibrated[name] = cross_val_predict(model, X_credit_fit, y_credit_fit, cv=strata,
+                                         method="predict_proba")[:, 1]
+pd.DataFrame({name: {"Brier score": brier_score_loss(y_credit_fit, p), "log loss": log_loss(y_credit_fit, p),
+                     "ROC AUC": roc_auc_score(y_credit_fit, p)} for name, p in calibrated.items()}).T.round(3)</code></pre>
+  <pre class="output">                       Brier score  log loss  ROC AUC
+logistic regression          0.172     0.520    0.775
+Gaussian naive Bayes         0.329     3.567    0.714
+naive Bayes, isotonic        0.180     0.543    0.734</pre>
+  <ul>
+    <li><code>GaussianNB</code> needs dense input, hence <code>sparse_output=False</code> in the one-hot encoder.</li>
+    <li><code>CalibratedClassifierCV(naive_credit, method="isotonic", cv=strata)</code> wraps the model: for each fold it fits the model on the training part and learns a <strong>monotone mapping</strong> from its scores to probabilities on the held-out part (isotonic regression: a step function that only increases). Predictions average the fold mappings.</li>
+    <li>The wrapper is itself cross-validated by the outer <code>cross_val_predict</code>: calibration is learned inside every outer training fold, never on the rows being scored.</li>
+  </ul>
+  <pre class="code" data-title="the reliability diagram"><code>for name, p in calibrated.items():
+    observed, predicted = calibration_curve(y_credit_fit, p, n_bins=8, strategy="quantile")
+    ax.plot(predicted, observed, marker="o", label=name)</code></pre>
+  <p><code>calibration_curve</code> returns <code>(prob_true, prob_pred)</code> in that order: first the <em>observed</em> share (y), then the mean <em>predicted</em> probability (x). <code>strategy="quantile"</code> puts the same number of customers in each of the 8 bins (the alternative <code>"uniform"</code> uses equal-width bins, which leaves the sparse high-probability bins nearly empty). <code>CalibrationDisplay.from_predictions(y, p)</code> draws the same diagram directly. Our run of the three models, bin by bin (rounded):</p>
+  <table class="tbl compact num">
+    <thead><tr><th>model</th><th>mean predicted per bin</th><th>observed share of bad</th></tr></thead>
+    <tbody>
+      <tr><th>logistic regression</th><td>0.02, 0.06, 0.11, 0.17, 0.28, 0.41, 0.57, 0.79</td><td>0.06, 0.11, 0.12, 0.19, 0.34, 0.38, 0.56, 0.64</td></tr>
+      <tr><th>Gaussian naive Bayes</th><td>0.00, 0.00, 0.02, 0.32, 0.87, 1.00, 1.00, 1.00</td><td>0.12, 0.11, 0.13, 0.29, 0.35, 0.38, 0.48, 0.55</td></tr>
+      <tr><th>naive Bayes, isotonic</th><td>0.06, 0.11, 0.15, 0.21, 0.32, 0.41, 0.50, 0.66</td><td>0.15, 0.08, 0.10, 0.16, 0.37, 0.49, 0.52, 0.52</td></tr>
+    </tbody>
+  </table>
+  <p>Naive Bayes says "1.00" in its top three bins when only 38 to 55 % of those customers are bad: <strong>over-confident</strong>. The reason (slide 64): the independence assumption counts the same evidence twice. Two correlated columns that carry the same information are multiplied in as if they were two separate clues, so the posterior is pushed towards 0 and 1. After isotonic calibration the curve is close to the diagonal and both Brier and log loss drop to values near the logistic regression's (0.180 and 0.543). The logistic regression is close to calibrated without help.</p>
+
+  <div class="callout key"><strong class="callout-title">What calibration does and does not change</strong><p>A monotone mapping keeps the <em>order</em> of the customers, so the ROC AUC changes little (0.714 to 0.734; it is not exactly equal because every fold learns its own mapping and the folds are averaged). Calibration repairs the <em>numbers</em>, not the <em>ranking</em>. A threshold chosen by cost needs the numbers.</p></div>
+
+  <h3>API you must know</h3>
+  <table class="tbl compact">
+    <thead><tr><th>Call</th><th>Use</th></tr></thead>
+    <tbody>
+      <tr><td><code>brier_score_loss(y, p)</code> (scoring <code>neg_brier_score</code>)</td><td>squared error of the probabilities</td></tr>
+      <tr><td><code>log_loss(y, p)</code> (scoring <code>neg_log_loss</code>)</td><td>a confident wrong probability must cost a lot</td></tr>
+      <tr><td><code>calibration_curve(y, p, n_bins=8, strategy="quantile")</code></td><td>points of a reliability diagram: returns <code>prob_true, prob_pred</code></td></tr>
+      <tr><td><code>CalibrationDisplay.from_predictions(y, p)</code></td><td>draw the reliability diagram</td></tr>
+      <tr><td><code>CalibratedClassifierCV(model, method="sigmoid", cv=)</code></td><td>Platt scaling: fits a logistic curve to the scores; few parameters, for <strong>few rows</strong></td></tr>
+      <tr><td><code>CalibratedClassifierCV(model, method="isotonic", cv=)</code></td><td>a free-form increasing step function; more flexible, needs <strong>more rows</strong> (it can overfit a small calibration set)</td></tr>
+    </tbody>
+  </table>
+  <p>For reference, a sigmoid-calibrated naive Bayes on the same folds (not in the notebook) gives Brier 0.184, log loss 0.548 and AUC 0.743, about as good as isotonic here.</p>
+
+  <div class="widget" id="w-cal">
+    <div class="widget-title">Reliability diagram: over- and under-confident probabilities</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Confidence of the model <input type="range" name="k" min="0.2" max="2.5" step="0.05" value="0.5"> <output data-for="k"></output></label>
+        <button class="btn small" type="button" data-action="fix">Calibrate (k = 1)</button>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="brier"></b><span>Brier score</span></div>
+        <div class="stat"><b data-out="best"></b><span>Brier if calibrated</span></div>
+        <div class="stat"><b data-out="ll"></b><span>log loss</span></div>
+        <div class="stat"><b data-out="verdict"></b><span>diagnosis</span></div>
+      </div>
+      <p class="note">The model's logit is \( z \); the true probability is \( \sigma(k\,z) \). \( k=1 \): on the diagonal. \( k&lt;1 \) (default): the curve is flatter than the diagonal, the model is <strong>over-confident</strong> (like Gaussian naive Bayes). \( k&gt;1 \): steeper, <strong>under-confident</strong>. Notice that the ranking never changes, only the numbers and therefore the Brier score and log loss.</p>
+    </div>
+  </div>
+
+  <div class="quiz" data-section="s4"></div>
+</section>
+
+<section id="s5">
+  <h2>A threshold from the costs</h2>
+  <p>With <em>calibrated</em> probabilities the best threshold follows from the costs alone <a class="sref" data-p="65"></a>. For a customer with probability \( p \) of being bad, compare the two decisions by their <strong>expected cost</strong>:</p>
+  <ul>
+    <li><em>Refuse</em>: costs \( C_{FP} = 1 \) if the customer is in fact good, which happens with probability \( 1-p \). Expected cost \( (1-p)\cdot 1 \).</li>
+    <li><em>Approve</em>: costs \( C_{FN} = 5 \) if the customer is in fact bad, probability \( p \). Expected cost \( p\cdot 5 \).</li>
+  </ul>
+  <p>Refusing is cheaper when \( (1-p)\cdot 1 < p\cdot 5 \), that is \( 1 < 6p \), that is \( p > 1/6 \).</p>
+  <div class="formula">
+    \[ t^* = \frac{C_{FP}}{C_{FP}+C_{FN}} = \frac{1}{1+5} = \frac16 \approx 0.167 \]
+    <span class="cap">Flag whenever \( P(\text{bad}) \ge t^* \). Costs 1 : 1 give 0.5, the default; the dearer the false negative, the lower the threshold.</span>
+  </div>
+  <div class="callout warn"><strong class="callout-title">Which cost goes where</strong><p>The numerator is the cost of the error of <em>flagging</em> (false positive); the denominator is the sum. A common slip is \( C_{FN}/(C_{FP}+C_{FN}) = 5/6 \), which is the wrong way round. Sanity check: the dearer a missed bad customer, the <em>lower</em> the bar for refusing, so \( t^* \) must be small. Other examples: \( C_{FN}=10, C_{FP}=1 \) gives \( 1/11 \); \( C_{FN}=2, C_{FP}=1 \) gives \( 1/3 \).</p></div>
+
+  <h3>The cost curve on the out-of-fold probabilities</h3>
+  <pre class="code" data-title="Section 13: the expected cost of every threshold"><code>def credit_cost(y_true: pd.Series, y_pred: np.ndarray) -&gt; float:
+    false_negatives = int(((y_pred == 0) &amp; (y_true == 1)).sum())
+    false_positives = int(((y_pred == 1) &amp; (y_true == 0)).sum())
+    return (5 * false_negatives + false_positives) / len(y_true)
+
+grid_t = np.arange(0.05, 0.96, 0.05)
+cost_curve = pd.Series([credit_cost(y_credit_fit, (out_of_fold &gt;= t).astype(int)) for t in grid_t],
+                       index=grid_t.round(2))
+cost_curve.idxmin(), round(cost_curve.min(), 3), round(cost_curve.loc[0.5], 3)</code></pre>
+  <pre class="output">(np.float64(0.15), np.float64(0.544), np.float64(0.881))</pre>
+  <ul>
+    <li><code>credit_cost</code> counts FN and FP with Boolean masks and applies the cost matrix. It has the signature <code>(y_true, y_pred)</code> that <code>make_scorer</code> expects.</li>
+    <li>The list comprehension evaluates the cost at 19 thresholds; <code>idxmin()</code> returns the <em>index label</em> (the threshold) of the smallest cost, not its position; <code>.round(2)</code> on the index avoids float noise such as 0.15000000000000002 when you look it up with <code>.loc[0.5]</code>.</li>
+  </ul>
+  <p>The out-of-fold cost is lowest at \( t = 0.15 \), right next to \( 1/6 \): <strong>0.544</strong> per applicant, against <strong>0.881</strong> at 0.5. The cost curve is flat near its minimum (0.569 at 0.10, 0.549 at 0.20), which is why 0.15, 0.1318 and 0.167 are all "the same answer" in practice.</p>
+  <table class="tbl compact num">
+    <thead><tr><th>threshold</th><th>0.05</th><th>0.10</th><th>0.15</th><th>0.20</th><th>0.30</th><th>0.50</th><th>0.70</th><th>0.90</th></tr></thead>
+    <tbody><tr><th>cost per applicant (OOF)</th><td>0.601</td><td>0.569</td><td class="good">0.544</td><td>0.549</td><td>0.647</td><td class="bad">0.881</td><td>1.208</td><td>1.424</td></tr></tbody>
+  </table>
+
+  <h3>Automating it: TunedThresholdClassifierCV</h3>
+  <pre class="code" data-title="choose the threshold by cross-validation"><code>cost_scorer = make_scorer(credit_cost, greater_is_better=False)
+tuned = TunedThresholdClassifierCV(credit_model, scoring=cost_scorer, cv=strata, random_state=SEED)
+tuned.fit(X_credit_fit, y_credit_fit)
+round(tuned.best_threshold_, 3), round(-tuned.best_score_, 3)</code></pre>
+  <pre class="output">(np.float64(0.132), np.float64(0.534))</pre>
+  <ul>
+    <li><code>make_scorer(credit_cost, greater_is_better=False)</code> turns a <em>cost</em> into a <em>score</em> (sklearn maximizes scores): it multiplies the value by \( -1 \). Hence the minus in <code>-tuned.best_score_</code>.</li>
+    <li><code>TunedThresholdClassifierCV</code> cross-validates the model with <code>cv=strata</code>, picks the threshold with the best score on the held-out folds, and <strong>refits</strong> the model on all rows it received. <code>best_threshold_</code> = 0.132, <code>best_score_</code> = -0.534 (a cost of 0.534, a little below the 0.544 of the coarse grid because its grid is finer).</li>
+    <li><code>tuned.predict(X)</code> now applies the tuned threshold; <code>tuned.predict_proba</code> is unchanged. The related <code>FixedThresholdClassifier(model, threshold=1/6)</code> applies a threshold chosen beforehand (for instance from the formula) without searching.</li>
+  </ul>
+
+  <h3>The verdict on the 250 test applicants</h3>
+  <pre class="code" data-title="only the threshold changed, not the model"><code>decisions = {"threshold 0.5": credit_model.predict(X_credit_test),
+             "tuned threshold": tuned.predict(X_credit_test)}
+pd.DataFrame({name: {"cost per applicant": credit_cost(y_credit_test, flagged),
+                     "recall": recall_score(y_credit_test, flagged),
+                     "precision": precision_score(y_credit_test, flagged)}
+              for name, flagged in decisions.items()}).round(3)</code></pre>
+  <pre class="output">                    threshold 0.5  tuned threshold
+cost per applicant          0.852            0.572
+recall                      0.507            0.880
+precision                   0.576            0.402</pre>
+  <p>With the tuned threshold the test confusion matrix is <code>[[77, 98], [9, 66]]</code>: recall \( 66/75 = 0.88 \), precision \( 66/164 = 0.402 \), cost \( (5\cdot9+98)/250 = 0.572 \), a third lower than 0.852 <a class="sref" data-p="69"></a>. The model catches most bad customers at the price of refusing many more good ones (FPR rises from 0.16 to 0.56). That is exactly the trade the costs ask for. As a check, the fixed rule 1/6 gives a cost of 0.528 on this particular test set: slightly better than the tuned 0.132, which is test-set noise, not a reason to pick the threshold on the test set.</p>
+
+  <div class="callout exam"><strong class="callout-title">The rule that is always examined: never choose on the test set</strong><p>Pick the threshold on <strong>validation</strong> data: out-of-fold probabilities, a validation split, or <code>TunedThresholdClassifierCV</code> on the training rows. The test set measures the finished model-plus-threshold once. If you tune the threshold on the test set, the test cost is an optimistic estimate, the same optimism as tuning a hyperparameter there. Also: the formula \( t^* \) is only right for <em>calibrated</em> probabilities; with an uncalibrated model (like plain naive Bayes) search the threshold empirically.</p></div>
+
+  <div class="widget" id="w-cost">
+    <div class="widget-title">Cost-based threshold on the real out-of-fold probabilities</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Cost of a false negative \( C_{FN} \) <input type="range" name="cfn" min="1" max="20" step="1" value="5"> <output data-for="cfn"></output></label>
+        <label>Cost of a false positive \( C_{FP} \) <input type="range" name="cfp" min="1" max="20" step="1" value="1"> <output data-for="cfp"></output></label>
+        <label>Threshold \( t \) <input type="range" name="t" min="0.02" max="0.98" step="0.01" value="0.5"> <output data-for="t"></output></label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="tstar"></b><span>formula \( t^* \)</span></div>
+        <div class="stat"><b data-out="cstar"></b><span>cost at \( t^* \)</span></div>
+        <div class="stat"><b data-out="tmin"></b><span>empirical minimum at</span></div>
+        <div class="stat"><b data-out="cmin"></b><span>minimum cost</span></div>
+        <div class="stat"><b data-out="c05"></b><span>cost at 0.5</span></div>
+        <div class="stat"><b data-out="ct"></b><span>cost at your \( t \)</span></div>
+      </div>
+      <p class="note">The curve is computed from the 750 real out-of-fold probabilities of the credit model. Defaults (5 and 1) reproduce the notebook: minimum near 0.14 to 0.15, \( t^*=0.167 \), cost 0.881 at 0.5. Make the false positive as dear as the false negative: \( t^* \) goes to 0.5 and the default becomes right. Make the false negative dearer: the optimum moves left.</p>
+    </div>
+  </div>
+
+  <div class="quiz" data-section="s5"></div>
+</section>
+
+<section id="s6">
+  <h2>Class imbalance</h2>
+  <p>A class is <strong>imbalanced</strong> when it is much rarer than the other, as fraud or a rare disease is <a class="sref" data-p="70"></a>. In the credit data 30 % of the customers are bad: a mild imbalance. Two separate problems must be kept apart:</p>
+  <ol class="steps">
+    <li><strong>Evaluation:</strong> accuracy becomes meaningless. Predicting "good" for everyone is 70 % accurate on the credit data, and 99 % accurate on a data set with 1 % fraud while catching none (the <em>accuracy paradox</em>). Use recall, precision, F1, balanced accuracy, PR-AUC, and a baseline (<code>DummyClassifier(strategy="most_frequent")</code>).</li>
+    <li><strong>Training:</strong> a model fitted to imbalanced data leans towards the frequent class, because that is where most of the loss comes from.</li>
+  </ol>
+
+  <h3>The metrics that survive imbalance</h3>
+  <table class="tbl compact">
+    <thead><tr><th>Metric</th><th>For "never flag" (credit test set)</th><th>Why it helps / hurts</th></tr></thead>
+    <tbody>
+      <tr><th>accuracy</th><td>0.70 (looks fine)</td><td>dominated by the frequent class; the paradox</td></tr>
+      <tr><th>recall</th><td>0</td><td>exposes it, but ignores false alarms</td></tr>
+      <tr><th>precision</th><td>undefined (0/0); sklearn reports 0 with a warning</td><td>the notebook silences the "Precision is ill-defined" warning</td></tr>
+      <tr><th>F1 = 2PR/(P+R)</th><td>0</td><td>harmonic mean of precision and recall, ignores TN</td></tr>
+      <tr><th>balanced accuracy = (recall + specificity)/2</th><td>0.5</td><td>every class counts equally, so a constant prediction is exactly 0.5</td></tr>
+      <tr><th>PR-AUC / average precision</th><td>baseline = prevalence 0.3</td><td>judges how well the rare class is ranked</td></tr>
+      <tr><th>MCC (not in the notebook)</th><td>0</td><td>one number from all four cells; the credit model has 0.360</td></tr>
+    </tbody>
+  </table>
+  <p>The credit model's balanced accuracy is 0.673 (accuracy 0.740): the same model, a more honest number. The slide-90 reference gives the rule of thumb: <em>accuracy</em> when classes are balanced and errors cost the same; <em>precision</em> when a false alarm is the costly error; <em>recall</em> when a miss is costly; <em>F1</em> when both matter and the positive class is rare; <code>fbeta_score(beta=2)</code> weights recall more.</p>
+
+  <h3>The three remedies</h3>
+  <table class="tbl compact">
+    <thead><tr><th>Remedy</th><th>What it does</th><th>Watch out</th></tr></thead>
+    <tbody>
+      <tr><th>class weights: <code>class_weight="balanced"</code></th><td>keeps every row, multiplies the loss of class \( k \) by \( n/(K\,n_k) \)</td><td>no extra rows, no leakage risk</td></tr>
+      <tr><th>under-sampling</th><td>discards rows of the frequent class (<code>RandomUnderSampler</code>)</td><td>throws information away</td></tr>
+      <tr><th>over-sampling</th><td>repeats rare rows (<code>RandomOverSampler</code>) or synthesizes new ones (<code>SMOTE</code>)</td><td><strong>only inside the training folds</strong></td></tr>
+    </tbody>
+  </table>
+  <div class="formula">
+    \[ w_k = \frac{n}{K\,n_k} \]
+    <span class="cap">\( n \) rows, \( K \) classes, \( n_k \) rows in class \( k \). Credit training set: \( n=750 \), \( K=2 \), 525 good, 225 bad: \( w_{good}=750/(2\cdot525)=0.714 \), \( w_{bad}=750/(2\cdot225)=1.667 \). With 10 positives in 1000: \( w_{pos}=1000/(2\cdot10)=50 \), \( w_{neg}=0.505 \).</span>
+  </div>
+  <p>Each class then contributes the same total weight \( n/K \) (check: \( 525\cdot0.714 = 225\cdot1.667 = 375 \)).</p>
+
+  <p><strong>SMOTE</strong> (Synthetic Minority Over-sampling TEchnique) draws a new row on the line segment between a rare row and one of its rare nearest neighbours <a class="sref" data-p="71"></a>. On the notebook's toy data (220 points, 21 rare, <code>k_neighbors=3</code>) it adds 178 synthetic rows until the classes are equal.</p>
+  <pre class="code" data-title="SMOTE on a two-dimensional toy set"><code>X_small, y_small = make_classification(n_samples=220, n_features=2, n_redundant=0, n_clusters_per_class=1,
+                                       weights=[0.9], class_sep=1.2, random_state=SEED)
+X_smote, y_smote = SMOTE(k_neighbors=3, random_state=SEED).fit_resample(X_small, y_small)
+np.bincount(y_small), np.bincount(y_smote)</code></pre>
+  <pre class="output">(array([199,  21]), array([199, 199]))</pre>
+  <p><code>fit_resample</code> returns the original rows first and the synthetic ones appended, which is why the notebook gets them with <code>X_smote[len(X_small):]</code>. The rare class is <em>filled in</em> rather than copied.</p>
+
+  <div class="callout warn"><strong class="callout-title">Resample inside the training folds only</strong><p>If you over-sample <em>before</em> splitting, copies (or interpolations) of the same rare row land in both the training and the validation fold: the model is scored on rows it has effectively seen, a form of <strong>leakage</strong>. The package <code>imbalanced-learn</code> provides samplers and its own <code>make_pipeline</code> that applies the sampler during <code>fit</code> and <strong>skips it during <code>predict</code></strong>. Use <code>imblearn.pipeline.make_pipeline</code>, not <code>sklearn.pipeline.make_pipeline</code>, whenever a sampler is a step (the sklearn pipeline refuses samplers because they change the number of rows). Validation and test data are never resampled: they must keep the real class mix.</p></div>
+
+  <pre class="code" data-title="Five ways, same folds (the notebook's comparison)"><code>balancing = {
+    "no remedy": credit_model,
+    "class weights": make_pipeline(credit_preparation,
+                                   LogisticRegression(class_weight="balanced", max_iter=1000)),
+    "random over-sampling": make_imbalanced_pipeline(
+        credit_preparation, RandomOverSampler(random_state=SEED), LogisticRegression(max_iter=1000)),
+    "random under-sampling": make_imbalanced_pipeline(
+        credit_preparation, RandomUnderSampler(random_state=SEED), LogisticRegression(max_iter=1000)),
+    "SMOTE": make_imbalanced_pipeline(credit_preparation, SMOTE(random_state=SEED),
+                                      LogisticRegression(max_iter=1000)),
+}
+metrics = ["precision", "recall", "f1", "average_precision"]
+remedies = {}
+for name, model in balancing.items():
+    folds = cross_validate(model, X_credit_fit, y_credit_fit, cv=strata, scoring=metrics)
+    remedies[name] = {m: folds[f"test_{m}"].mean() for m in metrics}
+pd.DataFrame(remedies).T.round(3)</code></pre>
+  <pre class="output">                       precision  recall     f1  average_precision
+no remedy                  0.615   0.476  0.532              0.598
+class weights              0.513   0.707  0.594              0.603
+random over-sampling       0.505   0.680  0.578              0.601
+random under-sampling      0.516   0.738  0.606              0.610
+SMOTE                      0.511   0.667  0.577              0.607</pre>
+  <ul>
+    <li>The step order inside each pipeline is: preparation, then sampler, then model. The sampler comes after the encoder so that SMOTE interpolates between <em>numeric</em> rows; it works on the encoded matrix.</li>
+    <li><code>cross_validate(..., scoring=list)</code> returns a dict with keys <code>test_precision</code>, <code>test_recall</code>, ... , one value per fold; <code>.mean()</code> averages the five folds.</li>
+    <li><strong>Reading:</strong> every remedy trades precision for recall (precision 0.615 falls to about 0.51, recall 0.476 rises to 0.67 to 0.74), exactly as lowering the threshold does, and none changes the average precision much (0.598 to 0.610), because the <em>ranking</em> of customers barely changes. With probabilities that are already calibrated, <strong>moving the threshold is the simpler remedy</strong>. Resampling and weights matter more when the rare class is very rare, or when a model has no probabilities on which to move a threshold.</li>
+  </ul>
+
+  <div class="widget" id="w-imb">
+    <div class="widget-title">The accuracy paradox: change the prevalence</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Prevalence of the positive class <input type="range" name="pi" min="0.005" max="0.5" step="0.005" value="0.1"> <output data-for="pi"></output></label>
+        <label>Real classifier: recall (TPR) <input type="range" name="tpr" min="0.1" max="1" step="0.01" value="0.7"> <output data-for="tpr"></output></label>
+        <label>Real classifier: FPR <input type="range" name="fpr" min="0" max="0.5" step="0.01" value="0.15"> <output data-for="fpr"></output></label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="accN"></b><span>accuracy, "never flag"</span></div>
+        <div class="stat"><b data-out="baN"></b><span>balanced acc., "never flag"</span></div>
+        <div class="stat"><b data-out="accC"></b><span>accuracy, real classifier</span></div>
+        <div class="stat"><b data-out="baC"></b><span>balanced accuracy, real</span></div>
+        <div class="stat"><b data-out="prec"></b><span>precision, real</span></div>
+        <div class="stat"><b data-out="f1"></b><span>F1, real</span></div>
+        <div class="stat"><b data-out="wpos"></b><span>balanced weight, positive</span></div>
+      </div>
+      <p class="note">Lines: accuracy of "never flag" (blue, \( 1-\pi \)), accuracy of the real classifier (orange), balanced accuracy of the real classifier (green; the "never flag" rule stays at 0.5), F1 (purple). Slide \( \pi \) down to 1 %: the useless constant rule is 99 % accurate and beats the real classifier on accuracy, while its balanced accuracy is 0.5 and the real classifier's precision collapses because even a small FPR on a huge negative class makes many false alarms.</p>
+    </div>
+  </div>
+
+  <div class="quiz" data-section="s6"></div>
+</section>
+
+<section id="s7">
+  <h2>Fairness across groups, leakage and distribution shift</h2>
+  <p>A model's errors can fall unequally on different groups of people <a class="sref" data-p="74"></a>. The credit data records <code>personal_status</code>, the sex of each applicant together with their marital status. The notebook compares the decisions of the <em>tuned</em> model across the sexes on the 250 test applicants. Two criteria are named:</p>
+  <ul>
+    <li><strong>Demographic parity</strong> (statistical parity): each group is flagged at the same rate, \( P(\hat Y=1\mid A=a) \) equal across \( a \).</li>
+    <li><strong>Equalized odds</strong>: each group has the same true positive rate <em>and</em> the same false positive rate: \( P(\hat Y=1\mid Y=y, A=a) \) equal for \( y=0 \) and \( y=1 \). (<strong>Equal opportunity</strong> is the weaker version that asks only for equal TPR.) The errors, not the decisions, are equal.</li>
+    <li>A third common one, <strong>predictive parity</strong> (equal precision / positive predictive value): among those flagged, the same share are truly bad in each group. It is in the toolbox though the notebook table does not print it.</li>
+  </ul>
+
+  <pre class="code" data-title="Section 15: per-group rates of the tuned model"><code>sex = np.where(X_credit_test["personal_status"].str.startswith("female"), "female", "male")
+flags = tuned.predict(X_credit_test)
+groups = {}
+for group in ["female", "male"]:
+    members = sex == group
+    actual, flagged = y_credit_test[members], flags[members]
+    groups[group] = {"applicants": int(members.sum()), "bad rate": actual.mean(), "flag rate": flagged.mean(),
+                     "true positive rate": flagged[actual == 1].mean(),
+                     "false positive rate": flagged[actual == 0].mean()}
+pd.DataFrame(groups).round(3)</code></pre>
+  <pre class="output">                     female     male
+applicants           77.000  173.000
+bad rate              0.390    0.260
+flag rate             0.714    0.630
+true positive rate    0.900    0.867
+false positive rate   0.596    0.547</pre>
+  <ul>
+    <li><code>np.where(cond, "female", "male")</code> builds a group label per row from the text column. <code>personal_status</code> has four values; one of them starts with "female" and the other three with "male".</li>
+    <li><code>members = sex == group</code> is a Boolean mask; <code>actual</code> and <code>flagged</code> are the true labels and the decisions of that group only.</li>
+    <li>The mean of a 0/1 vector is a rate: <code>flagged.mean()</code> = selection (flag) rate; <code>flagged[actual == 1].mean()</code> = TPR (restrict to the truly bad, take the share flagged); <code>flagged[actual == 0].mean()</code> = FPR.</li>
+  </ul>
+  <p>Counts behind it (our computation): women 77 (30 bad, 47 good), flagged 55: TP 27, FP 28, FN 3, TN 19. Men 173 (45 bad, 128 good), flagged 109: TP 39, FP 70, FN 6, TN 58. The precision (predictive parity) is \( 27/55 = 0.491 \) for women and \( 39/109 = 0.358 \) for men.</p>
+  <table class="tbl compact num">
+    <thead><tr><th>criterion</th><th>female</th><th>male</th><th>gap</th><th>holds?</th></tr></thead>
+    <tbody>
+      <tr><th>selection (flag) rate</th><td>0.714</td><td>0.630</td><td>0.084</td><td class="bad">not equal: demographic parity violated</td></tr>
+      <tr><th>true positive rate</th><td>0.900</td><td>0.867</td><td>0.033</td><td class="good">close: equal opportunity roughly holds</td></tr>
+      <tr><th>false positive rate</th><td>0.596</td><td>0.547</td><td>0.049</td><td>women are refused more often when good</td></tr>
+      <tr><th>precision</th><td>0.491</td><td>0.358</td><td>0.133</td><td class="bad">predictive parity violated</td></tr>
+    </tbody>
+  </table>
+  <p>A flag here means a <strong>refusal</strong>. Women are flagged more often, and a good woman is refused more often than a good man (FPR 0.596 against 0.547), while the <em>bad rate</em> of the women (0.39) is also higher than that of the men (0.26). So the groups have <strong>different base rates</strong>. That difference is the key to the next point.</p>
+
+  <div class="callout key"><strong class="callout-title">No single criterion certifies fairness</strong><p>When base rates differ, demographic parity, equalized odds and predictive parity <em>cannot all hold at once</em> for an imperfect classifier (an impossibility result). Equal TPR and FPR forces different selection rates when the base rates differ; equal selection rates forces different error rates. Choosing one criterion is a <strong>decision about values</strong> that the analysis has to state, not a technical detail. Two more cautions of the notebook: (1) with 77 women each rate moves by several points if a few applicants change, so a real audit needs more data and an <em>interval</em> for each rate; (2) dropping the sensitive column does not remove the problem, because correlated columns (<strong>proxies</strong>, such as a postcode or the other columns of <code>personal_status</code> itself) carry the information.</p></div>
+
+  <div class="widget" id="w-fair">
+    <div class="widget-title">Two groups, two thresholds: which criteria hold?</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Threshold, women <input type="range" name="tf" min="0.02" max="0.9" step="0.001" value="0.132"> <output data-for="tf"></output></label>
+        <label>Threshold, men <input type="range" name="tm" min="0.02" max="0.9" step="0.001" value="0.132"> <output data-for="tm"></output></label>
+        <label><input type="checkbox" name="lock" checked> same threshold for both (men follow women)</label>
+        <label>Tolerance for "equal" <input type="range" name="tol" min="0.01" max="0.15" step="0.01" value="0.05"> <output data-for="tol"></output></label>
+      </div>
+      <table class="tbl compact num" id="w-fair-tbl"></table>
+      <div class="readout">
+        <div class="stat"><b data-out="dp"></b><span>demographic parity</span></div>
+        <div class="stat"><b data-out="eo"></b><span>equal opportunity (TPR)</span></div>
+        <div class="stat"><b data-out="eqo"></b><span>equalized odds (TPR and FPR)</span></div>
+        <div class="stat"><b data-out="pp"></b><span>predictive parity (precision)</span></div>
+      </div>
+      <p class="note">The scores are the real test-set probabilities of the credit model (77 women, 173 men); at 0.132 for both (the tuned threshold) you reproduce the notebook table (flag rate 0.714 / 0.630, TPR 0.900 / 0.867, FPR 0.596 / 0.547). Uncheck the lock and lower the men's threshold until the flag rates match: demographic parity now holds, but the error rates move apart. Try to make all four verdicts "holds" at once; with these base rates you will not manage, and with groups of 77 and 173 even "equal" is noisy.</p>
+    </div>
+  </div>
+
+  <h3>Leakage and distribution shift</h3>
+  <p>Two more pitfalls make a score misleading <a class="sref" data-p="76"></a>:</p>
+  <table class="tbl compact">
+    <thead><tr><th>Pitfall</th><th>Example</th><th>Defence</th></tr></thead>
+    <tbody>
+      <tr><th>Leakage</th><td>information in training that is not available at prediction time: a column recorded <em>after</em> the outcome, such as a collection fee only defaulters pay. Inside the folds: scaling, selecting features or resampling before the split (part I, section 7)</td><td>keep only what is known at prediction time; fit every step inside the folds (pipeline)</td></tr>
+      <tr><th>Covariate shift</th><td>the <em>predictors</em> change between training and use: a bank starts lending to younger customers</td><td>monitor the predictors and refit</td></tr>
+      <tr><th>Concept drift</th><td>the <em>relationship</em> between predictors and response changes: a recession makes the same customers riskier</td><td>split in time, monitor the outcomes, refit</td></tr>
+    </tbody>
+  </table>
+  <p>A random split mixes the periods of data collected over time and <strong>hides</strong> a shift: the validation rows come from the same period as the training rows. Time-ordered data are therefore split in time: <code>TimeSeriesSplit</code> trains on earlier rows and validates on later ones. A deployed model is monitored (are the inputs and the outcomes still like the training data?) and refitted. The first sign of a leaked column is a score that is <em>too good</em> to be true, for instance an AUC near 1.</p>
+
+  <div class="quiz" data-section="s7"></div>
+</section>
+
+<section id="s8">
+  <h2>Agreement beyond chance: Cohen's kappa</h2>
+  <p>A classifier such as a language model that labels answers as acceptable or not is often compared with a human labeller <a class="sref" data-p="77"></a>. <strong>Raw agreement misleads when one label is common</strong>: a labeller that always says "acceptable" agrees with a human who finds 80 % acceptable on 80 % of the items. Cohen's kappa subtracts the agreement that chance alone would produce.</p>
+  <div class="formula">
+    \[ \kappa = \frac{p_o - p_e}{1 - p_e}, \qquad p_e = \sum_c p_{\text{human}}(c)\,p_{\text{labeller}}(c) \]
+    <span class="cap">\( p_o \): observed agreement (the diagonal share). \( p_e \): agreement expected if the two labelled <em>independently</em> with their own label frequencies. \( \kappa=0 \): chance, \( \kappa=1 \): perfect, \( \kappa<0 \): worse than chance.</span>
+  </div>
+  <p>The constructed example has 100 items: the human finds 80 acceptable; the labeller agrees on 76 of those and on 8 of the 20 others.</p>
+  <pre class="code" data-title="Section 16: kappa by hand and with sklearn"><code>human = np.array(["acceptable"] * 80 + ["unacceptable"] * 20)
+judge = np.array(["acceptable"] * 76 + ["unacceptable"] * 4 + ["acceptable"] * 12 + ["unacceptable"] * 8)
+observed = np.mean(human == judge)
+expected = sum(np.mean(human == c) * np.mean(judge == c) for c in ["acceptable", "unacceptable"])
+kappa = (observed - expected) / (1 - expected)
+round(observed, 3), round(expected, 3), round(kappa, 3), round(cohen_kappa_score(human, judge), 3)</code></pre>
+  <pre class="output">(np.float64(0.84), np.float64(0.728), np.float64(0.412), 0.412)</pre>
+  <pre class="code"><code>pd.crosstab(pd.Series(human, name="human"), pd.Series(judge, name="labeller"), margins=True)</code></pre>
+  <pre class="output">labeller      acceptable  unacceptable  All
+human                                      
+acceptable            76             4   80
+unacceptable          12             8   20
+All                   88            12  100</pre>
+  <ol class="steps">
+    <li><strong>Observed agreement</strong> = the diagonal: \( (76+8)/100 = 0.84 \). In code <code>np.mean(human == judge)</code>, the mean of a Boolean vector.</li>
+    <li><strong>Margins</strong> give the label frequencies: human 80 / 20, labeller 88 / 12.</li>
+    <li><strong>Chance agreement</strong>: both say acceptable with probability \( 0.80\times0.88=0.704 \); both say unacceptable \( 0.20\times0.12=0.024 \); \( p_e = 0.728 \). The generator in the code does exactly this sum over the two classes.</li>
+    <li><strong>Kappa</strong> \( = (0.84-0.728)/(1-0.728) = 0.112/0.272 = 0.412 \). The labeller agrees on 84 % but chance alone would give 73 %, so only about 41 % of the possible improvement over chance is achieved.</li>
+  </ol>
+  <pre class="code" data-title="the constant labeller"><code>always = np.full(100, "acceptable")
+round(np.mean(human == always), 3), cohen_kappa_score(human, always)</code></pre>
+  <pre class="output">(np.float64(0.8), 0.0)</pre>
+  <p>The constant labeller agrees on 80 % of the items but has \( p_e = 0.8\cdot1 + 0.2\cdot0 = 0.8 \), so \( \kappa=(0.8-0.8)/(1-0.8)=0 \): it carries no information beyond the label frequencies.</p>
+
+  <div class="callout tip"><strong class="callout-title">Interpreting kappa</strong><p>Common (Landis and Koch) verbal bands: below 0.2 slight, 0.2 to 0.4 fair, 0.4 to 0.6 moderate, 0.6 to 0.8 substantial, above 0.8 almost perfect. These are conventions, not laws; the exercise itself only fixes the anchors 0 (chance) and 1 (perfect). Kappa also depends on the prevalence of the labels, so compare kappas only for similar label mixes. <code>cohen_kappa_score(y1, y2)</code> takes two label vectors (the argument order does not matter) and also works with more than two classes.</p></div>
+  <div class="callout example"><strong class="callout-title">Another by hand</strong><p>Two raters, 100 items: both yes 45, both no 35, rater A yes / B no 5, A no / B yes 15. \( p_o = 0.80 \). A says yes 50 times, B 60 times: \( p_e = 0.5\cdot0.6 + 0.5\cdot0.4 = 0.50 \). \( \kappa = 0.30/0.50 = 0.60 \) ("substantial").</p></div>
+
+  <div class="widget" id="w-kappa">
+    <div class="widget-title">Cohen's kappa calculator (preloaded with the notebook's table)</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>human yes, labeller yes <input type="number" name="a" min="0" max="500" step="1" value="76"></label>
+        <label>human yes, labeller no <input type="number" name="b" min="0" max="500" step="1" value="4"></label>
+        <label>human no, labeller yes <input type="number" name="c" min="0" max="500" step="1" value="12"></label>
+        <label>human no, labeller no <input type="number" name="d" min="0" max="500" step="1" value="8"></label>
+        <button class="btn small" type="button" data-action="nb">Notebook table</button>
+        <button class="btn small" type="button" data-action="const">Constant "yes" labeller</button>
+        <button class="btn small" type="button" data-action="perfect">Perfect</button>
+      </div>
+      <div class="readout">
+        <div class="stat"><b data-out="n"></b><span>items</span></div>
+        <div class="stat"><b data-out="po"></b><span>observed agreement \( p_o \)</span></div>
+        <div class="stat"><b data-out="p1"></b><span>chance: both yes</span></div>
+        <div class="stat"><b data-out="p2"></b><span>chance: both no</span></div>
+        <div class="stat"><b data-out="pe"></b><span>chance agreement \( p_e \)</span></div>
+        <div class="stat"><b data-out="kappa"></b><span>kappa</span></div>
+        <div class="stat"><b data-out="band"></b><span>verbal band</span></div>
+      </div>
+      <p class="note">Press "Constant yes labeller": raw agreement is 0.80 but kappa is 0. Then raise the "human no, labeller no" cell and watch kappa grow faster than agreement when one label dominates.</p>
+    </div>
+  </div>
+
+  <div class="quiz" data-section="s8"></div>
+</section>
+
+<section id="s9">
+  <h2>Summary and exam checklist for Exercise 5</h2>
+  <p>The whole of Exercise 5 in one line: <em>a classifier gives probabilities; a decision needs a threshold; the threshold comes from the costs and is chosen on validation data; the metric must fit the costs and the class balance; and the result must be checked per group, over time, and for leaks</em> <a class="sref" data-p="80-81"></a>.</p>
+
+  <h3>The workflow, with the part that teaches each step</h3>
+  <ol class="steps">
+    <li><strong>Frame the target</strong>: positive class = the case to detect (bad risk, malignant tumour); note the cost of each error. (Part I section 1, part II section 1.)</li>
+    <li><strong>Split once</strong>: <code>train_test_split(..., stratify=y, random_state=SEED)</code>; the test set is touched once. (Part I.)</li>
+    <li><strong>Pipeline</strong>: <code>ColumnTransformer</code> (one-hot for labels, scaling for numbers) + model, so every fold refits the preparation. Samplers go in the <em>imblearn</em> pipeline. (Part I section 7, part II sections 1 and 6.)</li>
+    <li><strong>Baseline and cross-validation</strong>: <code>DummyClassifier</code>, <code>StratifiedKFold</code>, compare models on the same folds, tune hyperparameters with a grid or random search. (Part I sections 6, 8, 9.)</li>
+    <li><strong>Out-of-fold probabilities</strong>: <code>cross_val_predict(..., method="predict_proba")[:, 1]</code>.</li>
+    <li><strong>Curves and calibration</strong>: ROC / PR curves and their areas; reliability diagram, Brier score; calibrate if probabilities are used as numbers.</li>
+    <li><strong>Threshold</strong>: \( t^*=C_{FP}/(C_{FP}+C_{FN}) \) or <code>TunedThresholdClassifierCV</code> with a cost scorer, on training data.</li>
+    <li><strong>Imbalance</strong>: threshold first; class weights or in-fold resampling if needed; metrics: recall, precision, F1, balanced accuracy, AP.</li>
+    <li><strong>Final check on the test set, once</strong>: cost, recall, precision; then per-group selection rate, TPR, FPR, precision.</li>
+    <li><strong>After deployment</strong>: watch for leakage, covariate shift and concept drift; monitor and refit.</li>
+  </ol>
+
+  <h3>The reference tables of the slides for this half <a class="sref" data-p="89-102"></a></h3>
+  <table class="tbl compact">
+    <thead><tr><th>Need</th><th>Function / option</th><th>Scoring name</th></tr></thead>
+    <tbody>
+      <tr><td>class, probability, log-odds</td><td><code>predict(X)</code> (threshold 0.5), <code>predict_proba(X)[:, 1]</code>, <code>decision_function(X)</code></td><td></td></tr>
+      <tr><td>accuracy, precision, recall, F1</td><td><code>accuracy_score</code>, <code>precision_score</code>, <code>recall_score</code>, <code>f1_score</code>, <code>fbeta_score(beta=2)</code></td><td><code>accuracy</code>, <code>precision</code>, <code>recall</code>, <code>f1</code></td></tr>
+      <tr><td>specificity, balanced accuracy</td><td><code>recall_score(y, y_pred, pos_label=0)</code>, <code>balanced_accuracy_score</code></td><td><code>balanced_accuracy</code></td></tr>
+      <tr><td>the four counts</td><td><code>confusion_matrix(y, y_pred).ravel()</code> gives TN, FP, FN, TP; <code>classification_report</code></td><td></td></tr>
+      <tr><td>ranking</td><td><code>roc_auc_score</code>, <code>average_precision_score</code>, <code>roc_curve</code>, <code>precision_recall_curve</code></td><td><code>roc_auc</code>, <code>average_precision</code></td></tr>
+      <tr><td>probability quality</td><td><code>log_loss</code>, <code>brier_score_loss</code>, <code>calibration_curve</code>, <code>CalibratedClassifierCV(method="sigmoid"|"isotonic")</code>, <code>CalibrationDisplay</code></td><td><code>neg_log_loss</code>, <code>neg_brier_score</code></td></tr>
+      <tr><td>choose a threshold</td><td><code>cross_val_predict(..., method="predict_proba")</code>, <code>TunedThresholdClassifierCV(model, scoring=, cv=)</code>, <code>FixedThresholdClassifier(model, threshold=)</code>, <code>make_scorer(cost, greater_is_better=False)</code></td><td></td></tr>
+      <tr><td>imbalance</td><td><code>class_weight="balanced"</code>, <code>RandomOverSampler</code>, <code>RandomUnderSampler</code>, <code>SMOTE(k_neighbors=5)</code>, <code>imblearn.pipeline.make_pipeline(prep, sampler, model)</code></td><td></td></tr>
+      <tr><td>groups and agreement</td><td>flag rate per group (demographic parity), TPR and FPR per group (equalized odds), <code>cohen_kappa_score(a, b)</code></td><td></td></tr>
+    </tbody>
+  </table>
+  <p>The earlier reference slides (82 to 88 and 92 to 95: splits and fold generators, k-nearest neighbours, trees, logistic regression options, grid and random search, the naive Bayes family, text vectorizers) belong to <a href="a5a.html">part I</a>.</p>
+
+  <h3>Formula sheet</h3>
+  <div class="grid2">
+    <div class="card"><h4>From the confusion matrix</h4>
+      <p>\( \text{precision}=\frac{TP}{TP+FP} \), \( \text{recall}=\text{TPR}=\frac{TP}{TP+FN} \), \( \text{FPR}=\frac{FP}{FP+TN} \), \( \text{spec.}=1-\text{FPR} \), \( \text{bal.acc.}=\frac{\text{TPR}+\text{TNR}}{2} \), \( F_1=\frac{2PR}{P+R} \), \( \text{cost}=\frac{C_{FN}FN+C_{FP}FP}{n} \).</p></div>
+    <div class="card"><h4>Threshold and probabilities</h4>
+      <p>\( t^*=\frac{C_{FP}}{C_{FP}+C_{FN}} \) (1/6 here). \( \text{Brier}=\frac1n\sum(p_i-y_i)^2 \). AUC = P(random positive scores above random negative). PR baseline = prevalence.</p></div>
+    <div class="card"><h4>Imbalance</h4>
+      <p>\( w_k=\frac{n}{K\,n_k} \). Resample inside training folds only. Prefer balanced accuracy, F1, AP over accuracy.</p></div>
+    <div class="card"><h4>Agreement</h4>
+      <p>\( \kappa=\frac{p_o-p_e}{1-p_e} \), \( p_e=\sum_c p_1(c)p_2(c) \). Notebook: \( p_o=0.84 \), \( p_e=0.728 \), \( \kappa=0.412 \).</p></div>
+  </div>
+
+  <h3>Numbers of the notebook worth remembering</h3>
+  <table class="tbl compact num">
+    <thead><tr><th>Quantity</th><th>Value</th></tr></thead>
+    <tbody>
+      <tr><td>data, prevalence, split</td><td>1000 x 21; 30 % bad; 750 fit / 250 test</td></tr>
+      <tr><td>test confusion matrix at 0.5</td><td>[[147, 28], [37, 38]]; accuracy 0.740, precision 0.576, recall 0.507, specificity 0.840, balanced accuracy 0.673, F1 0.539, cost 0.852</td></tr>
+      <tr><td>refuse everyone</td><td>cost 0.7 (the share of good applicants)</td></tr>
+      <tr><td>OOF thresholds 0.1 / 0.3 / 0.5 / 0.7 / 0.9</td><td>recall 0.916 / 0.707 / 0.476 / 0.218 / 0.053; FPR 0.632 / 0.295 / 0.135 / 0.050 / 0.006</td></tr>
+      <tr><td>ROC AUC, AP (OOF)</td><td>0.775, 0.582 (prevalence 0.3)</td></tr>
+      <tr><td>Brier / log loss: LR, NB, NB isotonic</td><td>0.172 / 0.520; 0.329 / 3.567; 0.180 / 0.543</td></tr>
+      <tr><td>cost-optimal threshold</td><td>formula 1/6; grid minimum 0.15 (cost 0.544, against 0.881 at 0.5); tuned 0.132 (cost 0.534)</td></tr>
+      <tr><td>test, tuned threshold</td><td>cost 0.572, recall 0.880, precision 0.402; matrix [[77, 98], [9, 66]]</td></tr>
+      <tr><td>women / men</td><td>flag 0.714 / 0.630; TPR 0.900 / 0.867; FPR 0.596 / 0.547; bad rate 0.39 / 0.26</td></tr>
+      <tr><td>kappa</td><td>0.412; constant labeller 0</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Common mistakes, all in one place</h3>
+  <ul>
+    <li>Choosing a threshold, a calibration or a resampling on the test set; fitting the sampler or scaler before the split.</li>
+    <li>Reporting accuracy for a rare or asymmetric-cost problem.</li>
+    <li>Treating a high AUC as proof that the probabilities are right, or that a threshold exists that is good for the costs.</li>
+    <li>Using \( 1/2 \) when the costs are unequal; or \( C_{FN}/(C_{FP}+C_{FN}) \) instead of \( C_{FP}/(C_{FP}+C_{FN}) \).</li>
+    <li>Applying \( t^* \) to uncalibrated scores.</li>
+    <li>Believing one fairness criterion settles fairness; ignoring group size and proxies.</li>
+    <li>Calling a random split of time-ordered data safe.</li>
+  </ul>
+
+  <details class="reveal task">
+    <summary>Exam-style task A: the cost of a false negative is 10 and of a false positive 2. At which probability should a customer be flagged? Does a model with OOF cost curve minimum at 0.15 contradict this?</summary>
+    <p>\( t^* = 2/(2+10) = 1/6 \approx 0.167 \). No contradiction: \( t^* \) depends on the cost <em>ratio</em> (5 : 1 here too), and 0.15 is the empirical minimum of a noisy, flat curve; the two agree up to noise. Only if the probabilities are calibrated does the formula apply exactly.</p>
+  </details>
+  <details class="reveal task">
+    <summary>Exam-style task B: a fraud model, 1 % fraud, reports 99 % accuracy and ROC AUC 0.95. Is it good? Which metrics and which curve would you check, and how would you set the threshold?</summary>
+    <p>Not necessarily: 99 % is the accuracy of "never flag". The ROC AUC is insensitive to prevalence and can look good while precision is poor, because a small FPR on a huge negative class gives many false alarms. Check recall, precision, F1, balanced accuracy, the PR curve with its baseline of 0.01 and AP. Choose the threshold on out-of-fold probabilities by the cost of a missed fraud against the cost of an investigated false alarm (\( t^*=C_{FP}/(C_{FP}+C_{FN}) \) if calibrated); evaluate once on the untouched test set; resample, if at all, only inside the training folds.</p>
+  </details>
+  <details class="reveal task">
+    <summary>Exam-style task C: which line leaks?<br><code>X_res, y_res = SMOTE().fit_resample(X, y)</code> then <code>cross_val_score(model, X_res, y_res, cv=5)</code></summary>
+    <p>The resampling happens on all data before the split. Synthetic rows built from a rare row (and the row itself) land in both training and validation folds, so the score is optimistic. Fix: <code>cross_val_score(make_imbalanced_pipeline(prep, SMOTE(), model), X, y, cv=strata)</code>.</p>
+  </details>
+
+  <div class="quiz" data-section="s9"></div>
+</section>
+
+</main>
+<script src="../assets/manifest.js"></script>
+<script src="../assets/app.js"></script>
+<script>
+const TEST_DATA = "0.399:1m;0.395:0f;0.341:0f;0.053:0f;0.505:0m;0.125:1m;0.11:0m;0.559:0m;0.798:1f;0.667:0m;0.684:1m;0.146:0m;0.418:0m;0.296:0m;0.777:1f;0.741:0m;0.014:0m;0.025:0f;0.159:0f;0.021:0f;0.849:1m;0.143:0f;0.355:1f;0.174:0f;0.509:0m;0.218:0m;0.131:0m;0.596:0m;0.329:1m;0.504:0m;0.15:0m;0.357:1m;0.313:1m;0.809:1f;0.242:0m;0.542:1m;0.388:1m;0.081:0f;0.516:1m;0.149:0m;0.168:0m;0.218:0m;0.539:1f;0.047:0m;0.053:0m;0.238:1m;0.224:0m;0.653:0f;0.334:0m;0.101:0m;0.852:0m;0.069:0m;0.7:1f;0.056:0m;0.103:0m;0.76:0m;0.366:0f;0.539:1m;0.117:0m;0.046:0m;0.221:1m;0.283:0m;0.616:1f;0.465:0m;0.095:0f;0.351:0m;0.184:0m;0.636:1m;0.431:0m;0.044:0f;0.035:0f;0.044:0m;0.289:0f;0.06:0m;0.232:0f;0.036:0f;0.249:0m;0.088:0m;0.914:1f;0.91:1m;0.2:0m;0.437:0m;0.124:1f;0.332:0m;0.032:0m;0.109:0m;0.578:0f;0.256:1f;0.215:1f;0.625:0m;0.061:0f;0.34:0f;0.137:0f;0.176:0m;0.032:0m;0.115:0m;0.281:0m;0.364:0m;0.099:0m;0.58:0m;0.078:0f;0.027:0m;0.128:0m;0.012:0m;0.04:0m;0.31:0m;0.342:0m;0.076:0f;0.041:0m;0.348:0m;0.071:0m;0.239:1m;0.332:1f;0.033:0m;0.077:0f;0.084:0m;0.716:1m;0.669:1m;0.593:1m;0.831:0f;0.811:1m;0.065:0m;0.195:0f;0.069:1m;0.351:0m;0.269:0m;0.073:0f;0.081:0f;0.573:0m;0.43:1m;0.118:0m;0.582:1f;0.165:0f;0.08:0m;0.021:0m;0.387:1f;0.429:0m;0.058:0m;0.015:0m;0.03:0m;0.056:1m;0.022:0m;0.165:1f;0.857:1f;0.308:0m;0.08:0m;0.27:0m;0.024:0m;0.054:0m;0.467:1m;0.847:1m;0.453:1f;0.085:0m;0.109:0m;0.007:0m;0.578:0m;0.914:1f;0.143:0m;0.019:0m;0.79:1m;0.311:1f;0.104:0m;0.198:1m;0.326:1m;0.304:0f;0.343:0m;0.5:0m;0.219:0m;0.108:0f;0.108:0m;0.759:1f;0.047:1f;0.279:1m;0.732:1m;0.71:1m;0.09:0m;0.158:0f;0.014:0m;0.445:1m;0.021:0f;0.839:0m;0.014:0m;0.697:1m;0.685:1m;0.529:1f;0.701:0m;0.148:0m;0.109:0m;0.151:0f;0.223:0f;0.586:0f;0.781:1f;0.013:0m;0.508:0m;0.528:1f;0.068:0m;0.442:1f;0.006:0m;0.161:0m;0.036:0f;0.21:1m;0.023:0m;0.214:0m;0.467:0m;0.109:0m;0.106:1m;0.96:1f;0.702:0f;0.408:0m;0.045:1m;0.39:1m;0.259:0m;0.023:1m;0.702:0m;0.334:1m;0.434:0m;0.834:1m;0.749:0m;0.169:0f;0.092:0m;0.123:0f;0.045:0f;0.801:1f;0.087:0m;0.702:1f;0.487:1m;0.34:0f;0.146:0m;0.149:0m;0.726:1f;0.625:1m;0.147:0f;0.916:0f;0.018:0m;0.412:0m;0.477:0f;0.341:0m;0.192:0m;0.095:1f;0.164:0m;0.614:0f;0.457:1m;0.205:0m;0.031:0m;0.63:0m;0.582:0m;0.634:1m;0.262:0m;0.024:0m;0.18:0f";
+const OOF_DATA = "0.808:1;0.063:0;0.029:0;0.036:0;0.533:0;0.537:1;0.4:0;0.642:0;0.222:0;0.093:0;0.534:1;0.191:1;0.04:0;0.214:0;0.374:1;0.378:0;0.541:0;0.469:0;0.163:0;0.012:0;0.26:0;0.293:1;0.967:1;0.138:1;0.214:0;0.305:1;0.454:1;0.525:0;0.097:0;0.002:0;0.061:0;0.516:1;0.209:0;0.153:1;0.527:0;0.092:0;0.403:0;0.313:1;0.355:0;0.153:0;0.653:1;0.436:0;0.876:1;0.022:0;0.101:0;0.039:0;0.055:0;0.017:0;0.608:1;0.321:0;0.188:1;0.787:1;0.063:0;0.021:0;0.374:1;0.312:0;0.197:0;0.017:0;0.496:1;0.526:1;0.621:0;0.124:0;0.009:0;0.026:0;0.147:0;0.67:0;0.947:1;0.973:1;0.28:0;0.549:0;0.407:0;0.067:1;0.05:0;0.222:0;0.173:0;0.02:0;0.477:1;0.556:1;0.065:0;0.823:0;0.073:1;0.249:0;0.586:1;0.748:1;0.617:0;0.221:0;0.294:1;0.108:0;0.029:0;0.364:0;0.11:1;0.107:0;0.472:1;0.348:0;0.264:1;0.185:0;0.207:0;0.488:1;0.673:1;0.614:1;0.188:0;0.06:0;0.098:0;0.343:0;0.206:1;0.62:0;0.145:0;0.568:1;0.23:1;0.159:0;0.11:0;0.3:0;0.136:0;0.351:0;0.765:1;0.142:0;0.114:0;0.187:0;0.536:1;0.635:0;0.431:0;0.762:1;0.047:0;0.127:0;0.077:0;0.446:1;0.337:1;0.704:1;0.1:0;0.492:0;0.099:0;0.624:1;0.495:1;0.034:0;0.231:0;0.979:0;0.805:1;0.083:0;0.114:0;0.154:0;0.131:0;0.108:0;0.071:0;0.803:0;0.413:0;0.475:0;0.213:1;0.142:0;0.4:0;0.941:1;0.07:1;0.49:1;0.008:0;0.303:0;0.259:0;0.223:0;0.144:1;0.23:0;0.124:0;0.118:1;0.942:0;0.737:1;0.152:0;0.782:1;0.94:1;0.053:0;0.223:1;0.116:0;0.185:1;0.03:0;0.208:0;0.242:1;0.006:0;0.873:1;0.928:1;0.469:1;0.026:0;0.469:0;0.065:0;0.329:0;0.163:0;0.698:1;0.988:1;0.359:0;0.374:1;0.417:1;0.709:0;0.038:0;0.348:1;0.443:0;0.131:0;0.168:0;0.116:0;0.54:1;0.654:1;0.037:0;0.595:0;0.394:0;0.112:0;0.17:0;0.656:1;0.556:0;0.363:0;0.441:0;0.078:0;0.57:1;0.117:0;0.432:0;0.107:0;0.4:0;0.137:1;0.128:0;0.033:0;0.038:1;0.033:0;0.385:1;0.18:0;0.284:1;0.616:1;0.135:0;0.084:0;0.462:0;0.083:0;0.384:0;0.36:1;0.416:1;0.139:0;0.027:0;0.748:0;0.651:0;0.076:1;0.212:0;0.191:0;0.071:1;0.257:0;0.407:1;0.4:1;0.104:0;0.111:0;0.303:0;0.599:1;0.458:0;0.103:0;0.117:0;0.046:0;0.356:0;0.492:1;0.219:1;0.748:1;0.579:0;0.021:0;0.142:0;0.178:1;0.065:0;0.023:0;0.134:0;0.021:0;0.063:0;0.183:0;0.67:1;0.129:0;0.223:1;0.715:0;0.118:0;0.091:0;0.78:1;0.482:0;0.441:0;0.144:0;0.261:0;0.046:0;0.373:1;0.029:0;0.318:0;0.78:0;0.124:0;0.129:0;0.097:1;0.079:0;0.086:0;0.049:0;0.197:0;0.43:1;0.547:1;0.044:0;0.636:0;0.816:1;0.066:0;0.479:1;0.097:1;0.073:0;0.781:0;0.119:0;0.223:1;0.061:0;0.014:0;0.618:0;0.427:0;0.149:1;0.288:1;0.655:1;0.307:0;0.207:1;0.353:1;0.32:0;0.031:0;0.25:0;0.026:1;0.189:0;0.065:0;0.157:1;0.011:0;0.692:1;0.654:1;0.064:0;0.088:1;0.513:1;0.324:0;0.07:0;0.9:1;0.733:0;0.03:0;0.152:0;0.445:0;0.123:0;0.026:0;0.12:0;0.065:0;0.411:0;0.566:1;0.106:1;0.012:0;0.158:0;0.457:0;0.171:0;0.12:0;0.713:1;0.044:0;0.067:0;0.62:1;0.197:0;0.181:1;0.022:0;0.043:0;0.667:1;0.139:0;0.768:1;0.046:0;0.102:0;0.156:0;0.947:1;0.152:0;0.024:0;0.183:0;0.307:0;0.666:1;0.047:0;0.444:0;0.561:0;0.271:1;0.453:1;0.895:1;0.188:0;0.316:0;0.123:0;0.489:0;0.208:1;0.016:0;0.035:1;0.589:1;0.153:0;0.093:0;0.486:1;0.301:0;0.14:0;0.213:0;0.509:0;0.194:0;0.115:0;0.16:0;0.019:0;0.092:0;0.028:0;0.608:0;0.059:0;0.381:1;0.025:0;0.059:1;0.137:0;0.025:0;0.037:0;0.848:0;0.632:1;0.129:0;0.661:1;0.141:1;0.054:0;0.208:0;0.751:1;0.344:1;0.766:0;0.026:0;0.024:0;0.66:0;0.387:1;0.233:0;0.021:0;0.594:1;0.042:0;0.07:0;0.465:1;0.633:1;0.199:0;0.534:1;0.01:0;0.083:0;0.669:0;0.024:0;0.291:0;0.053:1;0.022:0;0.448:0;0.441:0;0.513:0;0.218:0;0.298:0;0.037:0;0.03:0;0.013:0;0.593:1;0.552:0;0.099:0;0.898:0;0.534:0;0.332:1;0.697:1;0.077:0;0.545:1;0.129:0;0.27:0;0.401:1;0.725:0;0.343:1;0.169:0;0.094:0;0.796:0;0.256:0;0.853:1;0.487:0;0.622:0;0.01:0;0.032:0;0.209:0;0.528:0;0.027:0;0.732:0;0.058:0;0.662:0;0.096:0;0.054:0;0.275:1;0.103:0;0.613:0;0.478:0;0.41:1;0.067:0;0.046:0;0.075:0;0.323:1;0.107:0;0.207:0;0.077:1;0.382:1;0.073:0;0.24:0;0.682:0;0.012:0;0.081:0;0.057:0;0.54:0;0.34:0;0.682:0;0.029:0;0.459:0;0.047:0;0.062:0;0.153:0;0.102:0;0.155:0;0.052:0;0.007:0;0.799:1;0.343:0;0.027:0;0.437:0;0.304:0;0.219:0;0.04:0;0.216:0;0.67:1;0.216:0;0.52:0;0.151:0;0.145:0;0.919:1;0.005:0;0.06:0;0.088:0;0.047:0;0.354:1;0.823:0;0.075:0;0.052:0;0.071:0;0.617:0;0.042:1;0.231:0;0.444:0;0.263:0;0.365:0;0.067:0;0.135:1;0.423:1;0.705:0;0.605:0;0.037:0;0.127:1;0.056:0;0.717:1;0.447:1;0.781:1;0.016:0;0.401:0;0.394:1;0.033:0;0.114:0;0.008:0;0.072:0;0.043:0;0.763:1;0.015:0;0.056:1;0.118:0;0.177:0;0.313:1;0.52:0;0.024:0;0.188:0;0.161:1;0.21:0;0.061:0;0.073:0;0.789:1;0.127:0;0.796:0;0.51:1;0.26:0;0.572:1;0.189:0;0.591:0;0.912:0;0.07:0;0.281:0;0.414:0;0.117:0;0.456:0;0.133:0;0.816:0;0.764:1;0.494:1;0.26:1;0.065:0;0.194:0;0.359:0;0.106:0;0.076:0;0.65:1;0.442:1;0.019:0;0.165:0;0.169:0;0.217:1;0.041:0;0.634:1;0.571:1;0.185:0;0.382:0;0.069:0;0.544:1;0.401:0;0.143:0;0.119:0;0.127:0;0.131:0;0.85:1;0.787:0;0.081:0;0.269:0;0.197:0;0.038:0;0.034:0;0.953:1;0.359:0;0.058:0;0.068:0;0.192:0;0.102:1;0.171:0;0.578:1;0.135:0;0.033:0;0.076:0;0.007:0;0.311:0;0.152:0;0.815:1;0.282:1;0.417:1;0.03:0;0.368:0;0.094:0;0.404:0;0.211:0;0.079:0;0.168:1;0.017:0;0.147:0;0.163:0;0.577:1;0.316:0;0.439:0;0.139:0;0.388:0;0.055:0;0.069:0;0.586:1;0.075:1;0.862:1;0.029:0;0.911:1;0.521:0;0.127:0;0.564:1;0.028:0;0.224:0;0.133:0;0.087:0;0.069:0;0.138:0;0.353:0;0.173:1;0.223:0;0.883:0;0.23:1;0.2:0;0.695:0;0.71:0;0.619:1;0.281:0;0.357:1;0.024:0;0.099:0;0.067:0;0.087:0;0.027:1;0.603:0;0.065:0;0.221:0;0.056:0;0.06:0;0.434:0;0.13:0;0.778:1;0.88:1;0.019:1;0.345:1;0.669:1;0.441:1;0.555:0;0.63:1;0.264:1;0.091:0;0.792:1;0.647:1;0.342:0;0.851:1;0.861:1;0.317:0;0.348:0;0.036:0;0.436:0;0.049:0;0.494:0;0.142:0;0.75:1;0.02:0;0.046:0;0.06:0;0.671:0;0.182:0;0.03:0;0.396:1;0.398:0;0.287:0;0.007:0;0.447:0;0.247:1;0.61:1;0.087:0;0.204:0;0.179:0;0.019:0;0.656:1;0.235:0;0.008:0;0.217:1;0.803:0;0.165:0;0.101:0;0.011:0;0.271:0;0.164:1;0.295:0;0.273:0;0.367:0;0.759:1;0.939:1;0.01:0;0.343:1;0.145:0;0.738:0;0.046:0;0.511:0;0.135:0;0.614:0;0.813:1;0.269:0;0.67:0;0.075:0;0.11:0;0.222:1;0.342:0;0.489:0;0.092:0;0.022:0;0.039:0;0.661:1;0.179:0;0.67:1;0.077:0";
+VNP.onReady(function () {
+  const S = VNP.stats, Phi = x => S.normalCdf(x, 0, 1), phi = x => S.normalPdf(x, 0, 1);
+  const f2 = (x, d) => VNP.fmt(x, d === undefined ? 3 : d);
+
+  /* ---------- 1. threshold explorer ---------- */
+  (function () {
+    const root = document.querySelector('#w-thr');
+    const pd_ = VNP.plot(root.querySelector('#w-thr-dist'), { w: 360, h: 270, x: [-4, 8], y: [0, 0.4], xlabel: 'score', ylabel: 'density x share', xticks: 6, yticks: 4 });
+    const pr_ = VNP.plot(root.querySelector('#w-thr-roc'), { w: 360, h: 270, x: [0, 1], y: [0, 1], xlabel: 'false positive rate', ylabel: 'recall (TPR)', xticks: 5, yticks: 5 });
+    const pp_ = VNP.plot(root.querySelector('#w-thr-pr'), { w: 360, h: 270, x: [0, 1], y: [0, 1], xlabel: 'recall', ylabel: 'precision', xticks: 5, yticks: 5 });
+    VNP.widget('#w-thr', function (v, el) {
+      const d = v.d, pi = v.pi, t = v.t;
+      const tpr = 1 - Phi(t - d), fpr = 1 - Phi(t);
+      const N = 1000, P = pi * N, Q = N - P;
+      const tp = tpr * P, fp = fpr * Q, fn = P - tp, tn = Q - fp;
+      const prec = (tp + fp) > 1e-9 ? tp / (tp + fp) : 1;
+      // distributions
+      const ymax = Math.max((1 - pi) * phi(0), pi * phi(0), 0.05) * 1.15;
+      pd_.clear(); pd_.domain({ x: [-4, 8], y: [0, ymax] });
+      const xs = S.linspace(-4, 8, 241);
+      pd_.area(xs.map(x => [x, (1 - pi) * phi(x)]), { color: 'var(--c1)', opacity: 0.25 });
+      pd_.area(xs.map(x => [x, pi * phi(x - d)]), { color: 'var(--c2)', opacity: 0.25 });
+      pd_.area(xs.filter(x => x >= t).map(x => [x, (1 - pi) * phi(x)]), { color: 'var(--c1)', opacity: 0.55 });
+      pd_.area(xs.filter(x => x >= t).map(x => [x, pi * phi(x - d)]), { color: 'var(--c2)', opacity: 0.55 });
+      pd_.line(xs.map(x => [x, (1 - pi) * phi(x)]), { color: 'var(--c1)', width: 2 });
+      pd_.line(xs.map(x => [x, pi * phi(x - d)]), { color: 'var(--c2)', width: 2 });
+      pd_.vline(t, { color: 'var(--ink)', label: 't' });
+      // curves
+      const ts = S.linspace(9, -5, 281);
+      const roc = ts.map(u => [1 - Phi(u), 1 - Phi(u - d)]);
+      pr_.clear();
+      pr_.seg(0, 0, 1, 1, { color: 'var(--ink-3)', dash: '5 4' });
+      pr_.line(roc, { color: 'var(--c1)', width: 2.5 });
+      pr_.dots([[fpr, tpr]], { r: 6, color: 'var(--accent)' });
+      const pc = ts.map(u => {
+        const r = 1 - Phi(u - d), f = 1 - Phi(u), a = pi * r, b = (1 - pi) * f;
+        return [r, (a + b) > 1e-12 ? a / (a + b) : 1];
+      });
+      pp_.clear();
+      pp_.hline(pi, { color: 'var(--ink-3)' });
+      pp_.line(pc, { color: 'var(--c2)', width: 2.5 });
+      pp_.dots([[tpr, prec]], { r: 6, color: 'var(--accent)' });
+      // AP = sum (R_k - R_{k-1}) P_k
+      let ap = 0, rprev = 0;
+      pc.forEach(function (q) { ap += Math.max(0, q[0] - rprev) * q[1]; rprev = Math.max(rprev, q[0]); });
+      VNP.out(el, { tp: Math.round(tp), fp: Math.round(fp), fn: Math.round(fn), tn: Math.round(tn),
+        tpr: f2(tpr), fpr: f2(fpr), prec: f2(prec), auc: f2(Phi(d / Math.SQRT2)), ap: f2(ap) });
+    });
+  })();
+
+  /* ---------- 2. calibration ---------- */
+  (function () {
+    const root = document.querySelector('#w-cal');
+    const plot = VNP.plot(root.querySelector('.plot-host'), { w: 460, h: 330, x: [0, 1], y: [0, 1], xlabel: 'mean predicted probability', ylabel: 'observed share of positives', xticks: 5, yticks: 5 });
+    const sig = z => 1 / (1 + Math.exp(-z));
+    const zs = S.linspace(-4, 3, 36);
+    const w0 = zs.map(z => Math.exp(-0.5 * Math.pow((z + 0.8) / 1.4, 2)));
+    const W = S.sum(w0), w = w0.map(x => x / W);
+    function scores(k) {
+      let br = 0, ll = 0;
+      zs.forEach(function (z, i) {
+        const p = Math.min(Math.max(sig(z), 1e-9), 1 - 1e-9), q = sig(k * z);
+        br += w[i] * (q * Math.pow(1 - p, 2) + (1 - q) * p * p);
+        ll += w[i] * (-q * Math.log(p) - (1 - q) * Math.log(1 - p));
+      });
+      return [br, ll];
+    }
+    VNP.widget('#w-cal', function (v, el, action) {
+      if (action === 'fix') { el.querySelector('[name=k]').value = 1; v.k = 1; el.querySelector('output[data-for=k]').textContent = '1'; }
+      const k = v.k;
+      plot.clear();
+      plot.seg(0, 0, 1, 1, { color: 'var(--ink-3)', dash: '5 4' });
+      const pts = zs.map(z => [sig(z), sig(k * z)]);
+      plot.line(pts, { color: 'var(--c2)', width: 2.5 });
+      const sel = pts.filter((_, i) => i % 4 === 2);
+      plot.dots(sel, { r: 4.5, color: 'var(--c2)' });
+      const s = scores(k), s1 = scores(1);
+      const verdict = k < 0.9 ? 'over-confident' : (k > 1.1 ? 'under-confident' : 'calibrated');
+      VNP.out(el, { brier: f2(s[0]), best: f2(s1[0]), ll: f2(s[1]), verdict: verdict });
+    });
+  })();
+
+  /* ---------- 3. cost threshold ---------- */
+  (function () {
+    const root = document.querySelector('#w-cost');
+    const pairs = OOF_DATA.split(';').map(function (s) { const a = s.split(':'); return [parseFloat(a[0]), parseInt(a[1], 10)]; });
+    const n = pairs.length;
+    function cost(t, cfn, cfp) {
+      let fn = 0, fp = 0;
+      for (let i = 0; i < n; i++) {
+        const flag = pairs[i][0] >= t;
+        if (!flag && pairs[i][1] === 1) fn++;
+        if (flag && pairs[i][1] === 0) fp++;
+      }
+      return (cfn * fn + cfp * fp) / n;
+    }
+    const plot = VNP.plot(root.querySelector('.plot-host'), { w: 640, h: 300, x: [0, 1], y: [0, 2], xlabel: 'threshold', ylabel: 'cost per applicant', xticks: 10, yticks: 5 });
+    VNP.widget('#w-cost', function (v, el) {
+      const cfn = v.cfn, cfp = v.cfp, tstar = cfp / (cfp + cfn);
+      const grid = S.range(0.02, 0.9801, 0.01);
+      const curve = grid.map(t => [t, cost(t, cfn, cfp)]);
+      let best = curve[0];
+      curve.forEach(function (c) { if (c[1] < best[1]) best = c; });
+      const ymax = Math.max(0.5, S.max(curve.map(c => c[1]))) * 1.08;
+      plot.clear(); plot.domain({ x: [0, 1], y: [0, ymax] });
+      plot.line(curve, { color: 'var(--c1)', width: 2.5 });
+      plot.vline(0.5, { color: 'var(--ink-3)', label: '0.5' });
+      plot.vline(tstar, { color: 'var(--good)', label: 't*' });
+      plot.dots([[best[0], best[1]]], { r: 5.5, color: 'var(--c2)' });
+      plot.dots([[v.t, cost(v.t, cfn, cfp)]], { r: 5, color: 'var(--accent)' });
+      VNP.out(el, { tstar: f2(tstar), cstar: f2(cost(tstar, cfn, cfp)), tmin: f2(best[0], 2), cmin: f2(best[1]),
+        c05: f2(cost(0.5, cfn, cfp)), ct: f2(cost(v.t, cfn, cfp)) });
+    });
+  })();
+
+  /* ---------- 4. accuracy paradox ---------- */
+  (function () {
+    const root = document.querySelector('#w-imb');
+    const plot = VNP.plot(root.querySelector('.plot-host'), { w: 640, h: 300, x: [0, 0.5], y: [0, 1], xlabel: 'prevalence of the positive class', ylabel: 'score', xticks: 10, yticks: 5 });
+    function m(pi, tpr, fpr) {
+      const tp = pi * tpr, fp = (1 - pi) * fpr, prec = (tp + fp) > 1e-12 ? tp / (tp + fp) : 0;
+      return { acc: tp + (1 - pi) * (1 - fpr), ba: (tpr + 1 - fpr) / 2, prec: prec, f1: (prec + tpr) > 1e-12 ? 2 * prec * tpr / (prec + tpr) : 0 };
+    }
+    VNP.widget('#w-imb', function (v, el) {
+      const xs = S.range(0.005, 0.5001, 0.005);
+      plot.clear();
+      plot.line(xs.map(x => [x, 1 - x]), { color: 'var(--c1)', width: 2.5 });
+      plot.line(xs.map(x => [x, m(x, v.tpr, v.fpr).acc]), { color: 'var(--c2)', width: 2.5 });
+      plot.line(xs.map(x => [x, m(x, v.tpr, v.fpr).ba]), { color: 'var(--c3)', width: 2.5 });
+      plot.line(xs.map(x => [x, m(x, v.tpr, v.fpr).f1]), { color: 'var(--c4)', width: 2.5 });
+      plot.vline(v.pi, { color: 'var(--ink-3)' });
+      plot.text(0.012, 0.965, 'accuracy, never flag', { color: 'var(--c1)', anchor: 'start', size: 11 });
+      plot.text(0.012, 0.14, 'F1 (real)', { color: 'var(--c4)', anchor: 'start', size: 11 });
+      plot.text(0.49, 0.03, 'accuracy (real)', { color: 'var(--c2)', anchor: 'end', size: 11 });
+      plot.text(0.49, 0.5 + 0.03, 'balanced acc. (real)', { color: 'var(--c3)', anchor: 'end', size: 11 });
+      const c = m(v.pi, v.tpr, v.fpr);
+      VNP.out(el, { accN: f2(1 - v.pi), baN: '0.500', accC: f2(c.acc), baC: f2(c.ba), prec: f2(c.prec), f1: f2(c.f1), wpos: f2(1 / (2 * v.pi), 2) });
+    });
+  })();
+
+  /* ---------- 5. kappa ---------- */
+  (function () {
+    const root = document.querySelector('#w-kappa');
+    function setv(el, v, name, val) { el.querySelector('[name=' + name + ']').value = val; v[name] = val; }
+    VNP.widget('#w-kappa', function (v, el, action) {
+      if (action === 'nb') { setv(el, v, 'a', 76); setv(el, v, 'b', 4); setv(el, v, 'c', 12); setv(el, v, 'd', 8); }
+      if (action === 'const') { setv(el, v, 'a', 80); setv(el, v, 'b', 0); setv(el, v, 'c', 20); setv(el, v, 'd', 0); }
+      if (action === 'perfect') { setv(el, v, 'a', 80); setv(el, v, 'b', 0); setv(el, v, 'c', 0); setv(el, v, 'd', 20); }
+      const a = +v.a || 0, b = +v.b || 0, c = +v.c || 0, d = +v.d || 0, n = a + b + c + d;
+      if (n === 0) { VNP.out(el, { n: '0', po: '-', p1: '-', p2: '-', pe: '-', kappa: '-', band: '-' }); return; }
+      const po = (a + d) / n;
+      const h1 = (a + b) / n, l1 = (a + c) / n;
+      const p1 = h1 * l1, p2 = (1 - h1) * (1 - l1), pe = p1 + p2;
+      const kappa = pe < 1 ? (po - pe) / (1 - pe) : NaN;
+      let band = '-';
+      if (isFinite(kappa)) band = kappa < 0 ? 'worse than chance' : kappa < 0.2 ? 'slight' : kappa < 0.4 ? 'fair' : kappa < 0.6 ? 'moderate' : kappa < 0.8 ? 'substantial' : 'almost perfect';
+      VNP.out(el, { n: String(n), po: f2(po), p1: f2(p1), p2: f2(p2), pe: f2(pe), kappa: isFinite(kappa) ? f2(kappa) : 'undefined', band: band });
+    });
+  })();
+
+  /* ---------- 6. fairness ---------- */
+  (function () {
+    const rows = TEST_DATA.split(';').map(function (s) { const a = s.split(':'); return { p: parseFloat(a[0]), y: parseInt(a[1], 10), g: a[1].slice(-1) }; });
+    const tbl = document.querySelector('#w-fair-tbl');
+    function rates(g, t) {
+      let n = 0, bad = 0, flag = 0, tp = 0, fp = 0, good = 0;
+      rows.forEach(function (r) {
+        if (r.g !== g) return;
+        n++; if (r.y === 1) bad++; else good++;
+        if (r.p >= t) { flag++; if (r.y === 1) tp++; else fp++; }
+      });
+      return { n: n, bad: bad / n, flag: flag / n, tpr: bad ? tp / bad : 0, fpr: good ? fp / good : 0, prec: flag ? tp / flag : NaN, flags: flag };
+    }
+    VNP.widget('#w-fair', function (v, el) {
+      let tm = v.tm;
+      if (v.lock) { tm = v.tf; const i = el.querySelector('[name=tm]'); i.value = tm; const o = el.querySelector('output[data-for=tm]'); if (o) o.textContent = String(tm); }
+      const F = rates('f', v.tf), M = rates('m', tm);
+      const fm = x => isFinite(x) ? f2(x) : 'n/a';
+      tbl.innerHTML = '<thead><tr><th></th><th>applicants</th><th>bad rate</th><th>flag rate</th><th>TPR</th><th>FPR</th><th>precision</th></tr></thead><tbody>' +
+        '<tr><th>women</th><td>' + F.n + '</td><td>' + f2(F.bad) + '</td><td>' + f2(F.flag) + '</td><td>' + f2(F.tpr) + '</td><td>' + f2(F.fpr) + '</td><td>' + fm(F.prec) + '</td></tr>' +
+        '<tr><th>men</th><td>' + M.n + '</td><td>' + f2(M.bad) + '</td><td>' + f2(M.flag) + '</td><td>' + f2(M.tpr) + '</td><td>' + f2(M.fpr) + '</td><td>' + fm(M.prec) + '</td></tr>' +
+        '<tr><th>gap</th><td></td><td>' + f2(Math.abs(F.bad - M.bad)) + '</td><td>' + f2(Math.abs(F.flag - M.flag)) + '</td><td>' + f2(Math.abs(F.tpr - M.tpr)) + '</td><td>' + f2(Math.abs(F.fpr - M.fpr)) + '</td><td>' + (isFinite(F.prec) && isFinite(M.prec) ? f2(Math.abs(F.prec - M.prec)) : 'n/a') + '</td></tr></tbody>';
+      const tol = v.tol;
+      const ok = (a, b) => Math.abs(a - b) <= tol;
+      const mark = b => b ? 'holds' : 'violated';
+      const pp = isFinite(F.prec) && isFinite(M.prec) ? mark(ok(F.prec, M.prec)) : 'n/a';
+      VNP.out(el, { dp: mark(ok(F.flag, M.flag)), eo: mark(ok(F.tpr, M.tpr)), eqo: mark(ok(F.tpr, M.tpr) && ok(F.fpr, M.fpr)), pp: pp });
+    });
+  })();
+});
+</script>
+</body>
+</html>

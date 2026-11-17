@@ -1,0 +1,1162 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>L5 · Supervised learning II: classification, trees and ensembles — I2DS exam prep</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-page="l5">
+<main class="page">
+
+<header class="page-head">
+  <p class="eyebrow">Lecture 5</p>
+  <h1>Supervised learning II: classification, trees and ensembles</h1>
+  <p class="lede">Lecture 4 predicted a number; this lecture predicts a class. You learn logistic regression and its odds, decision trees and their impurity measures, bagging, random forests and boosting, naive Bayes, and how to compare all of them fairly. Almost every formula comes with a number you can recompute by hand.</p>
+</header>
+
+<div class="callout key">
+  <strong class="callout-title">What you must know for the exam</strong>
+  <ul>
+    <li>Convert between probability, odds and log-odds; compute a logistic prediction from given coefficients; find the decision boundary for a threshold; read \( e^{\beta} \) as an odds ratio.</li>
+    <li>Fill a confusion matrix and compute accuracy, precision, recall, specificity and F1; say what a lower threshold does.</li>
+    <li>Compute Gini, entropy and misclassification error of a node, the weighted impurity of a split and the information gain; pick the best split by hand (restaurant example).</li>
+    <li>Explain greedy growth, why a full tree overfits, and cost-complexity pruning \( R(T)+\alpha|T| \) with \( \alpha \) chosen by cross-validation.</li>
+    <li>Explain why bagging reduces variance, the 63% / 37% bootstrap split, the out-of-bag error, and what \( m\approx\sqrt{p} \) does in a random forest.</li>
+    <li>Run AdaBoost (weights, \( \alpha_m \), re-weighting) and gradient boosting (residuals, learning rate) by hand; contrast boosting with bagging.</li>
+    <li>Classify with naive Bayes by counting, use Laplace smoothing, and apply it to text.</li>
+    <li>Explain permutation importance and the protocol for a fair comparison of classifiers.</li>
+  </ul>
+</div>
+
+<section id="s1">
+  <h2>Classification and logistic regression</h2>
+  <p><strong>Classification</strong> predicts a category (a <em>class</em> or <em>label</em>) instead of a number <a class="sref" data-p="4-5"></a>. Typical tasks: spam or not spam, loan default yes/no, ill/healthy, which digit 0-9. Most classifiers work in two stages: they first estimate a <strong>probability per class</strong> (for example \( P(\text{default}) = 0.12 \)), and a <strong>threshold</strong> then turns the probability into a class. The threshold is a separate decision, made from the costs of the two types of error.</p>
+
+  <h3>The vocabulary of the lecture</h3>
+  <table class="tbl compact">
+    <thead><tr><th>Term</th><th>Meaning</th><th>Example (Default data)</th></tr></thead>
+    <tbody>
+      <tr><th>Class (label)</th><td>One of the possible answers</td><td>default: Yes or No</td></tr>
+      <tr><th>Positive class</th><td>The class we want to detect, coded 1</td><td>Yes, the holder defaults</td></tr>
+      <tr><th>Probability \( p \)</th><td>Chance of the positive class, between 0 and 1</td><td>\( p = 0.12 \)</td></tr>
+      <tr><th>Odds \( p/(1-p) \)</th><td>How many times more likely Yes than No</td><td>\( p = 0.8 \to \) odds 4 ("4 to 1")</td></tr>
+      <tr><th>Log-odds</th><td>Logarithm of the odds; any real number</td><td>odds 4 \( \to \) log-odds 1.39</td></tr>
+      <tr><th>Threshold</th><td>Cut-off that turns \( p \) into a class</td><td>predict Yes if \( p \ge 0.5 \)</td></tr>
+      <tr><th>Decision boundary</th><td>Where the predicted class changes</td><td>balance \( \approx \) $1,936 for threshold 0.5</td></tr>
+      <tr><th>Confusion matrix</th><td>Table of predicted against actual classes</td><td>TP, FP, FN, TN</td></tr>
+      <tr><th>Impurity</th><td>How mixed the classes in a tree node are</td><td>Gini, entropy</td></tr>
+      <tr><th>Ensemble</th><td>Many models combined into one prediction</td><td>random forest, boosting</td></tr>
+    </tbody>
+  </table>
+
+  <h3>The running example: ISLR Default data</h3>
+  <p>The <em>Default</em> data record 10,000 credit-card holders: monthly <code>balance</code>, annual <code>income</code>, <code>student</code> status and whether the holder <code>default</code>ed <a class="sref" data-p="7"></a>. Only <strong>3.3%</strong> default, so the classes are strongly <strong>imbalanced</strong>: a model that always says "no default" is right 96.7% of the time and detects nobody. Defaulters concentrate at high balances; income separates the classes only weakly. This is a descriptive pattern; predictive value needs evaluation on held-out rows. Probabilistic classifiers give class probabilities; other classifiers give only a score or a label.</p>
+
+  <h3>Why not just linear regression?</h3>
+  <p>Code default = 1 and no default = 0 and fit a straight line by least squares <a class="sref" data-p="8"></a>. It does estimate \( P(\text{default}\mid\text{balance}) \), but a line cannot respect the bounds of a probability: it predicts <strong>negative</strong> probabilities for 31% of the holders (and can exceed 1 for other data). With more than two <em>unordered</em> classes a numeric coding (1, 2, 3) imposes an order and equal spacing that do not exist. Logistic regression instead models the probability with an S-shaped curve bounded by 0 and 1. Both fits use the same predictor; only the <em>link</em> between the linear predictor and the probability differs.</p>
+
+  <h3>The logistic model and the odds</h3>
+  <p>Logistic regression models \( p(X)=P(Y=1\mid X) \) in two steps <a class="sref" data-p="9"></a>: first a linear score \( z=\beta_0+\beta_1X \), then the S-curve (the <em>sigmoid</em>) that squeezes any real \( z \) into (0, 1).</p>
+  <div class="formula">
+    \[ p(X)=\frac{1}{1+e^{-z}},\qquad z=\beta_0+\beta_1X \qquad\Longleftrightarrow\qquad \log\frac{p(X)}{1-p(X)}=\beta_0+\beta_1X \]
+    <span class="cap">The model is a straight line on the log-odds scale. Coefficients are estimated by maximum likelihood.</span>
+  </div>
+  <p>Three scales describe the same chance <a class="sref" data-p="10"></a>. The <strong>odds</strong> \( p/(1-p) \) say how many times more likely Yes is than No; they range over \( (0,\infty) \). The <strong>log-odds</strong> (logit) range over \( (-\infty,+\infty) \), which is exactly what a line \( \beta_0+\beta_1x \) can produce. That is the reason for the logarithm.</p>
+  <table class="tbl num">
+    <thead><tr><th>Probability \( p \)</th><th>Odds \( p/(1-p) \)</th><th>Log-odds</th><th>In words</th></tr></thead>
+    <tbody>
+      <tr><td>0.1</td><td>0.11</td><td>&minus;2.20</td><td>1 Yes for every 9 No</td></tr>
+      <tr><td>0.2</td><td>0.25</td><td>&minus;1.39</td><td>1 Yes for every 4 No</td></tr>
+      <tr><td>0.5</td><td>1</td><td>0</td><td>even chance</td></tr>
+      <tr><td>0.8</td><td>4</td><td>+1.39</td><td>4 Yes for every 1 No</td></tr>
+      <tr><td>0.9</td><td>9</td><td>+2.20</td><td>9 Yes for every 1 No</td></tr>
+      <tr><th>Range</th><th>0 to \( \infty \)</th><th>\( -\infty \) to \( +\infty \)</th><th>0 to 1 for \( p \)</th></tr>
+    </tbody>
+  </table>
+  <p>Going back: odds \( = e^{\text{log-odds}} \) and \( p=\text{odds}/(1+\text{odds}) \). Example: log-odds 0.35 gives odds \( e^{0.35}=1.42 \) and \( p=1.42/2.42=0.59 \).</p>
+
+  <div class="widget" id="w-odds">
+    <div class="widget-title">Probability, odds and log-odds: one idea, three scales</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Probability p <input type="range" name="p" min="0.01" max="0.99" step="0.01" value="0.8"> <output data-for="p"></output></label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="p"></b><span>probability p</span></div>
+        <div class="stat"><b data-out="odds"></b><span>odds p/(1&minus;p)</span></div>
+        <div class="stat"><b data-out="lo"></b><span>log-odds</span></div>
+        <div class="stat"><b data-out="words"></b><span>in words</span></div>
+      </div>
+      <p class="note">Slide p to 0.5: odds 1, log-odds 0. Push it toward 0.99: the odds explode but the log-odds grow slowly; the curve shows the sigmoid that maps log-odds back to p.</p>
+    </div>
+  </div>
+
+  <h3>Worked example: from card balance to probability of default</h3>
+  <p>Fitted on balance alone <a class="sref" data-p="12"></a>: \( z=-10.65+0.0055\cdot\text{balance} \).</p>
+  <ol class="steps">
+    <li><strong>Balance $1,000:</strong> \( z=-10.65+5.50=-5.15 \), so \( p=1/(1+e^{5.15})\approx 0.006=0.6\% \).</li>
+    <li><strong>Balance $2,000:</strong> \( z=-10.65+11.00=0.35 \), so \( p=1/(1+e^{-0.35})\approx 0.59=59\% \).</li>
+    <li><strong>Odds ratio:</strong> every extra $100 adds \( 100\cdot 0.0055=0.55 \) to the log-odds, so the odds are multiplied by \( e^{0.55}\approx 1.73 \). The probability does <em>not</em> grow by a fixed amount: the effect on \( p \) is largest around \( p=0.5 \) and tiny in the tails.</li>
+    <li><strong>Decision boundary for threshold 0.5:</strong> \( p\ge 0.5 \iff z\ge 0 \iff \text{balance}\ge 10.65/0.0055\approx \$1{,}936 \).</li>
+  </ol>
+  <div class="callout warn"><strong class="callout-title">Common mistake</strong><p>"A $100 increase raises the probability by 0.55." Wrong twice: 0.55 is a change of the <em>log-odds</em>, and a one-unit change of \( x \) multiplies the odds by \( e^{\beta_1} \) (here \( e^{0.0055}=1.0055 \) per dollar). A coefficient of 0 means odds ratio 1: no effect.</p></div>
+
+  <div class="widget" id="w-logit">
+    <div class="widget-title">The logistic curve: coefficients, threshold and decision boundary</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>&beta;&#8320; (intercept) <input type="range" name="b0" min="-16" max="-4" step="0.05" value="-10.65"> <output data-for="b0"></output></label>
+        <label>&beta;&#8321; per $1,000 <input type="range" name="b1" min="1" max="12" step="0.05" value="5.5"> <output data-for="b1"></output></label>
+        <label>Threshold c <input type="range" name="c" min="0.05" max="0.95" step="0.01" value="0.5"> <output data-for="c"></output></label>
+        <button class="btn small" type="button" data-action="reset">Reset to the Default model</button>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="p1"></b><span>P(default) at $1,000</span></div>
+        <div class="stat"><b data-out="p2"></b><span>P(default) at $2,000</span></div>
+        <div class="stat"><b data-out="or100"></b><span>odds ratio per $100</span></div>
+        <div class="stat"><b data-out="bound"></b><span>boundary balance ($)</span></div>
+      </div>
+      <p class="note">Defaults reproduce the slide: 0.58%, 58.7% (about 0.6% and 59%), 1.73 and boundary $1,936. Raise the threshold and the boundary moves right (fewer flagged); a larger &beta;&#8321; makes the S steeper; &beta;&#8320; shifts it sideways. (&beta;&#8321; is shown per $1,000, so 5.5 means 0.0055 per dollar.)</p>
+    </div>
+  </div>
+
+  <h3>Multiple logistic regression</h3>
+  <p>With balance, income and student status, the model is fitted the same way <a class="sref" data-p="13"></a>. The <strong>student</strong> coefficient is about &minus;0.65: at fixed balance and income, being a student lowers the log-odds by 0.65, which multiplies the odds by \( e^{-0.65}=0.52 \). This is an <em>association</em>, not a causal effect. The decision boundary \( p(X)=c \) is a <strong>hyperplane</strong> in the original features, because the log-odds are linear. Lowering the threshold from 0.5 to 0.1 flags more holders and trades missed defaults for false alarms. A curved boundary needs nonlinear features (squares, products); trees (section 2) learn such shapes directly.</p>
+
+  <h3>Likelihood, log loss and regularisation</h3>
+  <p>Maximum likelihood chooses the \( \beta \) that make the observed classes most probable. This equals minimising the <strong>log loss</strong> <a class="sref" data-p="11"></a>:</p>
+  <div class="formula">
+    \[ \text{log loss}=\frac1n\sum_{i=1}^{n}\ell_i,\qquad \ell_i=\begin{cases}-\log p_i & y_i=1\\ -\log(1-p_i) & y_i=0\end{cases} \]
+    <span class="cap">Average loss per row; confident wrong predictions are punished hardest.</span>
+  </div>
+  <table class="tbl num compact">
+    <thead><tr><th>\( p \) (predicted P(Yes))</th><th>0.1</th><th>0.3</th><th>0.7</th><th>0.9</th></tr></thead>
+    <tbody>
+      <tr><th>Loss if \( y=1 \)</th><td>2.30</td><td>1.20</td><td>0.36</td><td>0.11</td></tr>
+      <tr><th>Loss if \( y=0 \)</th><td>0.11</td><td>0.36</td><td>1.20</td><td>2.30</td></tr>
+    </tbody>
+  </table>
+  <p>An <strong>L2 penalty</strong>, as in ridge, keeps the coefficients small; standardise the predictors first. If the classes are perfectly separated, the unpenalised coefficients grow without limit (the likelihood keeps improving); the penalty prevents this.</p>
+
+  <h3>The confusion matrix</h3>
+  <p>Rows are the actual classes, columns the predicted ones <a class="sref" data-p="14-15"></a>. Slide example: an illustrative sample of 100 records.</p>
+  <table class="tbl num">
+    <thead><tr><th>Actual / predicted</th><th>Predicted positive</th><th>Predicted negative</th></tr></thead>
+    <tbody>
+      <tr><th>Actual positive (10)</th><td class="good">TP = 5 (caught a defaulter)</td><td class="bad">FN = 5 (missed a defaulter)</td></tr>
+      <tr><th>Actual negative (90)</th><td class="bad">FP = 10 (false alarm)</td><td class="good">TN = 80 (correctly left alone)</td></tr>
+    </tbody>
+  </table>
+  <div class="grid2">
+    <div class="card"><h4>Accuracy</h4><p>\( \dfrac{TP+TN}{n}=\dfrac{85}{100}=0.85 \). Share correct. Misleading on imbalanced data.</p></div>
+    <div class="card"><h4>Precision</h4><p>\( \dfrac{TP}{TP+FP}=\dfrac{5}{15}=0.33 \). Of the 15 flagged, how many really defaulted? Few false alarms means high precision.</p></div>
+    <div class="card"><h4>Recall (sensitivity)</h4><p>\( \dfrac{TP}{TP+FN}=\dfrac{5}{10}=0.50 \). Of the 10 real defaulters, how many did we find? Few misses means high recall.</p></div>
+    <div class="card"><h4>F1</h4><p>\( \dfrac{2PR}{P+R}=\dfrac{2\cdot0.33\cdot0.5}{0.83}=0.40 \). Harmonic mean of precision and recall; ignores the true negatives.</p></div>
+  </div>
+  <p><strong>Specificity</strong> is the recall of the negative class: \( TN/(TN+FP)=80/90=0.89 \). A majority-negative baseline (always "no default") has accuracy 0.90 in this sample but recall 0 and F1 0: accuracy hides the failure. A smoke alarm that rings at every toast has high recall but low precision; one that rarely rings has the opposite problem. <strong>Lowering the threshold</strong> catches more defaulters (recall up) but raises more false alarms (precision down); the costs of the two errors decide the threshold (Lecture 6 treats this).</p>
+  <p>Other metrics named on the slide: <strong>ROC AUC</strong> measures ranking across all thresholds (the probability that a random positive scores higher than a random negative); <strong>log loss</strong> and the <strong>Brier score</strong> evaluate the probabilities rather than one thresholded decision. A high AUC alone does not mean the probabilities are calibrated.</p>
+
+  <div class="widget" id="w-conf">
+    <div class="widget-title">Confusion matrix from two score distributions</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Threshold <input type="range" name="t" min="0" max="1" step="0.01" value="0.5"> <output data-for="t"></output></label>
+        <label>Positive share of the data <input type="range" name="prev" min="0.03" max="0.5" step="0.01" value="0.1"> <output data-for="prev"></output></label>
+        <label>Separation of the classes <input type="range" name="sep" min="0.1" max="0.7" step="0.01" value="0.35"> <output data-for="sep"></output></label>
+      </div>
+      <div class="plot-host"></div>
+      <table class="tbl num compact">
+        <thead><tr><th></th><th>Predicted +</th><th>Predicted &minus;</th></tr></thead>
+        <tbody>
+          <tr><th>Actual +</th><td class="good" data-out="tp"></td><td class="bad" data-out="fn"></td></tr>
+          <tr><th>Actual &minus;</th><td class="bad" data-out="fp"></td><td class="good" data-out="tn"></td></tr>
+        </tbody>
+      </table>
+      <div class="readout">
+        <div class="stat"><b data-out="acc"></b><span>accuracy</span></div>
+        <div class="stat"><b data-out="prec"></b><span>precision</span></div>
+        <div class="stat"><b data-out="rec"></b><span>recall</span></div>
+        <div class="stat"><b data-out="spec"></b><span>specificity</span></div>
+        <div class="stat"><b data-out="f1"></b><span>F1</span></div>
+      </div>
+      <p class="note">1,000 holders; model scores are normal with sd 0.15 around 0.5 &minus; sep/2 (negatives, blue) and 0.5 + sep/2 (positives, red). Move the threshold left: recall rises, precision and specificity fall. Make positives rare (3%): accuracy stays high while precision collapses.</p>
+    </div>
+  </div>
+
+  <details class="reveal task">
+    <summary>Exam-style task: a logistic model has \( \beta_0=-4 \) and \( \beta_1=0.8 \) for a hours-studied variable. (a) P(pass) at 6 hours. (b) Odds ratio per extra hour. (c) The number of hours at which P = 0.5.</summary>
+    <p>(a) \( z=-4+0.8\cdot 6=0.8 \), \( p=1/(1+e^{-0.8})=0.690 \). (b) \( e^{0.8}=2.23 \): each extra hour multiplies the odds of passing by 2.2. (c) \( z=0 \Rightarrow x=4/0.8=5 \) hours. For threshold 0.8: \( z=\ln 4=1.386 \Rightarrow x=(1.386+4)/0.8=6.73 \) hours.</p>
+  </details>
+  <details class="reveal task">
+    <summary>Exam-style task: TP = 30, FP = 20, FN = 10, TN = 140. Compute accuracy, precision, recall, specificity and F1.</summary>
+    <p>\( n=200 \). Accuracy \( =170/200=0.85 \). Precision \( =30/50=0.60 \). Recall \( =30/40=0.75 \). Specificity \( =140/160=0.875 \). \( F_1=2\cdot0.6\cdot0.75/1.35=0.667 \).</p>
+  </details>
+
+  <div class="quiz" data-section="s1"></div>
+</section>
+
+<section id="s2">
+  <h2>Decision trees: geometry and learning</h2>
+  <p>When the classes are separated but the boundary is not a line, a flow chart of simple yes/no tests is an interpretable alternative <a class="sref" data-p="16-17"></a>. On the slide, logistic regression draws one straight boundary, while depth-5 trees draw staircase boundaries made of axis-aligned segments and follow curved class regions much more closely.</p>
+
+  <h3>A tree is a partition of the feature space</h3>
+  <p>Each internal node tests <strong>one predictor against a threshold</strong>; recursive splits cut the plane into rectangles <a class="sref" data-p="18"></a>. A leaf predicts the <strong>majority class</strong> of its training rows.</p>
+  <figure class="fig">
+    <svg viewBox="0 0 640 250" width="640" role="img" aria-label="Decision tree with root x1 at most 0.64 and five leaves R1 to R5">
+      <g font-size="12" text-anchor="middle">
+        <rect x="260" y="8" width="120" height="30" rx="6" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="320" y="28">x1 ≤ 0.64</text>
+        <rect x="120" y="85" width="120" height="30" rx="6" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="180" y="105">x1 ≤ 0.30</text>
+        <rect x="440" y="85" width="120" height="30" rx="6" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="500" y="105">x2 ≤ 0.69</text>
+        <rect x="30" y="165" width="120" height="30" rx="6" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="90" y="185">x2 ≤ 0.49</text>
+        <g stroke="var(--ink-3)"><line x1="300" y1="38" x2="190" y2="85"/><line x1="340" y1="38" x2="490" y2="85"/><line x1="160" y1="115" x2="100" y2="165"/><line x1="200" y1="115" x2="250" y2="160"/><line x1="480" y1="115" x2="430" y2="160"/><line x1="520" y1="115" x2="570" y2="160"/><line x1="70" y1="195" x2="40" y2="215"/><line x1="110" y1="195" x2="140" y2="215"/></g>
+        <text x="225" y="58" fill="var(--ink-3)">Yes</text><text x="430" y="58" fill="var(--ink-3)">No</text>
+        <rect x="0" y="215" width="80" height="32" rx="6" fill="var(--c1)" fill-opacity=".25" stroke="var(--c1)"/><text x="40" y="228">R1 blue</text><text x="40" y="242" font-size="10">n = 40</text>
+        <rect x="100" y="215" width="80" height="32" rx="6" fill="var(--c2)" fill-opacity=".25" stroke="var(--c2)"/><text x="140" y="228">R2 red</text><text x="140" y="242" font-size="10">n = 51</text>
+        <rect x="210" y="162" width="80" height="32" rx="6" fill="var(--c1)" fill-opacity=".25" stroke="var(--c1)"/><text x="250" y="175">R3 blue</text><text x="250" y="189" font-size="10">n = 100</text>
+        <rect x="390" y="162" width="80" height="32" rx="6" fill="var(--c2)" fill-opacity=".25" stroke="var(--c2)"/><text x="430" y="175">R4 red</text><text x="430" y="189" font-size="10">n = 80</text>
+        <rect x="530" y="162" width="80" height="32" rx="6" fill="var(--c1)" fill-opacity=".25" stroke="var(--c1)"/><text x="570" y="175">R5 blue</text><text x="570" y="189" font-size="10">n = 29</text>
+      </g>
+    </svg>
+    <figcaption>The slide's tree: five rectangles R1 to R5 covering 40 + 51 + 100 + 80 + 29 = 300 training points. It classifies 92% of them correctly. Arbitrary rectangular tilings need not have this recursive structure.</figcaption>
+  </figure>
+
+  <h3>Learning a tree: the greedy search</h3>
+  <p>Finding the optimal tree is computationally hard (some optimal-tree decision problems are NP-complete), so trees are grown <strong>greedily</strong> <a class="sref" data-p="19"></a>:</p>
+  <ol class="steps">
+    <li><strong>Evaluate every candidate split</strong> at the node: every predictor and every threshold between observed values (for a categorical attribute: one branch per value, or a subset split).</li>
+    <li><strong>Keep the split with the lowest weighted impurity</strong> of the two children (equivalently the largest impurity drop).</li>
+    <li><strong>Recurse</strong> on each child until a stopping rule applies: the node is pure, no split helps, the maximum depth or the minimum leaf size is reached.</li>
+  </ol>
+  <p>On the slide's 300-point data, the root has Gini 0.496; the best plotted split \( x_1\le0.64 \) lowers the weighted Gini to 0.420, while the best split on \( x_2 \) reaches only 0.488, so \( x_2 \) is not chosen at the root. Greedy splitting is <em>myopic</em>: a split that only helps in combination with a later split (an XOR pattern) may never be chosen. Cost: sorting costs \( O(p\cdot n\log n) \) per node, then cumulative scanning \( O(p\cdot n) \).</p>
+
+  <h3>Impurity: how mixed is a node?</h3>
+  <p>A node is <strong>pure</strong> when all its rows share one class: impurity 0. A 50/50 mix is the most impure: Gini 0.5, entropy 1 bit <a class="sref" data-p="20-21"></a>. With \( p_k \) the share of class \( k \) in the node:</p>
+  <div class="formula">
+    \[ \text{Error}=1-\max_k p_k,\qquad \text{Gini}=1-\sum_k p_k^2,\qquad \text{Entropy}=-\sum_k p_k\log_2 p_k \]
+    <span class="cap">All three are 0 for a pure node and largest for a 50/50 mix.</span>
+  </div>
+  <ul>
+    <li><strong>Gini</strong>: the chance that two rows drawn at random from the node have different classes.</li>
+    <li><strong>Entropy</strong>: the average number of yes/no questions (bits) needed to identify the class of a row.</li>
+    <li>Gini and entropy reward purer children <em>even when the majority class does not change</em>; the misclassification error does not, so it is rarely used to grow trees (it is used for pruning and reporting).</li>
+    <li>Gini and entropy give similar trees; Gini is the common default because it needs no logarithm.</li>
+  </ul>
+  <table class="tbl num compact">
+    <thead><tr><th>Node (Yes / No)</th><th>Error</th><th>Gini</th><th>Entropy (bits)</th></tr></thead>
+    <tbody>
+      <tr><th>6 / 0 (pure)</th><td>0</td><td>0</td><td>0</td></tr>
+      <tr><th>2 / 4 (the "Full" branch)</th><td>0.333</td><td>0.444</td><td>0.918</td></tr>
+      <tr><th>6 / 6 (50/50)</th><td>0.5</td><td>0.5</td><td>1.000</td></tr>
+    </tbody>
+  </table>
+  <p>Check the 2/4 node: \( p=(1/3,2/3) \). Gini \( =1-(1/9+4/9)=4/9=0.444 \). Entropy \( =-\tfrac13\log_2\tfrac13-\tfrac23\log_2\tfrac23=0.528+0.390=0.918 \).</p>
+
+  <div class="widget" id="w-split">
+    <div class="widget-title">Split calculator: impurity, weighted impurity and gain</div>
+    <div class="widget-body">
+      <div class="controls">
+        <button class="btn small" type="button" data-action="patrons">Patrons</button>
+        <button class="btn small" type="button" data-action="type">Type</button>
+        <button class="btn small" type="button" data-action="hungry">Hungry (all 12)</button>
+        <button class="btn small" type="button" data-action="est">Est. (10-30 | other)</button>
+      </div>
+      <div class="controls">
+        <span>Parent is the sum of the branches. Enter Yes / No counts per branch (leave 0 / 0 to ignore a branch):</span>
+      </div>
+      <div class="controls">
+        <label>Branch 1 Yes <input type="number" name="y1" min="0" max="99" value="0"> No <input type="number" name="n1" min="0" max="99" value="2"></label>
+        <label>Branch 2 Yes <input type="number" name="y2" min="0" max="99" value="4"> No <input type="number" name="n2" min="0" max="99" value="0"></label>
+        <label>Branch 3 Yes <input type="number" name="y3" min="0" max="99" value="2"> No <input type="number" name="n3" min="0" max="99" value="4"></label>
+        <label>Branch 4 Yes <input type="number" name="y4" min="0" max="99" value="0"> No <input type="number" name="n4" min="0" max="99" value="0"></label>
+      </div>
+      <div class="plot-host"></div>
+      <table class="tbl num compact">
+        <thead><tr><th></th><th>Misclassification error</th><th>Gini</th><th>Entropy (bits)</th></tr></thead>
+        <tbody>
+          <tr><th data-out="parentlabel"></th><td data-out="e0"></td><td data-out="g0"></td><td data-out="h0"></td></tr>
+          <tr><th>Weighted children</th><td data-out="e1"></td><td data-out="g1"></td><td data-out="h1"></td></tr>
+          <tr><th>Gain (parent &minus; children)</th><td class="hi" data-out="eg"></td><td class="hi" data-out="gg"></td><td class="hi" data-out="hg"></td></tr>
+        </tbody>
+      </table>
+      <p class="note">The curves show the three impurities of a two-class node against the share of Yes; dots mark the parent (large) and the branches. Press "Patrons": entropy gain 0.541 bits. "Type": 0. Try a split whose children keep the same majority as the parent: the error gain is 0, but Gini and entropy still reward the purer children.</p>
+    </div>
+  </div>
+
+  <h3>The restaurant data set: should we wait?</h3>
+  <p>Twelve examples, ten attributes, the target is <em>Wait</em> (Russell and Norvig) <a class="sref" data-p="22"></a>. Attributes: alternative nearby (Alt), Bar, Friday/Saturday (Fri), Hungry (Hun), Patrons (None/Some/Full), Price, Raining, Reservation (Res), Type, Estimated wait (Est).</p>
+  <table class="tbl compact">
+    <thead><tr><th>Ex.</th><th>Alt</th><th>Bar</th><th>Fri</th><th>Hun</th><th>Patrons</th><th>Price</th><th>Rain</th><th>Res</th><th>Type</th><th>Est</th><th>Wait</th></tr></thead>
+    <tbody>
+      <tr><th>X1</th><td>T</td><td>F</td><td>F</td><td>T</td><td>Some</td><td>$$$</td><td>F</td><td>T</td><td>French</td><td>0-10</td><td class="good">Yes</td></tr>
+      <tr><th>X2</th><td>T</td><td>F</td><td>F</td><td>T</td><td>Full</td><td>$</td><td>F</td><td>F</td><td>Thai</td><td>30-60</td><td class="bad">No</td></tr>
+      <tr><th>X3</th><td>F</td><td>T</td><td>F</td><td>F</td><td>Some</td><td>$</td><td>F</td><td>F</td><td>Burger</td><td>0-10</td><td class="good">Yes</td></tr>
+      <tr><th>X4</th><td>T</td><td>F</td><td>T</td><td>T</td><td>Full</td><td>$</td><td>F</td><td>F</td><td>Thai</td><td>10-30</td><td class="good">Yes</td></tr>
+      <tr><th>X5</th><td>T</td><td>F</td><td>T</td><td>F</td><td>Full</td><td>$$$</td><td>F</td><td>T</td><td>French</td><td>&gt;60</td><td class="bad">No</td></tr>
+      <tr><th>X6</th><td>F</td><td>T</td><td>F</td><td>T</td><td>Some</td><td>$$</td><td>T</td><td>T</td><td>Italian</td><td>0-10</td><td class="good">Yes</td></tr>
+      <tr><th>X7</th><td>F</td><td>T</td><td>F</td><td>F</td><td>None</td><td>$</td><td>T</td><td>F</td><td>Burger</td><td>0-10</td><td class="bad">No</td></tr>
+      <tr><th>X8</th><td>F</td><td>F</td><td>F</td><td>T</td><td>Some</td><td>$$</td><td>T</td><td>T</td><td>Thai</td><td>0-10</td><td class="good">Yes</td></tr>
+      <tr><th>X9</th><td>F</td><td>T</td><td>T</td><td>F</td><td>Full</td><td>$</td><td>T</td><td>F</td><td>Burger</td><td>&gt;60</td><td class="bad">No</td></tr>
+      <tr><th>X10</th><td>T</td><td>T</td><td>T</td><td>T</td><td>Full</td><td>$$$</td><td>F</td><td>T</td><td>Italian</td><td>10-30</td><td class="bad">No</td></tr>
+      <tr><th>X11</th><td>F</td><td>F</td><td>F</td><td>F</td><td>None</td><td>$</td><td>F</td><td>F</td><td>Thai</td><td>0-10</td><td class="bad">No</td></tr>
+      <tr><th>X12</th><td>T</td><td>T</td><td>T</td><td>T</td><td>Full</td><td>$</td><td>F</td><td>F</td><td>Burger</td><td>30-60</td><td class="good">Yes</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Best split at the root, by hand</h3>
+  <p><strong>Step 1: entropy before the split.</strong> 6 Yes and 6 No, so \( H=1 \) bit. <strong>Step 2:</strong> for the candidate attribute, group the rows by value and compute each branch's entropy <a class="sref" data-p="23"></a>.</p>
+  <table class="tbl num">
+    <thead><tr><th>Branch (Patrons)</th><th>Rows</th><th>Yes</th><th>No</th><th>Entropy</th><th>Weight</th><th>Weight &times; entropy</th></tr></thead>
+    <tbody>
+      <tr><th>None</th><td>2</td><td>0</td><td>2</td><td>0.000</td><td>2/12</td><td>0.000</td></tr>
+      <tr><th>Some</th><td>4</td><td>4</td><td>0</td><td>0.000</td><td>4/12</td><td>0.000</td></tr>
+      <tr><th>Full</th><td>6</td><td>2</td><td>4</td><td>0.918</td><td>6/12</td><td>0.459</td></tr>
+      <tr><th>Weighted total</th><td>12</td><td>6</td><td>6</td><td></td><td></td><td class="hi">0.459</td></tr>
+    </tbody>
+  </table>
+  <div class="formula">
+    \[ IG(A)=H(\text{Wait})-\sum_v\frac{n_v}{n}\,H(\text{Wait}\mid A=v) \qquad\Rightarrow\qquad IG(\text{Patrons})=1-0.459=0.541\ \text{bits} \]
+    <span class="cap">Information gain = impurity before the split minus the weighted impurity of the branches after it.</span>
+  </div>
+  <p><strong>Type</strong>: French (1 Yes, 1 No), Italian (1/1), Thai (2/2), Burger (2/2): every branch is half Yes and half No (entropy 1), the weighted average stays 1, so \( IG=0 \) and Type tells us nothing <a class="sref" data-p="24"></a>. Computing the gain of every attribute gives the bar chart of the slide:</p>
+  <table class="tbl num compact">
+    <thead><tr><th>Attribute</th><th>Patrons</th><th>Est.</th><th>Hungry</th><th>Price</th><th>Fri/Sat</th><th>Reserv.</th><th>Alt</th><th>Bar</th><th>Rain</th><th>Type</th></tr></thead>
+    <tbody><tr><th>IG (bits)</th><td class="hi">0.54</td><td>0.21</td><td>0.20</td><td>0.20</td><td>0.02</td><td>0.02</td><td>0.00</td><td>0.00</td><td>0.00</td><td>0.00</td></tr></tbody>
+  </table>
+  <p>Patrons wins and becomes the root. The same ranking in <strong>Gini</strong>: root Gini 0.5; Patrons children None 0, Some 0, Full 0.444, weighted \( \tfrac{6}{12}\cdot0.444=0.222 \), gain 0.278 (Hungry 0.129, Type 0). In <strong>misclassification error</strong>: Full has error 2/6, weighted \( \tfrac{6}{12}\cdot\tfrac26=0.167 \), gain \( 0.5-0.167=0.333 \).</p>
+
+  <h3>Growing the rest of the tree</h3>
+  <p>None and Some are pure (leaves No and Yes). Under Patrons = Full (2 Yes, 4 No; X2, X4, X5, X9, X10, X12) the root step is applied again <a class="sref" data-p="25"></a>. Hungry splits it into Hungry = No (X5, X9: both No, pure) and Hungry = Yes (X2 No, X4 Yes, X10 No, X12 Yes: 2/2, entropy 1). Gain \( =0.918-\tfrac46\cdot1=0.252 \) bits. The mixed branch is split again, by Type (Italian: X10 No; Burger: X12 Yes; Thai: X2, X4 mixed) and finally Fri/Sat (X2 No, X4 Yes). Four internal tests classify all twelve training examples.</p>
+  <figure class="fig">
+    <svg viewBox="0 0 640 270" width="640" role="img" aria-label="Restaurant decision tree: Patrons, Hungry, Type, Fri/Sat">
+      <g font-size="12" text-anchor="middle">
+        <rect x="270" y="6" width="100" height="26" rx="6" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="320" y="24">Patrons?</text>
+        <rect x="70" y="86" width="80" height="26" rx="6" fill="var(--bad-soft)" stroke="var(--bad)"/><text x="110" y="104">No</text>
+        <rect x="230" y="86" width="80" height="26" rx="6" fill="var(--good-soft)" stroke="var(--good)"/><text x="270" y="104">Yes</text>
+        <rect x="430" y="86" width="100" height="26" rx="6" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="480" y="104">Hungry?</text>
+        <rect x="360" y="156" width="70" height="26" rx="6" fill="var(--bad-soft)" stroke="var(--bad)"/><text x="395" y="174">No</text>
+        <rect x="500" y="156" width="70" height="26" rx="6" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="535" y="174">Type?</text>
+        <rect x="400" y="226" width="60" height="26" rx="6" fill="var(--bad-soft)" stroke="var(--bad)"/><text x="430" y="244">Italian: No</text>
+        <rect x="475" y="226" width="60" height="26" rx="6" fill="var(--good-soft)" stroke="var(--good)"/><text x="505" y="244">Burger: Yes</text>
+        <rect x="550" y="226" width="86" height="26" rx="6" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="593" y="244">Thai: Fri/Sat?</text>
+        <g stroke="var(--ink-3)"><line x1="300" y1="32" x2="115" y2="86"/><line x1="320" y1="32" x2="270" y2="86"/><line x1="340" y1="32" x2="470" y2="86"/><line x1="460" y1="112" x2="400" y2="156"/><line x1="500" y1="112" x2="535" y2="156"/><line x1="520" y1="182" x2="440" y2="226"/><line x1="535" y1="182" x2="505" y2="226"/><line x1="550" y1="182" x2="590" y2="226"/></g>
+        <g font-size="10" fill="var(--ink-3)"><text x="185" y="56">None (X7,X11)</text><text x="300" y="62">Some (X1,X3,X6,X8)</text><text x="440" y="62">Full</text><text x="400" y="132">Hungry = F (X5,X9)</text><text x="545" y="132">Hungry = T</text></g>
+      </g>
+    </svg>
+    <figcaption>The ID3 tree (X2 and X4 end up separated by Fri/Sat: No for X2, Yes for X4). Under Full, Hungry gains 0.252 bits; attribute order breaks ties.</figcaption>
+  </figure>
+  <div class="callout def"><strong class="callout-title">ID3 versus CART</strong><p>ID3 (restaurant example) uses <strong>categorical multiway splits</strong> and information gain. <strong>CART</strong> (Breiman et al., 1984) uses <strong>binary</strong> splits, including numeric thresholds \( x_j\le s \), and Gini by default (scikit-learn).</p></div>
+  <div class="callout exam"><strong class="callout-title">Exam trap</strong><p>Weight the children by their <em>row counts</em>. Averaging the branch entropies without weights (here \( (0+0+0.918)/3 \)) gives the wrong gain. And a high gain for an attribute with many unique values (like an ID) is a warning, not a bargain: such splits overfit.</p></div>
+
+  <details class="reveal task">
+    <summary>Exam-style task: a node has 8 Yes and 4 No. A split gives children (6 Yes, 1 No) and (2 Yes, 3 No). Compute the weighted Gini and the Gini gain.</summary>
+    <p>Parent Gini: \( p=(2/3,1/3) \), \( 1-(4/9+1/9)=0.444 \). Child 1 (7 rows): \( 1-(36/49+1/49)=0.245 \). Child 2 (5 rows): \( 1-(4/25+9/25)=0.48 \). Weighted: \( \tfrac{7}{12}\cdot0.245+\tfrac{5}{12}\cdot0.48=0.143+0.2=0.343 \). Gain \( =0.444-0.343=0.101 \).</p>
+  </details>
+
+  <div class="quiz" data-section="s2"></div>
+</section>
+
+<section id="s3">
+  <h2>Model complexity, pruning and selection</h2>
+  <p>A tree grown until its leaves are pure <strong>memorises</strong> the training data <a class="sref" data-p="26"></a>. Each extra level cuts the data into smaller pieces, so the model fits noise: low bias, high variance, the bias-variance trade-off of Lecture 4 applied to trees.</p>
+
+  <h3>Tree depth and the bias-variance trade-off</h3>
+  <p>On the noisy-moons example <a class="sref" data-p="27"></a>, a tree of depth 3 reaches <strong>test accuracy 0.879</strong>. The unrestricted tree has <strong>training accuracy 1.00</strong> but <strong>test accuracy 0.817</strong>: perfect on the data it has seen, worse on new data. Shallow trees underfit (high bias: too few rectangles for the boundary), very deep trees overfit (high variance: the boundary follows individual noisy points and a small change in the data gives a completely different tree). The best depth lies in between and is chosen on validation data.</p>
+
+  <div class="widget" id="w-tree">
+    <div class="widget-title">A greedy Gini tree on two noisy moons: depth against overfitting</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Maximum depth <input type="range" name="depth" min="0" max="12" step="1" value="3"> <output data-for="depth"></output></label>
+        <label>Noise <input type="range" name="noise" min="0.1" max="0.5" step="0.05" value="0.3"> <output data-for="noise"></output></label>
+        <label><input type="checkbox" name="test" checked> show test points</label>
+        <button class="btn small" type="button" data-action="new">New data</button>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="leaves"></b><span>leaves</span></div>
+        <div class="stat"><b data-out="tr"></b><span>training accuracy</span></div>
+        <div class="stat"><b data-out="te"></b><span>test accuracy (150 points)</span></div>
+        <div class="stat"><b data-out="gap"></b><span>train &minus; test</span></div>
+      </div>
+      <p class="note">Shaded rectangles are the leaves (colour = predicted class); filled dots are training points, rings are test points. Depth 0 is one leaf (majority class). Raise the depth: training accuracy climbs towards 1.00, test accuracy peaks early and then stalls or drops, and the gap widens. Raise the noise to see it more strongly.</p>
+    </div>
+  </div>
+
+  <h3>Cost-complexity pruning</h3>
+  <p>Stopping rules (maximum depth, minimum leaf size) decide <em>before</em> growing and may stop too early or too late (a poor first split can hide a great second split). <strong>Cost-complexity pruning</strong> grows a large tree first and then cuts it back <a class="sref" data-p="28"></a>:</p>
+  <div class="formula">
+    \[ \text{minimise}\quad R(T)+\alpha\,|T| \]
+    <span class="cap">\( R(T) \): impurity (training error) of the leaves; \( |T| \): number of leaves; \( \alpha \): the price of one leaf.</span>
+  </div>
+  <ul>
+    <li>\( \alpha=0 \): the full tree is optimal (it has the smallest training impurity).</li>
+    <li>As \( \alpha \) grows, the <strong>weakest branches</strong> (those that buy the least impurity reduction per leaf) are cut first, until only the root remains. This yields a nested sequence of trees, the <em>pruning path</em>.</li>
+    <li>Breast-cancer data: the full tree has <strong>16 leaves and zero training impurity</strong>; as \( \alpha \) increases the impurity rises and the leaf count falls.</li>
+  </ul>
+  <div class="callout example"><strong class="callout-title">Weakest link in numbers</strong><p>A subtree \( T_t \) with 3 leaves has training error 0.04 (in the node's share of all data); collapsing it into one leaf raises the error to 0.10. The price per leaf removed is \( \alpha=(0.10-0.04)/(3-1)=0.03 \). For \( \alpha<0.03 \) the subtree is kept (the 2 extra leaves are worth it); for \( \alpha\ge0.03 \) it is cut.</p></div>
+
+  <h3>Choosing \( \alpha \) by cross-validation</h3>
+  <p>Fix a grid of \( \alpha \) values <em>independent of the validation labels</em>, and for each \( \alpha \) compute the 5-fold CV accuracy <a class="sref" data-p="29"></a>. Training accuracy only falls as \( \alpha \) removes leaves; the CV accuracy rises (less overfitting) and then falls (underfitting). On the breast-cancer data the CV accuracy peaks at <strong>\( \alpha=0.0120 \), a tree of 5 leaves</strong>; the standard error across folds at that \( \alpha \) is 0.017 (an approximate summary, because the folds are correlated). Final <strong>test accuracy: 0.918 pruned versus 0.906 unpruned</strong>: pruning does not guarantee an improvement on one particular test split.</p>
+  <div class="callout warn"><strong class="callout-title">Common mistake</strong><p>Choosing \( \alpha \) (or depth) by the <em>training</em> accuracy always picks the full tree; choosing it on the test set makes the reported test score optimistic. Select on validation data or CV, report on the untouched test set once.</p></div>
+
+  <details class="reveal task">
+    <summary>Exam-style task: a pruned tree has 5 leaves and impurity \( R(T)=0.12 \). Compute the cost-complexity \( R(T)+\alpha|T| \) for \( \alpha=0.01 \); then compare with the full tree (16 leaves, \( R=0 \)).</summary>
+    <p>Pruned: \( 0.12+0.01\cdot5=0.17 \). Full: \( 0+0.01\cdot16=0.16 \). At \( \alpha=0.01 \) the full tree is still (slightly) cheaper; the two cost the same at \( \alpha=0.12/11=0.0109 \), and above that the pruned tree wins.</p>
+  </details>
+
+  <div class="quiz" data-section="s3"></div>
+</section>
+
+<section id="s4">
+  <h2>Bagging and random forests</h2>
+  <p>The deep trees of section 3 have low bias and high variance. <strong>Averaging reduces variance</strong> when the errors are not perfectly correlated <a class="sref" data-p="30"></a>. This is the idea of <strong>ensembles</strong>: many models combined into one prediction.</p>
+
+  <h3>Bagging in plain words</h3>
+  <ol class="steps">
+    <li><strong>Wisdom of the crowd:</strong> single guesses vary a lot, the average of many independent guesses is close to the truth.</li>
+    <li><strong>Bootstrap sample:</strong> draw \( n \) rows <em>with replacement</em> from the \( n \) training rows; some rows appear twice or more, some not at all.</li>
+    <li><strong>One tree per sample:</strong> each full tree sees slightly different data and makes different mistakes.</li>
+    <li><strong>Average</strong> the trees' probabilities (regression: the predictions) and take the class with the highest mean; part of the mistakes cancel out.</li>
+  </ol>
+  <p>"Bagging" is <strong>b</strong>ootstrap <strong>agg</strong>regat<strong>ing</strong> <a class="sref" data-p="31-32"></a>. Slide example with 10 training rows: the bootstrap sample 3, 7, 7, 1, 9, 3, 10, 2, 7, 5 contains <strong>7 different rows</strong>; rows 4, 6, 8 are <strong>out of bag</strong> (30%); rows 7 and 3 are drawn more than once. On average about 37% of the rows are out of bag.</p>
+
+  <h3>Why averaging reduces variance</h3>
+  <p>Take \( B \) trees, each with variance \( \sigma^2 \) and pairwise correlation \( \rho \). The variance of their average is</p>
+  <div class="formula">
+    \[ \operatorname{Var}(\text{average})=\rho\,\sigma^2+\frac{1-\rho}{B}\,\sigma^2 \]
+    <span class="cap">The first term stays (the trees are correlated); the second shrinks as the number \( B \) of trees grows.</span>
+  </div>
+  <table class="tbl num compact">
+    <thead><tr><th>Correlation \( \rho \)</th><th>B = 1</th><th>B = 10</th><th>B = 100</th><th>B = 1000</th></tr></thead>
+    <tbody>
+      <tr><th>0 (independent)</th><td>1.00</td><td>0.10</td><td>0.01</td><td>0.001</td></tr>
+      <tr><th>0.3</th><td>1.00</td><td>0.37</td><td>0.307</td><td>0.301</td></tr>
+      <tr><th>0.6</th><td>1.00</td><td>0.64</td><td>0.604</td><td>0.600</td></tr>
+      <tr><th>1 (identical trees)</th><td>1.00</td><td>1.00</td><td>1.00</td><td>1.00</td></tr>
+    </tbody>
+  </table>
+  <p>(Entries are \( \operatorname{Var}/\sigma^2 \).) More trees remove only the second term; the floor is \( \rho\sigma^2 \). Hence two levers: more trees (cheap) and <em>less correlated</em> trees (random forests). Bagging does not change the bias much: each full tree is already nearly unbiased. On the moons data <a class="sref" data-p="33"></a>: test accuracy 0.817 (one tree), 0.853 (100 bagged trees), 0.863 (100-tree forest).</p>
+
+  <div class="widget" id="w-vote">
+    <div class="widget-title">Majority vote of B independent classifiers with accuracy p</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Accuracy p of each classifier <input type="range" name="p" min="0.4" max="0.8" step="0.01" value="0.6"> <output data-for="p"></output></label>
+        <label>Number of voters B (odd) <input type="range" name="B" min="1" max="101" step="2" value="11"> <output data-for="B"></output></label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="acc"></b><span>majority-vote accuracy</span></div>
+        <div class="stat"><b data-out="gain"></b><span>gain over one voter</span></div>
+      </div>
+      <p class="note">With p = 0.6, 11 independent voters already give 0.75 and 101 voters 0.98. With p below 0.5 the vote gets <em>worse</em>. The calculation assumes independent errors, which real trees on the same data never have: correlation is why bagging saturates (see the variance formula).</p>
+    </div>
+  </div>
+
+  <h3>The out-of-bag (OOB) error</h3>
+  <p>One row is <em>not</em> drawn in any of the \( n \) draws with probability</p>
+  <div class="formula">
+    \[ \left(1-\frac1n\right)^{n}\;\approx\; e^{-1}\;\approx\;0.368 \]
+    <span class="cap">So a bootstrap sample contains about 63% of the distinct rows and leaves out about 37%.</span>
+  </div>
+  <p>Those left-out rows are <strong>out of bag</strong> for that tree <a class="sref" data-p="34"></a>. The <strong>OOB prediction</strong> of a row averages only the trees that did <em>not</em> see it; the <strong>OOB error</strong> averages the errors over all rows. It is a validation estimate <strong>for free</strong>: no rows are set aside. Slide: Adult data, 8,000 rows, 300 trees: OOB error 0.141, test error 0.140. Cautions: with few trees the estimate is unstable (a row is OOB for only a few trees); tuning many settings on the OOB error makes it optimistic, so the test set gives the final report. Check with small \( n \): \( (0.9)^{10}=0.349 \), \( (0.99)^{100}=0.366 \), limit 0.3679.</p>
+
+  <div class="widget" id="w-oob">
+    <div class="widget-title">Bootstrap sample and out-of-bag share</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Training rows n <input type="range" name="n" min="5" max="500" step="5" value="10"> <output data-for="n"></output></label>
+        <button class="btn small" type="button" data-action="draw">Draw new bootstraps</button>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="uniq"></b><span>different rows in this sample</span></div>
+        <div class="stat"><b data-out="oob1"></b><span>OOB share of this sample</span></div>
+        <div class="stat"><b data-out="oobm"></b><span>mean OOB share (400 samples)</span></div>
+        <div class="stat"><b data-out="exact"></b><span>exact (1&minus;1/n)<sup>n</sup></span></div>
+      </div>
+      <p class="note">The histogram shows the OOB share of 400 bootstrap samples; the dashed line is 1/e = 0.368. Small n: noisy, and the exact value (n = 10: 0.349) is below 1/e. Large n: the spread shrinks and everything sits at 0.368, so about 63% of the rows are "in bag".</p>
+    </div>
+  </div>
+
+  <h3>Random forests: decorrelating the trees</h3>
+  <p>Bagged trees are correlated: a strong predictor is chosen at the top of almost every tree. A <strong>random forest</strong> (Breiman, 2001) considers only \( m \) <strong>randomly chosen predictors at each split</strong> <a class="sref" data-p="35"></a>. The default \( m=\sqrt{p} \) (classification) decorrelates the trees, so the \( \rho\sigma^2 \) term falls. Adult data (\( p=12 \), so \( m\approx\sqrt{12}\approx3 \)): 300 trees reach test error 0.140 with \( m=3 \), against 0.148 with plain bagging.</p>
+  <ul>
+    <li>With \( m=p \) a random forest <strong>reduces to bagging</strong>.</li>
+    <li>When few of many predictors are relevant, a small \( m \) often misses them in most splits; \( m \) must then be raised.</li>
+    <li>More trees reduce the Monte Carlo variation of a fixed forest procedure and never hurt the expected error; held-out error can still fluctuate. The number of trees is chosen for stability and cost; <strong>depth and leaf size still require validation</strong>.</li>
+    <li>Forests lose the easy interpretability of one tree; permutation importance (section 7) helps.</li>
+  </ul>
+  <div class="callout exam"><strong class="callout-title">Exam trap</strong><p>"More trees in a forest cause overfitting." No: for bagging and random forests more trees only reduce variance (with diminishing returns) and cost time. It is <em>boosting</em> that can overfit when the number of trees grows.</p></div>
+
+  <details class="reveal task">
+    <summary>Exam-style task: a random forest with B = 300 trees is trained on n = 8,000 rows with p = 12 predictors. (a) m for classification? (b) Roughly how many different rows does one bootstrap sample contain? (c) For how many of the 300 trees is a given row out of bag, on average?</summary>
+    <p>(a) \( m\approx\sqrt{12}=3.46\approx3 \). (b) \( 0.632\cdot8000\approx5{,}057 \). (c) \( 0.368\cdot300\approx110 \) trees, so each OOB prediction averages about 110 trees.</p>
+  </details>
+
+  <div class="quiz" data-section="s4"></div>
+</section>
+
+<section id="s5">
+  <h2>Boosting and gradient-boosting libraries</h2>
+  <p>Bagging averages <em>independently</em> built trees; <strong>boosting</strong> builds trees <em>one after another</em>, each fitted to what the model so far still gets wrong, and so optimises an additive model through sequential loss reduction <a class="sref" data-p="36"></a>.</p>
+
+  <h3>Boosting in plain words: correct what is still wrong</h3>
+  <p>Predict a flat's price, true \( y=300 \) thousand EUR, with learning rate \( \lambda=0.5 \) <a class="sref" data-p="37"></a>:</p>
+  <ol class="steps">
+    <li><strong>Start simple:</strong> predict the average for everyone, \( F_0=250 \). Residual \( y-F=50 \).</li>
+    <li><strong>Look at the errors:</strong> residual = actual &minus; prediction.</li>
+    <li><strong>Fit a small tree to the errors</strong>; it learns where the model is wrong.</li>
+    <li><strong>Add a fraction \( \lambda \) of it</strong>, then repeat: each tree fixes part of what is left.</li>
+  </ol>
+  <table class="tbl num compact">
+    <thead><tr><th>Round</th><th>Tree predicts</th><th>Added \( \lambda\cdot \)tree</th><th>Prediction \( F \)</th><th>Residual \( y-F \)</th></tr></thead>
+    <tbody>
+      <tr><td>0</td><td>&mdash;</td><td>&mdash;</td><td>250</td><td>50</td></tr>
+      <tr><td>1</td><td>40</td><td>+20</td><td>270</td><td>30</td></tr>
+      <tr><td>2</td><td>28</td><td>+14</td><td>284</td><td>16</td></tr>
+      <tr><td>3</td><td>16</td><td>+8</td><td>292</td><td>8</td></tr>
+    </tbody>
+  </table>
+  <p>Like golf: each stroke is played from where the ball lies now, and the strokes get shorter as the ball nears the hole. <strong>Bagging</strong>: trees built independently, then averaged. <strong>Boosting</strong>: trees built sequentially, each depending on the previous ones.</p>
+
+  <h3>AdaBoost: weighted error and exponential loss</h3>
+  <p>AdaBoost <a class="sref" data-p="38"></a> works with <strong>weak learners</strong> (for example stumps, depth-1 trees) \( h_m(x)\in\{-1,+1\} \) trained on <em>weighted</em> rows. At the start every row has weight \( 1/n \).</p>
+  <div class="formula">
+    \[ \text{err}_m=\sum_i w_i\,\mathbf 1[y_i\ne h_m(x_i)],\qquad \alpha_m=\frac12\ln\frac{1-\text{err}_m}{\text{err}_m},\qquad w_i\leftarrow w_i\,e^{-\alpha_m y_i h_m(x_i)} \]
+    <span class="cap">Weighted error of round m; the learner's say \( \alpha_m \); the weight update (then normalise the weights to sum to one).</span>
+  </div>
+  <div class="formula">
+    \[ H(x)=\operatorname{sign}\Big(\sum_m \alpha_m h_m(x)\Big) \]
+    <span class="cap">The final classifier is a weighted vote of all learners.</span>
+  </div>
+  <p><strong>Step by step with the slide's first round:</strong></p>
+  <ol class="steps">
+    <li><strong>Weights:</strong> with \( n=40 \) rows each starts at \( w=1/40=0.025 \).</li>
+    <li><strong>Weighted error:</strong> the first stump misclassifies 13 rows: \( \text{err}_1=13\cdot0.025=0.325 \).</li>
+    <li><strong>Learner weight:</strong> \( \alpha_1=\tfrac12\ln\frac{0.675}{0.325}=\tfrac12\ln2.077=0.365 \).</li>
+    <li><strong>Factors:</strong> a wrong row (\( y h=-1 \)) is multiplied by \( e^{\alpha}=1.441 \); a correct row by \( e^{-\alpha}=0.694 \).</li>
+    <li><strong>Re-weight:</strong> wrong rows \( 0.025\cdot1.441=0.0360 \), correct rows \( 0.025\cdot0.694=0.0173 \). Their sum (the normaliser) is \( 13\cdot0.0360+27\cdot0.0173=0.937 \). After dividing: each wrong row \( 0.0385 \), each correct row \( 0.0185 \). <strong>The 13 wrong rows now carry exactly half of the total weight</strong> (13 \( \cdot \) 0.0385 = 0.5), so the next learner must do better on them to have error below 0.5.</li>
+  </ol>
+  <p>(The slide gives err 0.325, \( \alpha=0.365 \), 1.441 and 0.694; the 40-row split into 13 wrong and 27 correct is an illustration consistent with err 0.325.) Final vote example: \( h_1=+1,\ h_2=-1,\ h_3=-1 \) with \( \alpha=(0.365,\,0.25,\,0.15) \): \( 0.365-0.25-0.15=-0.035 \), so the class is \( -1 \): a better learner gets a larger say, but two weaker ones can outvote it.</p>
+  <ul>
+    <li>A useful learner has weighted error <strong>below 0.5</strong>: at \( \text{err}=0.5 \), \( \alpha=0 \) (no say); above 0.5, \( \alpha<0 \) (flip it).</li>
+    <li>Rows that stay misclassified get ever larger weights, so <strong>label noise is a weakness</strong> of AdaBoost.</li>
+    <li>AdaBoost is gradient boosting with the <strong>exponential loss</strong>.</li>
+  </ul>
+
+  <div class="widget" id="w-ada">
+    <div class="widget-title">AdaBoost round: weighted error, learner weight and re-weighting (40 rows)</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Rows misclassified by the stump <input type="range" name="k" min="1" max="30" step="1" value="13"> <output data-for="k"></output></label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="err"></b><span>weighted error</span></div>
+        <div class="stat"><b data-out="alpha"></b><span>&alpha; (learner weight)</span></div>
+        <div class="stat"><b data-out="fw"></b><span>factor for a wrong row e<sup>&alpha;</sup></span></div>
+        <div class="stat"><b data-out="fc"></b><span>factor for a correct row e<sup>&minus;&alpha;</sup></span></div>
+        <div class="stat"><b data-out="ww"></b><span>new weight per wrong row</span></div>
+        <div class="stat"><b data-out="wc"></b><span>new weight per correct row</span></div>
+      </div>
+      <p class="note">13 wrong rows reproduce the slide (0.325, 0.365, 1.441, 0.694). Bars: weight per row before (grey) and after normalising (wrong red, correct blue). Whatever the error, the wrong rows end up with total weight exactly 0.5. At 20 wrong rows (error 0.5) &alpha; = 0: the learner is useless. Above 20, &alpha; is negative.</p>
+    </div>
+  </div>
+
+  <h3>Gradient boosting: fitting the residuals</h3>
+  <div class="formula">
+    \[ F_m(x)=F_{m-1}(x)+\lambda\,h_m(x),\qquad r_i=y_i-F_{m-1}(x_i) \]
+    <span class="cap">Model so far, plus the learning rate times a new small tree fitted to what is still wrong (the residual, for squared error).</span>
+  </div>
+  <p>Each new small regression tree \( h_m \) is fitted to the current residuals \( r_i \) <a class="sref" data-p="39"></a>. In general it fits the <strong>pseudo-residuals</strong>, the negative gradient of the loss; for squared error these are the ordinary residuals, for log loss they are \( y-p(x) \) (actual 0/1 minus current probability). That is <strong>gradient descent in function space</strong>: instead of changing parameters, each step adds a function (a tree). The <strong>learning rate</strong> \( \lambda \) shrinks each step: many small corrections generalise better than a few big ones; the number of trees is chosen on validation data. AdaBoost is the special case of the exponential loss. Tree depths 3-8 are typical starting values (stumps are fine too).</p>
+  <p>Three rounds on 20 noisy sine points with stumps and \( \lambda=1 \) <a class="sref" data-p="40"></a>: training MSE \( 0.330\to0.089\to0.072\to0.052 \). The first stump captures the big step of the sine; later stumps fix the leftover pieces, so the staircase approximation becomes finer.</p>
+
+  <div class="widget" id="w-boost">
+    <div class="widget-title">Gradient boosting with stumps: trees and learning rate</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Number of trees M <input type="range" name="M" min="0" max="150" step="1" value="3"> <output data-for="M"></output></label>
+        <label>Learning rate &lambda; <input type="range" name="lr" min="0.02" max="1" step="0.01" value="1"> <output data-for="lr"></output></label>
+        <label><input type="checkbox" name="res"> show residuals</label>
+        <button class="btn small" type="button" data-action="new">New data</button>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="trm"></b><span>training MSE</span></div>
+        <div class="stat"><b data-out="tem"></b><span>test MSE (fresh points)</span></div>
+        <div class="stat"><b data-out="best"></b><span>test-best number of trees</span></div>
+      </div>
+      <p class="note">Dots: 20 noisy training points of a sine; thick line: F<sub>M</sub>; thin line: the true sine. With &lambda; = 1 training MSE drops quickly and, with many trees, the model chases the noise (test MSE rises again). With &lambda; = 0.1 you need about ten times more trees but the path is smoother. The test-best number is an illustration only: in practice validation loss chooses M.</p>
+    </div>
+  </div>
+
+  <h3>The learning rate and the number of trees</h3>
+  <p>Learning rate and number of trees trade off <a class="sref" data-p="41"></a>. Slide experiment (depth-2 trees, 300 training points, independent evaluation MSE): with \( \lambda=1 \) the minimum comes after only <strong>6 trees</strong>, then the model overfits; with \( \lambda=0.03 \) it needs <strong>161 trees</strong> but reaches a better minimum, <strong>0.0969</strong>. Smaller \( \lambda \) needs more trees and more compute but usually generalises better. These evaluation minima illustrate behaviour but must not select a model that is then reported on the same data: <strong>validation loss selects the tree count</strong>; \( 0.01\text{-}0.1 \) is a starting range for \( \lambda \).</p>
+
+  <h3>Bagging, random forests and boosting side by side</h3>
+  <table class="tbl compact">
+    <thead><tr><th></th><th>Bagging</th><th>Random forest</th><th>Boosting</th></tr></thead>
+    <tbody>
+      <tr><th>How trees are built</th><td>Independently, each on a bootstrap sample</td><td>Like bagging, plus \( m \) random predictors per split</td><td>One after another, each fitted to the remaining errors</td></tr>
+      <tr><th>Trees</th><td>Deep</td><td>Deep</td><td>Small (depth 3-8)</td></tr>
+      <tr><th>Combination</th><td>Average</td><td>Average</td><td>Sum of small steps (\( \lambda \))</td></tr>
+      <tr><th>Mainly reduces</th><td>Variance</td><td>Variance, more: trees less alike</td><td>Bias (and variance through \( \lambda \))</td></tr>
+      <tr><th>More trees</th><td>Never hurts; only costs time</td><td>Never hurts; only costs time</td><td>Can overfit: choose on validation</td></tr>
+      <tr><th>Main settings</th><td>Number of trees \( B \)</td><td>\( B \) and \( m \) (default \( \sqrt p \))</td><td>Trees, \( \lambda \) and depth</td></tr>
+      <tr><th>Error estimate</th><td>Out-of-bag error</td><td>Out-of-bag error</td><td>Validation set or CV</td></tr>
+    </tbody>
+  </table>
+  <p>Analogy: bagging asks many experts independently and averages; boosting is a team where each new member works on the cases the others got wrong.</p>
+
+  <details class="reveal task">
+    <summary>Exam-style task: a stump has weighted error 0.2. Compute \( \alpha \), the two update factors, and the new weights of a wrong and a correct row if all 10 rows started at 0.1 and 2 rows are wrong.</summary>
+    <p>\( \alpha=\tfrac12\ln(0.8/0.2)=\tfrac12\ln4=0.693 \). Factors: wrong \( e^{0.693}=2 \), correct \( e^{-0.693}=0.5 \). Unnormalised: wrong \( 0.2 \), correct \( 0.05 \); total \( 2\cdot0.2+8\cdot0.05=0.8 \). Normalised: wrong \( 0.25 \), correct \( 0.0625 \) (the two wrong rows now hold 0.5).</p>
+  </details>
+
+  <div class="quiz" data-section="s5"></div>
+</section>
+
+<section id="s6">
+  <h2>Naive Bayes</h2>
+  <p>A probabilistic classifier that is estimated by <strong>counting</strong>, and a baseline for text <a class="sref" data-p="43"></a>.</p>
+
+  <h3>A spam filter by counting</h3>
+  <p>From 100 training e-mails <a class="sref" data-p="44"></a>: 40 spam, 60 not spam (illustrative counts; only the words that occur in the new e-mail are used).</p>
+  <table class="tbl num compact">
+    <thead><tr><th>From 100 e-mails</th><th>Spam (40)</th><th>Not spam (60)</th></tr></thead>
+    <tbody>
+      <tr><th>Prior \( P(\text{class}) \)</th><td>40/100 = 0.40</td><td>60/100 = 0.60</td></tr>
+      <tr><th>Contains "free"</th><td>20/40 = 0.50</td><td>3/60 = 0.05</td></tr>
+      <tr><th>Contains "meeting"</th><td>2/40 = 0.05</td><td>24/60 = 0.40</td></tr>
+    </tbody>
+  </table>
+  <p>New e-mail contains "free" and "meeting". <strong>Spam score</strong> \( 0.40\cdot0.50\cdot0.05=0.010 \). <strong>Not-spam score</strong> \( 0.60\cdot0.05\cdot0.40=0.012 \). Decision: <strong>not spam</strong>. Normalising: \( P(\text{spam})=0.010/0.022\approx0.45 \). "Naive": each word is treated as independent evidence given the class, so the probabilities are simply multiplied. Training is counting, with no optimisation.</p>
+
+  <h3>The naive Bayes classifier</h3>
+  <div class="formula">
+    \[ \hat c=\arg\max_c\; P(C=c)\cdot\prod_{j=1}^{p}P(x_j\mid C=c) \]
+    <span class="cap">Prior (how common the class is) times how typical each predictor value is in that class (independence).</span>
+  </div>
+  <p>This is Bayes' theorem with the denominator \( P(x) \) omitted, because it is the same for every class <a class="sref" data-p="45"></a>. The assumption replaces one joint distribution by \( p \) one-dimensional ones, each estimated separately. Categorical \( x_j \) use class-wise frequencies; numerical \( x_j \) often use a <strong>Gaussian per class</strong> (mean and variance of the feature within the class). The independence assumption is rarely true, yet the <em>ranking</em> of classes is often still correct (the probabilities themselves are poorly calibrated).</p>
+
+  <h3>The tax-evasion example: estimating from data</h3>
+  <p>Ten records (Tan et al.) with Refund, Marital status, Taxable income and target Evade <a class="sref" data-p="46"></a>: 7 No, 3 Yes.</p>
+  <table class="tbl num compact">
+    <thead><tr><th>Estimate</th><th>Evade = No</th><th>Evade = Yes</th></tr></thead>
+    <tbody>
+      <tr><th>P(class)</th><td>7/10</td><td>3/10</td></tr>
+      <tr><th>P(Refund = Yes | class)</th><td>3/7</td><td>0/3</td></tr>
+      <tr><th>P(Status = Single | class)</th><td>2/7</td><td>2/3</td></tr>
+      <tr><th>P(Status = Married | class)</th><td>4/7</td><td>0/3</td></tr>
+      <tr><th>P(Status = Divorced | class)</th><td>1/7</td><td>1/3</td></tr>
+      <tr><th>Income: mean</th><td>110</td><td>90</td></tr>
+      <tr><th>Income: sample variance</th><td>2,975</td><td>25</td></tr>
+    </tbody>
+  </table>
+  <p>(Variances use \( n_c-1 \); scikit-learn's <code>GaussianNB</code> uses \( n_c \), the maximum-likelihood estimate.) Check: No incomes 125, 100, 70, 120, 60, 220, 75 have mean 110 and variance 2,975; Yes incomes 95, 85, 90 have mean 90 and variance 25.</p>
+
+  <h3>Classifying a record and the zero-count problem</h3>
+  <p>Record \( X=(\text{Refund}=\text{Yes},\ \text{Single},\ 80\text{K}) \) <a class="sref" data-p="47"></a>. Gaussian densities at 80K: 0.0063 (No), 0.0108 (Yes).</p>
+  <ul>
+    <li><strong>No:</strong> \( 0.7\cdot\tfrac37\cdot\tfrac27\cdot0.0063=0.000539 \).</li>
+    <li><strong>Yes:</strong> \( 0.3\cdot\tfrac03\cdot\tfrac23\cdots=0 \): no evader had a refund. <strong>One zero count makes the whole class score zero</strong>, whatever the other evidence says.</li>
+  </ul>
+  <div class="formula">
+    \[ P(x_j=v\mid c)=\frac{\text{count}(v,c)+1}{n_c+k} \]
+    <span class="cap">Laplace smoothing: add one to every count; \( k \) is the number of values the feature can take.</span>
+  </div>
+  <p>With smoothing (Refund has \( k=2 \) values, Status \( k=3 \)): No \( =0.7\cdot\tfrac{3+1}{7+2}\cdot\tfrac{2+1}{7+3}\cdot0.0063=0.000587 \); Yes \( =0.3\cdot\tfrac{0+1}{3+2}\cdot\tfrac{2+1}{3+3}\cdot0.0108=0.000324 \). The decision is still <strong>No</strong>, but no longer <em>forced</em> by a zero. Normalised: \( P(\text{No}\mid X)=0.000587/(0.000587+0.000324)=0.644 \). Implementations add <strong>log-probabilities</strong> instead of multiplying, to avoid numerical underflow.</p>
+
+  <h3>Naive Bayes for text classification</h3>
+  <div class="formula">
+    \[ P(w\mid c)=\frac{\text{count}(w,c)+1}{N_c+|V|},\qquad \text{score}(c)=P(c)\prod_{w}P(w\mid c)^{x_w} \]
+    <span class="cap">Smoothed share of word \( w \) among the \( N_c \) words of class \( c \); \( |V| \) is the vocabulary size.</span>
+  </div>
+  <p>A document is a <strong>bag of words</strong>: \( x_w \) counts word \( w \), word order is ignored <a class="sref" data-p="48"></a>. Training: three politics and three sports titles; vocabulary of 14 words; politics has \( N=10 \) terms, sports \( N=11 \) terms. For the title <em>"Obama likes basketball"</em>: "obama" has smoothed likelihood 0.125 in politics (\( (2+1)/(10+14)=3/24 \)) and 0.040 in sports (\( (0+1)/(11+14)=1/25 \)); "basketball" has 0.042 in politics (\( 1/24 \)) and 0.160 in sports (\( (3+1)/25 \)). With equal priors 0.5: politics \( 0.5\cdot0.125\cdot0.0417=0.002604 \), sports \( 0.5\cdot0.040\cdot0.160=0.003200 \). <strong>Sports</strong> is chosen. The unknown word "likes" (not in the vocabulary) is ignored. (The word counts 2, 0, 0, 3 are derived from the slide's smoothed values.) Naive Bayes is fast, needs little data and is a standard baseline for text; its probabilities need calibration.</p>
+
+  <div class="widget" id="w-nb">
+    <div class="widget-title">Naive Bayes by counting: Laplace smoothing &alpha;</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Smoothing &alpha; (add-&alpha;) <input type="range" name="a" min="0" max="3" step="0.1" value="1"> <output data-for="a"></output></label>
+        <label>Prior P(politics) <input type="range" name="pp" min="0.1" max="0.9" step="0.05" value="0.5"> <output data-for="pp"></output></label>
+        <label><input type="checkbox" name="w1" checked> title contains "obama"</label>
+        <label><input type="checkbox" name="w2" checked> title contains "basketball"</label>
+      </div>
+      <table class="tbl num compact">
+        <thead><tr><th></th><th>Politics (N = 10)</th><th>Sports (N = 11)</th></tr></thead>
+        <tbody>
+          <tr><th>count of "obama"</th><td>2</td><td>0</td></tr>
+          <tr><th>count of "basketball"</th><td>0</td><td>3</td></tr>
+          <tr><th>P(obama | class)</th><td data-out="o1"></td><td data-out="o2"></td></tr>
+          <tr><th>P(basketball | class)</th><td data-out="b1"></td><td data-out="b2"></td></tr>
+          <tr><th>score = prior &times; product</th><td class="hi" data-out="s1"></td><td class="hi" data-out="s2"></td></tr>
+        </tbody>
+      </table>
+      <div class="readout">
+        <div class="stat"><b data-out="post"></b><span>P(politics | title)</span></div>
+        <div class="stat"><b data-out="dec"></b><span>decision</span></div>
+      </div>
+      <p class="note">Vocabulary |V| = 14. At &alpha; = 1 and the default prior you get 0.002604 and 0.003200 (Sports). Set &alpha; = 0 with both words ticked: both scores are exactly 0 (each class has a zero count), so no decision is possible. Raising the politics prior eventually flips the decision. With only "obama" ticked, Politics wins.</p>
+    </div>
+  </div>
+
+  <details class="reveal task">
+    <summary>Exam-style task: with the spam table above, a new e-mail contains "free" but not "meeting". Use P(no meeting | class) = 1 &minus; P(meeting | class). Which class wins and what is P(spam)?</summary>
+    <p>Spam: \( 0.40\cdot0.50\cdot(1-0.05)=0.190 \). Not spam: \( 0.60\cdot0.05\cdot(1-0.40)=0.018 \). Spam wins; \( P(\text{spam})=0.190/0.208=0.913 \).</p>
+  </details>
+
+  <div class="quiz" data-section="s6"></div>
+</section>
+
+<section id="s7">
+  <h2>Interpretability and a fair comparison</h2>
+  <p>Complex models need interpretation and evaluation; this section examines predictions and compares five fixed configurations <a class="sref" data-p="49"></a>.</p>
+
+  <h3>Permutation importance on held-out data</h3>
+  <p><strong>Permutation importance</strong> shuffles one column of <em>held-out</em> data and measures the drop in the score <a class="sref" data-p="50"></a>.</p>
+  <ol class="steps">
+    <li>Score the fitted model on held-out data: baseline score.</li>
+    <li>Shuffle <strong>one</strong> feature column (the link to the target breaks, the feature's distribution is kept).</li>
+    <li>Score again; <strong>importance = baseline &minus; shuffled score</strong>.</li>
+    <li>Repeat with several shuffles (the lecture uses ten) to see the spread, then do the next feature.</li>
+  </ol>
+  <p>For HistGradientBoosting on the Adult data, shuffling <code>capital-gain</code> costs 0.063 ROC AUC and <code>age</code> 0.048 (4,000 test rows). Limits: <strong>correlated substitutes</strong> can each look weak because the other remains; shuffling also creates unrealistic combinations (a 20-year-old with 30 years of experience). Unlike impurity importance (computed from the tree splits on training data), it works for <em>any</em> model. Importance measures <strong>use by the model, not causal effect</strong> in the population.</p>
+  <pre class="code" data-title="scikit-learn"><code>from sklearn.inspection import permutation_importance
+
+r = permutation_importance(model, X_test, y_test,
+                           scoring="roc_auc", n_repeats=10, random_state=0)
+for i in r.importances_mean.argsort()[::-1]:
+    print(X_test.columns[i], r.importances_mean[i], r.importances_std[i])</code></pre>
+
+  <h3>Classifier comparison with fold-specific preprocessing</h3>
+  <p>The fair-comparison protocol <a class="sref" data-p="51"></a>:</p>
+  <ol class="steps">
+    <li><strong>The same five folds</strong> (stratified, shuffled) for every model.</li>
+    <li><strong>Inside every fold</strong> fit the encoder and scaler and the classifier on the training folds only; then apply both to the validation fold (no leakage).</li>
+    <li><strong>The same metrics</strong> (accuracy and F1 of the positive class); the score is the mean of the 5 validation scores.</li>
+  </ol>
+  <p>Five models, five assumptions: <strong>naive Bayes</strong> (independent predictors given the class), <strong>logistic regression</strong> (log-odds linear in the predictors), <strong>decision tree, depth 8</strong> (axis-aligned rectangles), <strong>random forest, 300 trees</strong> (average of decorrelated deep trees), <strong>gradient boosting</strong> (sum of many small trees). This comparison uses identical folds and metrics with <em>fixed</em> settings, not equal tuning budgets. Four models fit scaling and one-hot encoding inside the training folds; histogram boosting uses categorical columns directly. Tuning needs inner validation; temporal or grouped deployment requires corresponding splits.</p>
+
+  <h3>Results on the Adult data</h3>
+  <p>Adult has 48,842 rows; shuffled 5-fold stratified CV <a class="sref" data-p="52"></a>. A constant model scores 0.761 accuracy, so <strong>F1 is the more informative measure</strong>.</p>
+  <table class="tbl num compact">
+    <thead><tr><th>Model</th><th>Accuracy</th><th>F1 (income &gt; 50K)</th></tr></thead>
+    <tbody>
+      <tr><th>Naive Bayes (Gaussian)</th><td>0.600</td><td>0.529</td></tr>
+      <tr><th>Logistic regression</th><td>0.852</td><td>0.661</td></tr>
+      <tr><th>Decision tree (depth 8)</th><td>0.857</td><td>0.653</td></tr>
+      <tr><th>Random forest (300)</th><td>0.850</td><td>0.666</td></tr>
+      <tr><th>HistGradientBoosting</th><td class="hi">0.873</td><td class="hi">0.711 &plusmn; 0.006</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li>The &plusmn; is the <strong>fold standard deviation</strong>, not a confidence interval and not a significance test.</li>
+    <li>Gaussian naive Bayes is misspecified for binary one-hot columns (hence 0.600); this does not show that all naive Bayes variants fail.</li>
+    <li>The ranking at fixed configurations does not establish which family is best <em>after tuning</em>.</li>
+  </ul>
+  <div class="callout exam"><strong class="callout-title">Exam trap</strong><p>Accuracy 0.85 sounds good, but a constant "income &le; 50K" model already scores 0.761 on Adult. Always compare against the majority baseline and look at F1 or another metric tied to the costs.</p></div>
+
+  <div class="quiz" data-section="s7"></div>
+</section>
+
+<section id="s8">
+  <h2>Summary and exam checklist</h2>
+  <p>The five classifiers of the lecture <a class="sref" data-p="53"></a>. Start with a simple baseline (logistic regression or a small tree), then compare stronger models on the same folds and the same metric.</p>
+  <table class="tbl compact">
+    <thead><tr><th>Method</th><th>How it decides</th><th>Strengths</th><th>Watch out for</th></tr></thead>
+    <tbody>
+      <tr><th>Naive Bayes</th><td>Multiplies per-feature class probabilities</td><td>Very fast; good for text; little data</td><td>Independence assumption; poor probabilities</td></tr>
+      <tr><th>Logistic regression</th><td>Linear score, S-curve probability</td><td>Probabilities; coefficients read as odds</td><td>Linear boundary unless features are added</td></tr>
+      <tr><th>Decision tree</th><td>A sequence of yes/no questions</td><td>Easy to explain; no scaling needed</td><td>Unstable; overfits unless pruned</td></tr>
+      <tr><th>Random forest</th><td>Average of many decorrelated trees</td><td>Strong default; OOB error; little tuning</td><td>Larger and slower; harder to explain</td></tr>
+      <tr><th>Gradient boosting</th><td>Sum of small trees, each fixing errors</td><td>Often the most accurate on tables</td><td>Needs tuning (\( \lambda \), trees, depth)</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Which model when?</h3>
+  <table class="tbl compact">
+    <thead><tr><th>Situation</th><th>Reach for</th><th>Why</th></tr></thead>
+    <tbody>
+      <tr><td>Need a calibrated probability and odds-ratio interpretation</td><td>Logistic regression</td><td>Coefficients are log-odds changes; \( e^\beta \) is an odds ratio</td></tr>
+      <tr><td>Must explain each decision to a non-expert</td><td>Small pruned decision tree</td><td>Readable flow chart</td></tr>
+      <tr><td>Text, very little data, need a fast baseline</td><td>Naive Bayes</td><td>Training is counting</td></tr>
+      <tr><td>Tabular data, want a strong model with little tuning</td><td>Random forest</td><td>Variance reduction, OOB error for free</td></tr>
+      <tr><td>Tabular data, accuracy matters most and you can tune</td><td>Gradient boosting</td><td>Sequential bias reduction; tune \( \lambda \), trees, depth on validation</td></tr>
+      <tr><td>Noisy labels</td><td>Random forest rather than AdaBoost</td><td>AdaBoost piles weight on mislabelled rows</td></tr>
+      <tr><td>Decision boundary clearly curved, few features</td><td>Tree-based model, or logistic with squares/products</td><td>Plain logistic is a hyperplane</td></tr>
+    </tbody>
+  </table>
+
+  <h3>The formulas of the lecture</h3>
+  <table class="tbl compact">
+    <thead><tr><th>Idea</th><th>Formula</th><th>In words</th></tr></thead>
+    <tbody>
+      <tr><th>Logistic model</th><td>\( p=\dfrac1{1+e^{-(\beta_0+\beta_1x)}} \)</td><td>S-curve turns a linear score into a probability</td></tr>
+      <tr><th>Log-odds</th><td>\( \log\dfrac p{1-p}=\beta_0+\beta_1x \)</td><td>One unit of \( x \) multiplies the odds by \( e^{\beta_1} \)</td></tr>
+      <tr><th>Log loss</th><td>\( \frac1n\sum\ell_i,\ \ell_i=-\log p_i\) or \(-\log(1-p_i) \)</td><td>Punishes confident wrong probabilities</td></tr>
+      <tr><th>Accuracy, precision</th><td>\( \frac{TP+TN}{n},\ \frac{TP}{TP+FP} \)</td><td>Share correct; share of the flagged that are right</td></tr>
+      <tr><th>Recall, F1</th><td>\( \frac{TP}{TP+FN},\ \frac{2PR}{P+R} \)</td><td>Share of positives found; balance of P and R</td></tr>
+      <tr><th>Gini, entropy</th><td>\( 1-\sum p_k^2,\ -\sum p_k\log_2p_k \)</td><td>Impurity of a node: 0 when pure</td></tr>
+      <tr><th>Information gain</th><td>\( H(\text{parent})-\sum\frac{n_v}{n}H(v) \)</td><td>Drop in impurity achieved by a split</td></tr>
+      <tr><th>Pruning</th><td>\( R(T)+\alpha|T| \)</td><td>Training impurity plus a price per leaf</td></tr>
+      <tr><th>Out of bag</th><td>\( (1-\tfrac1n)^n\approx0.37 \)</td><td>Share of rows a bootstrap sample leaves out</td></tr>
+      <tr><th>Boosting</th><td>\( F_m=F_{m-1}+\lambda h_m \)</td><td>Add a small tree fitted to the residuals</td></tr>
+      <tr><th>Naive Bayes</th><td>\( \arg\max_c P(c)\prod_jP(x_j\mid c) \)</td><td>Most probable class; predictors independent given the class</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Key takeaways</h3>
+  <ul>
+    <li>Logistic regression is linear in the log-odds and outputs a probability.</li>
+    <li>A decision tree is a partition into rectangles, grown greedily and pruned by cross-validation.</li>
+    <li>Bagging and random forests reduce variance; boosting reduces the loss sequentially.</li>
+    <li>Naive Bayes is fast and strong on text despite its independence assumption.</li>
+    <li>Classifiers are compared on the same folds and the same metric; the test set is used once.</li>
+    <li>Importance describes the model, not the cause.</li>
+  </ul>
+
+  <h3>Exam-style tasks</h3>
+  <details class="reveal task">
+    <summary>A 100-patient test: the model flags 20 patients, of whom 12 are ill; 16 patients are ill in total. Build the confusion matrix and compute precision, recall and F1. Then say what lowering the threshold does.</summary>
+    <p>TP = 12, FP = 20 &minus; 12 = 8, FN = 16 &minus; 12 = 4, TN = 100 &minus; 12 &minus; 8 &minus; 4 = 76. Precision \( 12/20=0.60 \), recall \( 12/16=0.75 \), \( F_1=2\cdot0.6\cdot0.75/1.35=0.667 \), accuracy 0.88. A lower threshold flags more patients: recall rises (FN falls), precision typically falls (FP rises).</p>
+  </details>
+  <details class="reveal task">
+    <summary>Compute the entropy gain for a node with 10 Yes / 10 No split into (8 Yes, 2 No) and (2 Yes, 8 No).</summary>
+    <p>Parent entropy 1. Each child: \( p=(0.8,0.2) \): \( -0.8\log_20.8-0.2\log_20.2=0.258+0.464=0.722 \). Weighted: \( 0.5\cdot0.722+0.5\cdot0.722=0.722 \). Gain \( 1-0.722=0.278 \) bits.</p>
+  </details>
+  <details class="reveal task">
+    <summary>Explain in four sentences why a random forest usually beats a single deep tree but not by averaging identical trees.</summary>
+    <p>A deep tree has low bias and high variance. Averaging B trees keeps the bias and replaces the variance \( \sigma^2 \) by \( \rho\sigma^2+(1-\rho)\sigma^2/B \). Bootstrap samples already make the trees differ, but a strong predictor is still picked at the top of nearly every tree, so \( \rho \) stays high. Considering only \( m=\sqrt p \) random predictors at each split lowers \( \rho \), which lowers the floor \( \rho\sigma^2 \) of the variance.</p>
+  </details>
+  <details class="reveal task">
+    <summary>Checklist: can you do each of these without notes?</summary>
+    <ul>
+      <li>Probability &harr; odds &harr; log-odds; sigmoid of a given \( z \); boundary for threshold \( c \): \( z=\ln\frac{c}{1-c} \).</li>
+      <li>\( e^{\beta} \) as an odds ratio; sign of a coefficient (positive: raises the odds).</li>
+      <li>TP/FP/FN/TN, accuracy, precision, recall, specificity, F1; effect of the threshold; why accuracy fails under imbalance.</li>
+      <li>Gini, entropy, error for a node; weighted impurity; gain; best attribute; greedy and myopic.</li>
+      <li>Depth against over/underfitting; \( R(T)+\alpha|T| \); \( \alpha \) by CV; 1-SE intuition.</li>
+      <li>Bootstrap 63% / OOB 37%; OOB error; \( \rho\sigma^2+\frac{1-\rho}B\sigma^2 \); \( m=\sqrt p \); \( m=p \) is bagging.</li>
+      <li>AdaBoost: \( \text{err},\alpha,w\leftarrow we^{-\alpha yh} \), weighted vote; gradient boosting: residuals, \( \lambda \), number of trees; bagging against boosting.</li>
+      <li>Naive Bayes: prior \( \times \) product of likelihoods; Laplace \( (\text{count}+1)/(n_c+k) \); text: \( (\text{count}+1)/(N_c+|V|) \).</li>
+      <li>Permutation importance; same folds, same metric, fold-specific preprocessing, test set once.</li>
+    </ul>
+  </details>
+
+  <div class="quiz" data-section="s8"></div>
+</section>
+
+</main>
+<script src="../assets/manifest.js"></script>
+<script src="../assets/app.js"></script>
+<script>
+VNP.onReady(function () {
+  const S = VNP.stats;
+  const f = (x, d) => VNP.fmt(x, d);
+  const sig = z => 1 / (1 + Math.exp(-z));
+  const setVal = (el, v, name, val) => {
+    const inp = el.querySelector('[name=' + name + ']');
+    if (inp) inp.value = val;
+    v[name] = val;
+    const o = el.querySelector('output[data-for=' + name + ']');
+    if (o) o.textContent = val;
+  };
+
+  /* ---- p <-> odds <-> log-odds ---- */
+  (function () {
+    const plot = VNP.plot(document.querySelector('#w-odds .plot-host'), { w: 640, h: 240, x: [-5, 5], y: [0, 1], xlabel: 'log-odds z', ylabel: 'p = 1/(1+e^-z)', xticks: 10, yticks: 5 });
+    VNP.widget('#w-odds', function (v, el) {
+      const p = v.p, odds = p / (1 - p), lo = Math.log(odds);
+      plot.clear();
+      plot.fn(sig, { from: -5, to: 5, color: 'var(--c1)', width: 2.5 });
+      plot.hline(0.5, { color: 'var(--ink-3)' });
+      plot.vline(0, { color: 'var(--ink-3)' });
+      const x = Math.max(-5, Math.min(5, lo));
+      plot.seg(x, 0, x, p, { color: 'var(--c2)', dash: '4 3' });
+      plot.seg(-5, p, x, p, { color: 'var(--c2)', dash: '4 3' });
+      plot.dots([[x, p]], { r: 6, color: 'var(--c2)' });
+      let words;
+      if (Math.abs(odds - 1) < 0.005) words = 'even chance';
+      else if (odds > 1) words = f(odds, 2) + ' Yes for every 1 No';
+      else words = '1 Yes for every ' + f(1 / odds, 2) + ' No';
+      VNP.out(el, { p: f(p, 2), odds: f(odds, 3), lo: f(lo, 3), words: words });
+    });
+  })();
+
+  /* ---- logistic curve ---- */
+  (function () {
+    const plot = VNP.plot(document.querySelector('#w-logit .plot-host'), { w: 640, h: 300, x: [0, 2700], y: [0, 1], xlabel: 'balance ($)', ylabel: 'P(default)', xticks: 9, yticks: 5 });
+    VNP.widget('#w-logit', function (v, el, action) {
+      if (action === 'reset') { setVal(el, v, 'b0', -10.65); setVal(el, v, 'b1', 5.5); setVal(el, v, 'c', 0.5); }
+      const b0 = v.b0, b1 = v.b1 / 1000, c = v.c;
+      const bound = b1 > 0 ? (Math.log(c / (1 - c)) - b0) / b1 : NaN;
+      plot.clear();
+      plot.rect(0, 0, 2700, c, { color: 'var(--c1)', opacity: 0.06 });
+      plot.fn(x => sig(b0 + b1 * x), { from: 0, to: 2700, color: 'var(--c1)', width: 2.5 });
+      plot.hline(c, { color: 'var(--c2)', label: 'threshold ' + f(c, 2) });
+      if (isFinite(bound) && bound > 0 && bound < 2700) {
+        plot.vline(bound, { color: 'var(--c3)', label: 'boundary' });
+        plot.dots([[bound, c]], { r: 5, color: 'var(--c3)' });
+      }
+      plot.dots([[1000, sig(b0 + b1 * 1000)], [2000, sig(b0 + b1 * 2000)]], { r: 4, color: 'var(--c2)' });
+      VNP.out(el, {
+        p1: f(100 * sig(b0 + b1 * 1000), 2) + ' %',
+        p2: f(100 * sig(b0 + b1 * 2000), 1) + ' %',
+        or100: f(Math.exp(b1 * 100), 2),
+        bound: isFinite(bound) ? f(bound, 0) : 'n/a'
+      });
+    });
+  })();
+
+  /* ---- confusion matrix from two score distributions ---- */
+  (function () {
+    const plot = VNP.plot(document.querySelector('#w-conf .plot-host'), { w: 640, h: 260, x: [0, 1], y: [0, 40], xlabel: 'model score', ylabel: 'holders per 0.01', xticks: 10, yticks: 4 });
+    VNP.widget('#w-conf', function (v, el) {
+      const N = 1000, sd = 0.15, np = N * v.prev, nn = N - np;
+      const mu0 = 0.5 - v.sep / 2, mu1 = 0.5 + v.sep / 2;
+      const tp = np * (1 - S.normalCdf(v.t, mu1, sd)), fn = np - tp;
+      const fp = nn * (1 - S.normalCdf(v.t, mu0, sd)), tn = nn - fp;
+      const d = (a, b) => b > 0 ? a / b : 0;
+      const prec = d(tp, tp + fp), rec = d(tp, tp + fn);
+      const f1 = prec + rec > 0 ? 2 * prec * rec / (prec + rec) : 0;
+      const g0 = x => nn * S.normalPdf(x, mu0, sd) * 0.01, g1 = x => np * S.normalPdf(x, mu1, sd) * 0.01;
+      const top = Math.max(5, g0(mu0) * 1.1, g1(mu1) * 1.1);
+      plot.domain({ x: [0, 1], y: [0, top] });
+      plot.clear();
+      const xs = S.linspace(0, 1, 101);
+      plot.area(xs.map(x => [x, g0(x)]), { color: 'var(--c1)', opacity: 0.3 });
+      plot.area(xs.map(x => [x, g1(x)]), { color: 'var(--c2)', opacity: 0.3 });
+      plot.vline(v.t, { color: 'var(--ink)', label: 'threshold' });
+      VNP.out(el, { tp: f(tp, 0), fn: f(fn, 0), fp: f(fp, 0), tn: f(tn, 0),
+        acc: f((tp + tn) / N, 3), prec: f(prec, 3), rec: f(rec, 3), spec: f(d(tn, tn + fp), 3), f1: f(f1, 3) });
+    });
+  })();
+  /* ---- split calculator ---- */
+  (function () {
+    const plot = VNP.plot(document.querySelector('#w-split .plot-host'), { w: 640, h: 250, x: [0, 1], y: [0, 1.05], xlabel: 'share of Yes in the node', ylabel: 'impurity', xticks: 10, yticks: 5 });
+    const G = (y, n) => { const t = y + n; if (!t) return 0; const p = y / t; return 1 - p * p - (1 - p) * (1 - p); };
+    const Hh = (y, n) => { const t = y + n; if (!t) return 0; const p = y / t; return (p > 0 ? -p * Math.log2(p) : 0) + (p < 1 ? -(1 - p) * Math.log2(1 - p) : 0); };
+    const E = (y, n) => { const t = y + n; return t ? 1 - Math.max(y, n) / t : 0; };
+    const presets = {
+      patrons: [[0, 2], [4, 0], [2, 4], [0, 0]],
+      type: [[1, 1], [1, 1], [2, 2], [2, 2]],
+      hungry: [[5, 2], [1, 4], [0, 0], [0, 0]],
+      est: [[1, 1], [5, 5], [0, 0], [0, 0]]
+    };
+    VNP.widget('#w-split', function (v, el, action) {
+      if (presets[action]) presets[action].forEach((b, i) => { setVal(el, v, 'y' + (i + 1), b[0]); setVal(el, v, 'n' + (i + 1), b[1]); });
+      const br = [];
+      for (let i = 1; i <= 4; i++) { const y = Math.max(0, Math.round(v['y' + i] || 0)), n = Math.max(0, Math.round(v['n' + i] || 0)); if (y + n > 0) br.push([y, n]); }
+      const Y = br.reduce((a, b) => a + b[0], 0), Nn = br.reduce((a, b) => a + b[1], 0), T = Y + Nn;
+      const w = fn => T ? br.reduce((a, b) => a + (b[0] + b[1]) / T * fn(b[0], b[1]), 0) : 0;
+      const e0 = E(Y, Nn), g0 = G(Y, Nn), h0 = Hh(Y, Nn), e1 = w(E), g1 = w(G), h1 = w(Hh);
+      plot.clear();
+      const xs = S.linspace(0, 1, 101);
+      plot.line(xs.map(p => [p, 1 - Math.max(p, 1 - p)]), { color: 'var(--c3)', width: 1.5 });
+      plot.line(xs.map(p => [p, 2 * p * (1 - p)]), { color: 'var(--c1)', width: 1.5 });
+      plot.line(xs.map(p => [p, (p > 0 && p < 1) ? -p * Math.log2(p) - (1 - p) * Math.log2(1 - p) : 0]), { color: 'var(--c2)', width: 1.5 });
+      plot.text(0.04, 0.2, 'error', { color: 'var(--c3)', anchor: 'start' });
+      plot.text(0.5, 0.56, 'Gini', { color: 'var(--c1)', anchor: 'middle' });
+      plot.text(0.5, 1.03, 'entropy', { color: 'var(--c2)', anchor: 'middle' });
+      if (T) {
+        br.forEach(b => plot.dots([[b[0] / (b[0] + b[1]), Hh(b[0], b[1])]], { r: 4, color: 'var(--ink-3)' }));
+        plot.dots([[Y / T, h0]], { r: 7, color: 'var(--accent)' });
+      }
+      const t = T ? '(' + Y + ' Yes, ' + Nn + ' No)' : '';
+      el.querySelector('[data-out=parentlabel]').textContent = 'Parent ' + t;
+      VNP.out(el, { e0: f(e0, 3), g0: f(g0, 3), h0: f(h0, 3), e1: f(e1, 3), g1: f(g1, 3), h1: f(h1, 3), eg: f(e0 - e1, 3), gg: f(g0 - g1, 3), hg: f(h0 - h1, 3) });
+    });
+  })();
+
+  /* ---- greedy tree on moons ---- */
+  (function () {
+    const X0 = -1.6, X1 = 2.6, Y0 = -1.2, Y1 = 1.7;
+    const plot = VNP.plot(document.querySelector('#w-tree .plot-host'), { w: 640, h: 340, x: [X0, X1], y: [Y0, Y1], xlabel: 'x1', ylabel: 'x2', xticks: 8, yticks: 6 });
+    let seed = 11, key = '', train = [], test = [];
+    function gen(n, noise, rng) {
+      const out = [];
+      for (let i = 0; i < n; i++) {
+        const c = i % 2, t = Math.PI * rng();
+        const x = c ? 1 - Math.cos(t) : Math.cos(t), y = c ? 0.5 - Math.sin(t) : Math.sin(t);
+        out.push({ x: [x + noise * S.randn(rng), y + noise * S.randn(rng)], c: c });
+      }
+      return out;
+    }
+    const gini = (a, b) => { const t = a + b; return t ? 1 - (a / t) * (a / t) - (b / t) * (b / t) : 0; };
+    function build(rows, depth, maxD) {
+      let a = 0, b = 0; rows.forEach(r => r.c ? b++ : a++);
+      const leaf = { leaf: true, c: b > a ? 1 : 0 };
+      if (depth >= maxD || a === 0 || b === 0 || rows.length < 2) return leaf;
+      let best = null, parent = gini(a, b);
+      for (let j = 0; j < 2; j++) {
+        const s = rows.slice().sort((p, q) => p.x[j] - q.x[j]);
+        let la = 0, lb = 0;
+        for (let i = 0; i < s.length - 1; i++) {
+          s[i].c ? lb++ : la++;
+          if (s[i].x[j] === s[i + 1].x[j]) continue;
+          const nl = i + 1, nr = s.length - nl;
+          const imp = (nl * gini(la, lb) + nr * gini(a - la, b - lb)) / s.length;
+          if (!best || imp < best.imp) best = { imp: imp, j: j, s: (s[i].x[j] + s[i + 1].x[j]) / 2 };
+        }
+      }
+      if (!best || parent - best.imp < 1e-12) return leaf;
+      const L = rows.filter(r => r.x[best.j] <= best.s), R = rows.filter(r => r.x[best.j] > best.s);
+      if (!L.length || !R.length) return leaf;
+      return { leaf: false, j: best.j, s: best.s, l: build(L, depth + 1, maxD), r: build(R, depth + 1, maxD) };
+    }
+    const pred = (t, x) => t.leaf ? t.c : pred(x[t.j] <= t.s ? t.l : t.r, x);
+    function leaves(t, b, out) {
+      if (t.leaf) { out.push({ b: b.slice(), c: t.c }); return; }
+      const bl = b.slice(), br = b.slice();
+      if (t.j === 0) { bl[1] = Math.min(bl[1], t.s); br[0] = Math.max(br[0], t.s); } else { bl[3] = Math.min(bl[3], t.s); br[2] = Math.max(br[2], t.s); }
+      leaves(t.l, bl, out); leaves(t.r, br, out);
+    }
+    const acc = (t, d) => d.filter(r => pred(t, r.x) === r.c).length / d.length;
+    VNP.widget('#w-tree', function (v, el, action) {
+      if (action === 'new') seed += 7;
+      const k = seed + '|' + v.noise;
+      if (k !== key) { key = k; const rng = S.rng(seed); train = gen(100, v.noise, rng); test = gen(150, v.noise, rng); }
+      const tree = build(train, 0, Math.round(v.depth));
+      const L = []; leaves(tree, [X0, Y0, X1, Y1], L);
+      plot.clear();
+      L.forEach(l => plot.rect(l.b[0], l.b[1], l.b[2], l.b[3], { color: l.c ? 'var(--c2)' : 'var(--c1)', opacity: 0.16, stroke: 'var(--ink-3)' }));
+      plot.dots(train.map(r => [r.x[0], r.x[1]]), { r: 3.5, color: (p, i) => train[i].c ? 'var(--c2)' : 'var(--c1)', opacity: 0.95 });
+      if (v.test) [0, 1].forEach(c => plot.dots(test.filter(r => r.c === c).map(r => [r.x[0], r.x[1]]), { r: 3.5, color: 'none', stroke: c ? 'var(--c2)' : 'var(--c1)', strokeWidth: 1.5, opacity: 0.9 }));
+      const tr = acc(tree, train), te = acc(tree, test);
+      VNP.out(el, { leaves: String(L.length), tr: f(tr, 3), te: f(te, 3), gap: f(tr - te, 3) });
+    });
+  })();
+  /* ---- majority vote ---- */
+  (function () {
+    const plot = VNP.plot(document.querySelector('#w-vote .plot-host'), { w: 640, h: 260, x: [1, 101], y: [0.3, 1], xlabel: 'number of voters B', ylabel: 'majority-vote accuracy', xticks: 10, yticks: 7 });
+    function maj(B, p) {
+      const need = (B + 1) / 2; let s = 0;
+      for (let k = need; k <= B; k++) s += Math.exp(S.lgamma(B + 1) - S.lgamma(k + 1) - S.lgamma(B - k + 1) + k * Math.log(p) + (B - k) * Math.log(1 - p));
+      return Math.min(1, s);
+    }
+    VNP.widget('#w-vote', function (v, el) {
+      let B = Math.round(v.B); if (B % 2 === 0) B += 1;
+      const pts = []; for (let b = 1; b <= 101; b += 2) pts.push([b, maj(b, v.p)]);
+      plot.clear();
+      plot.hline(v.p, { color: 'var(--ink-3)', label: 'single voter' });
+      plot.line(pts, { color: 'var(--c1)', width: 2.5 });
+      const a = maj(B, v.p);
+      plot.dots([[B, a]], { r: 6, color: 'var(--c2)' });
+      VNP.out(el, { acc: f(a, 4), gain: (a >= v.p ? '+' : '') + f(a - v.p, 4) });
+    });
+  })();
+
+  /* ---- bootstrap / OOB ---- */
+  (function () {
+    const plot = VNP.plot(document.querySelector('#w-oob .plot-host'), { w: 640, h: 240, x: [0, 1], y: [0, 100], xlabel: 'out-of-bag share of a bootstrap sample', ylabel: 'samples (of 400)', xticks: 10, yticks: 4 });
+    let seed = 5;
+    VNP.widget('#w-oob', function (v, el, action) {
+      if (action === 'draw') seed += 13;
+      const n = Math.round(v.n), rng = S.rng(seed + n), shares = [];
+      let uniq0 = 0;
+      for (let s = 0; s < 400; s++) {
+        const seen = new Uint8Array(n); let u = 0;
+        for (let i = 0; i < n; i++) { const j = Math.floor(rng() * n); if (!seen[j]) { seen[j] = 1; u++; } }
+        if (s === 0) uniq0 = u;
+        shares.push(1 - u / n);
+      }
+      const h = S.histogram(shares, 40, [0, 1]);
+      plot.domain({ x: [0, 1], y: [0, Math.max(10, Math.max.apply(null, h.map(b => b[2])) * 1.15)] });
+      plot.clear();
+      plot.bars(h, { color: 'var(--c1)', gap: 1 });
+      plot.vline(Math.exp(-1), { color: 'var(--c2)', label: '1/e' });
+      VNP.out(el, { uniq: uniq0 + ' of ' + n, oob1: f(1 - uniq0 / n, 3), oobm: f(S.mean(shares), 3), exact: f(Math.pow(1 - 1 / n, n), 4) });
+    });
+  })();
+
+  /* ---- AdaBoost round ---- */
+  (function () {
+    const plot = VNP.plot(document.querySelector('#w-ada .plot-host'), { w: 640, h: 230, x: [0, 40], y: [0, 0.1], xlabel: 'row (wrong rows first)', ylabel: 'weight', xticks: 8, yticks: 4 });
+    VNP.widget('#w-ada', function (v, el) {
+      const n = 40, k = Math.round(v.k), err = k / n;
+      const alpha = 0.5 * Math.log((1 - err) / err), fw = Math.exp(alpha), fc = Math.exp(-alpha);
+      const w0 = 1 / n, Z = k * w0 * fw + (n - k) * w0 * fc, ww = w0 * fw / Z, wc = w0 * fc / Z;
+      plot.domain({ x: [0, 40], y: [0, Math.max(0.06, ww * 1.15, wc * 1.15)] });
+      plot.clear();
+      const bars = []; for (let i = 0; i < n; i++) bars.push([i, i + 1, i < k ? ww : wc]);
+      plot.bars(bars, { color: (b, i) => i < k ? 'var(--c2)' : 'var(--c1)', gap: 1 });
+      plot.hline(w0, { color: 'var(--ink-3)', label: 'start 1/40' });
+      VNP.out(el, { err: f(err, 3), alpha: f(alpha, 3), fw: f(fw, 3), fc: f(fc, 3), ww: f(ww, 4), wc: f(wc, 4) });
+    });
+  })();
+
+  /* ---- gradient boosting with stumps ---- */
+  (function () {
+    const plot = VNP.plot(document.querySelector('#w-boost .plot-host'), { w: 640, h: 300, x: [0, 6.3], y: [-1.8, 1.8], xlabel: 'x', ylabel: 'y', xticks: 7, yticks: 6 });
+    let seed = 3, key = '', tx = [], ty = [], ux = [], uy = [];
+    const noise = 0.3;
+    function stump(xs, r) {
+      const idx = xs.map((_, i) => i).sort((a, b) => xs[a] - xs[b]);
+      let best = null, tot = 0; r.forEach(e => tot += e);
+      let sl = 0;
+      for (let i = 0; i < idx.length - 1; i++) {
+        sl += r[idx[i]];
+        const nl = i + 1, nr = idx.length - nl, sr = tot - sl;
+        const gain = sl * sl / nl + sr * sr / nr;
+        if (xs[idx[i]] === xs[idx[i + 1]]) continue;
+        if (!best || gain > best.gain) best = { gain: gain, s: (xs[idx[i]] + xs[idx[i + 1]]) / 2, l: sl / nl, r: sr / nr };
+      }
+      return best || { s: 0, l: 0, r: 0 };
+    }
+    VNP.widget('#w-boost', function (v, el, action) {
+      if (action === 'new') seed += 5;
+      if (String(seed) !== key) {
+        key = String(seed); const rng = S.rng(seed);
+        tx = []; ty = []; ux = []; uy = [];
+        for (let i = 0; i < 20; i++) { const x = 6.28 * rng(); tx.push(x); ty.push(Math.sin(x) + noise * S.randn(rng)); }
+        for (let i = 0; i < 300; i++) { const x = 6.28 * rng(); ux.push(x); uy.push(Math.sin(x) + noise * S.randn(rng)); }
+      }
+      const lr = v.lr, MAX = 150, M = Math.round(v.M);
+      const F0 = S.mean(ty);
+      let Ft = ty.map(() => F0), Fu = uy.map(() => F0);
+      const trees = [];
+      const mse = (F, y) => S.mean(y.map((e, i) => (e - F[i]) * (e - F[i])));
+      const trM = [mse(Ft, ty)], teM = [mse(Fu, uy)];
+      for (let m = 1; m <= MAX; m++) {
+        const r = ty.map((e, i) => e - Ft[i]);
+        const st = stump(tx, r); trees.push(st);
+        Ft = Ft.map((e, i) => e + lr * (tx[i] <= st.s ? st.l : st.r));
+        Fu = Fu.map((e, i) => e + lr * (ux[i] <= st.s ? st.l : st.r));
+        trM.push(mse(Ft, ty)); teM.push(mse(Fu, uy));
+      }
+      let bestM = 0; teM.forEach((e, i) => { if (e < teM[bestM]) bestM = i; });
+      const Fx = x => { let s = F0; for (let m = 0; m < M; m++) s += lr * (x <= trees[m].s ? trees[m].l : trees[m].r); return s; };
+      plot.clear();
+      plot.fn(Math.sin, { from: 0, to: 6.28, color: 'var(--ink-3)', width: 1 });
+      plot.fn(Fx, { from: 0, to: 6.28, n: 400, color: 'var(--c2)', width: 2.5 });
+      if (v.res) tx.forEach((x, i) => plot.seg(x, ty[i], x, Fx(x), { color: 'var(--c3)', width: 1.2 }));
+      plot.dots(tx.map((x, i) => [x, ty[i]]), { r: 3.5, color: 'var(--c1)' });
+      VNP.out(el, { trm: f(trM[M], 3), tem: f(teM[M], 3), best: bestM + ' trees (' + f(teM[bestM], 3) + ')' });
+    });
+  })();
+
+  /* ---- naive Bayes, Laplace ---- */
+  (function () {
+    VNP.widget('#w-nb', function (v, el) {
+      const V = 14, N = [10, 11], cnt = { o: [2, 0], b: [0, 3] }, a = v.a, pri = [v.pp, 1 - v.pp];
+      const lik = (w, c) => (cnt[w][c] + a) / (N[c] + a * V);
+      const sc = [0, 1].map(c => pri[c] * (v.w1 ? lik('o', c) : 1) * (v.w2 ? lik('b', c) : 1));
+      const tot = sc[0] + sc[1];
+      VNP.out(el, {
+        o1: f(lik('o', 0), 4), o2: f(lik('o', 1), 4), b1: f(lik('b', 0), 4), b2: f(lik('b', 1), 4),
+        s1: f(sc[0], 6), s2: f(sc[1], 6),
+        post: tot > 0 ? f(sc[0] / tot, 3) : 'undefined (0/0)',
+        dec: tot > 0 ? (sc[0] > sc[1] ? 'Politics' : sc[1] > sc[0] ? 'Sports' : 'tie') : 'no decision'
+      });
+    });
+  })();
+
+});
+</script>
+</body>
+</html>

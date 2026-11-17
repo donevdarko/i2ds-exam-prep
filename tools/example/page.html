@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>L1 · Example topic — I2DS exam prep</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-page="l1">
+<main class="page">
+
+<header class="page-head">
+  <p class="eyebrow">Lecture 1</p>
+  <h1>Example topic page</h1>
+  <p class="lede">One or two sentences that say what this topic is about and what the student must be able to do after it.</p>
+</header>
+
+<div class="callout key">
+  <strong class="callout-title">What you must know for the exam</strong>
+  <ul>
+    <li>Outcome one, phrased as something you can do.</li>
+    <li>Outcome two.</li>
+  </ul>
+</div>
+
+<section id="s1">
+  <h2>Describing one variable</h2>
+  <p>Running prose that <strong>teaches</strong>. A reference to the source looks like this <a class="sref" data-p="12"></a> or for a range <a class="sref" data-p="12-14"></a>. Inline math: the sample mean \( \bar{x} = \frac{1}{n}\sum_{i=1}^{n} x_i \). Inline code: <code>df.describe()</code>.</p>
+
+  <div class="formula">
+    \[ s = \sqrt{\frac{1}{n-1}\sum_{i=1}^{n}(x_i-\bar{x})^2} \]
+    <span class="cap">Sample standard deviation: the typical distance of a value from the mean.</span>
+  </div>
+
+  <div class="callout def"><strong class="callout-title">Definition</strong><p>A <strong>statistic</strong> is a number computed from the sample.</p></div>
+  <div class="callout example"><strong class="callout-title">Worked example</strong><p>Twelve deliveries sum to 274 minutes, so \( \bar{x} = 274/12 = 22.8 \) min.</p></div>
+  <div class="callout warn"><strong class="callout-title">Common mistake</strong><p>Averaging a nominal variable that happens to be coded with numbers.</p></div>
+  <div class="callout tip"><strong class="callout-title">Tip</strong><p>Skewed data: report the median and the IQR.</p></div>
+  <div class="callout exam"><strong class="callout-title">Exam trap</strong><p>The mean moves with an outlier; the median barely does.</p></div>
+
+  <table class="tbl">
+    <thead><tr><th>Measure</th><th>Robust?</th><th class="num">Value</th></tr></thead>
+    <tbody>
+      <tr><th>Mean</th><td>No</td><td class="num">22.8</td></tr>
+      <tr><th>Median</th><td>Yes</td><td class="num">20.5</td></tr>
+    </tbody>
+  </table>
+
+  <div class="grid2">
+    <div class="card"><h4>Mean</h4><p>Uses every value; sensitive to outliers.</p></div>
+    <div class="card"><h4>Median</h4><p>The middle value; robust.</p></div>
+  </div>
+
+  <ol class="steps">
+    <li><strong>Sort</strong> the values.</li>
+    <li><strong>Find</strong> the middle one.</li>
+  </ol>
+
+  <pre class="code" data-title="pandas: summary statistics"><code>import pandas as pd
+
+df = pd.read_csv("data/deliveries.csv")
+print(df["minutes"].agg(["mean", "median", "std"]))  # sample SD, ddof=1
+if df["minutes"].max() &gt; 40:
+    print("there is an outlier")</code></pre>
+  <pre class="output">mean      22.83
+median    20.50
+std        9.71</pre>
+
+  <figure class="fig">
+    <svg viewBox="0 0 420 120" width="420" role="img" aria-label="Two boxes joined by an arrow">
+      <rect x="10" y="30" width="150" height="60" rx="8" fill="var(--accent-soft)" stroke="var(--accent)"/>
+      <text x="85" y="65" text-anchor="middle" font-size="14">Sample</text>
+      <line x1="165" y1="60" x2="250" y2="60" stroke="var(--ink-3)" stroke-width="2"/>
+      <path d="M250 60 l-9 -5 v10 z" fill="var(--ink-3)"/>
+      <rect x="255" y="30" width="150" height="60" rx="8" fill="var(--good-soft)" stroke="var(--good)"/>
+      <text x="330" y="65" text-anchor="middle" font-size="14">Statistic</text>
+    </svg>
+    <figcaption>Figures are inline SVG that use the CSS colour variables, so they work in light and dark mode.</figcaption>
+  </figure>
+
+  <div class="tabs">
+    <div class="tab" data-tab="pandas"><p>Content of the first tab.</p></div>
+    <div class="tab" data-tab="NumPy"><p>Content of the second tab.</p></div>
+  </div>
+
+  <div class="widget" id="w-outlier">
+    <div class="widget-title">Mean against median: move the outlier</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Largest value <input type="range" name="top" min="30" max="120" step="1" value="48"> <output data-for="top"></output> min</label>
+        <label><input type="checkbox" name="showMedian" checked> show the median</label>
+        <button class="btn small" type="button" data-action="reset">Reset</button>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="mean"></b><span>mean</span></div>
+        <div class="stat"><b data-out="median"></b><span>median</span></div>
+        <div class="stat"><b data-out="sd"></b><span>standard deviation</span></div>
+      </div>
+      <p class="note">Drag the slider: the mean follows the outlier, the median stays.</p>
+    </div>
+  </div>
+
+  <details class="reveal">
+    <summary>Why divide by n − 1 and not n?</summary>
+    <p>Because the deviations are measured from the sample mean, which was itself estimated from the same data.</p>
+  </details>
+
+  <details class="reveal task">
+    <summary>Exam-style task: compute the IQR of 12, 14, 15, 18, 19, 20, 21, 22, 24, 25, 36, 48.</summary>
+    <p>Worked solution, step by step…</p>
+  </details>
+
+  <div class="quiz" data-section="s1"></div>
+</section>
+
+<section id="s2">
+  <h2>Second section</h2>
+  <p>…</p>
+  <div class="quiz" data-section="s2"></div>
+</section>
+
+<section id="s3">
+  <h2>Third section</h2>
+  <p>…</p>
+  <div class="quiz" data-section="s3"></div>
+</section>
+
+</main>
+<script src="../assets/manifest.js"></script>
+<script src="../assets/app.js"></script>
+<script>
+VNP.onReady(function () {
+  const S = VNP.stats;
+  const base = [12, 14, 15, 18, 19, 20, 21, 22, 24, 25, 36];
+  const host = document.querySelector('#w-outlier .plot-host');
+  const plot = VNP.plot(host, { w: 640, h: 230, x: [0, 125], y: [0, 4], xlabel: 'delivery time (min)', ylabel: 'count', yticks: 4 });
+  VNP.widget('#w-outlier', function (v, el, action) {
+    if (action === 'reset') { el.querySelector('[name=top]').value = 48; v.top = 48; el.querySelector('output[data-for=top]').textContent = 48; }
+    const data = base.concat([v.top]);
+    plot.clear();
+    plot.bars(S.histogram(data, 25, [0, 125]), { color: 'var(--c1)' });
+    plot.vline(S.mean(data), { color: 'var(--c2)', label: 'mean' });
+    if (v.showMedian) plot.vline(S.median(data), { color: 'var(--c3)', label: 'median' });
+    VNP.out(el, { mean: S.mean(data), median: S.median(data), sd: S.sd(data) }, 2);
+  });
+});
+</script>
+</body>
+</html>

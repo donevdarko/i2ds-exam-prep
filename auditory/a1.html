@@ -1,0 +1,1499 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A1 · Data gathering and exploratory analysis — I2DS exam prep</title>
+<link rel="stylesheet" href="../assets/style.css">
+<style>
+  .domtree { font: 13px/1.55 var(--mono); background: var(--surface-2); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; overflow-x: auto; margin: 10px 0; }
+  .domtree .ln { white-space: pre; padding: 0 4px; border-radius: 4px; }
+  .domtree .ln.hit { background: var(--warn-soft); outline: 1px solid var(--warn); color: var(--ink); font-weight: 600; }
+  .domtree .tg { color: var(--accent); }
+  .mini { width: 100%; border-collapse: collapse; font: 13px var(--mono); margin: 6px 0; }
+  .mini th, .mini td { border: 1px solid var(--line); padding: 3px 8px; text-align: left; }
+  .mini th { background: var(--surface-2); }
+  .mini tr.hit td { background: var(--good-soft); }
+  .mini tr.warnrow td { background: var(--bad-soft); }
+  .mini tr.nat td { background: var(--warn-soft); }
+  .twocol { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+  .pill-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+  .pgbox { display: inline-block; min-width: 34px; text-align: center; font: 600 12px var(--mono); padding: 3px 6px; border-radius: 6px; border: 1px solid var(--line-2); background: var(--surface); }
+  .pgbox.done { background: var(--good-soft); border-color: var(--good); }
+  .pgbox.now { background: var(--accent-soft); border-color: var(--accent); }
+  .pgbox.bad { background: var(--bad-soft); border-color: var(--bad); }
+</style>
+</head>
+<body data-page="a1">
+<main class="page">
+
+<header class="page-head">
+  <p class="eyebrow">Auditory exercise 1</p>
+  <h1>Data gathering and exploratory analysis</h1>
+  <p class="lede">A code walkthrough of the first notebook. You scrape a stored apartment portal (static pages, a JavaScript-rendered page, a paged JSON endpoint), join the three sources into one data frame of 180 listings, and then describe it with types, missing-value maps, centre and spread, histograms, box plots, correlations and group summaries, without modelling anything. Every code block below was run, and every output shown is real.</p>
+</header>
+
+<div class="callout key">
+  <strong class="callout-title">What you must know for the exam</strong>
+  <ul>
+    <li>Read a response in the right order: <code>status_code</code>, then <code>raise_for_status()</code>, then headers and body; always pass <code>timeout</code>; know 200, 301/302, 404, 429, 500.</li>
+    <li>Choose CSS selectors (tag, <code>.class</code>, <code>#id</code>, descendant, <code>&gt;</code>, <code>[attr]</code>, <code>:nth-of-type</code>, <code>:has</code>) and predict how many elements they match; know <code>select</code> against <code>select_one</code>, <code>get_text(strip=True)</code>, <code>el["attr"]</code> against <code>el.get("attr")</code>.</li>
+    <li>Turn one element into one record (required against optional fields, regex captures, string cleaning to numbers) and many records into a DataFrame.</li>
+    <li>Write the pagination loops (next link; page number with a total) and know when a page needs a browser (Playwright) instead of <code>requests</code>.</li>
+    <li>Join with <code>merge(on, how, validate, indicator)</code>, explain the row counts, and find the duplicate that broke <code>one_to_one</code>.</li>
+    <li>Explain Anscombe's quartet, classify columns by type, read <code>dtypes</code>, <code>isna().sum()</code> and missingness patterns, compute centre and spread, read histograms and box plots, handle a column that mixes units.</li>
+    <li>Use <code>value_counts(normalize=True)</code>, Pearson against Spearman, <code>groupby().agg(name=(col, fn))</code>, <code>pivot_table</code>, <code>crosstab</code>.</li>
+  </ul>
+</div>
+
+<section id="s1">
+  <h2>Requests and responses</h2>
+
+  <h3>The problem this step solves</h3>
+  <p>Before any parsing, the notebook has to fetch a page. A <strong>request</strong> names a resource by its URL; the <strong>response</strong> carries a <strong>status code</strong>, <strong>headers</strong> and a <strong>body</strong>. The status code is read first, because a body that arrives with an error code is an error page, not your data <a class="sref" data-p="7"></a>. The notebook serves the stored portal (<code>data/site</code>) from a tiny local server, so every request goes to the loopback address <code>127.0.0.1</code> and nothing touches a real website. The server is set-up code (a <code>SimpleHTTPRequestHandler</code> subclass that serves files and answers <code>/api/listing-stats?page=N</code> from a stored JSON file); you are not asked to write it, only to understand what it does <a class="sref" data-p="2-3"></a>.</p>
+
+  <pre class="code" data-title="Section 1: one request"><code>response = requests.get(urljoin(BASE, "listings/page-1.html"), timeout=10)
+response.status_code
+response.raise_for_status()
+response.headers["Content-Type"], len(response.content)</code></pre>
+  <pre class="output">200
+('text/html; charset=utf-8', 17291)</pre>
+
+  <h4>Line by line</h4>
+  <ul>
+    <li><code>urljoin(BASE, "listings/page-1.html")</code> builds the full URL from the server base (<code>http://127.0.0.1:PORT/</code>) and a relative path. The port differs on every run, because the server asks the OS for a free one (port 0).</li>
+    <li><code>requests.get(url, timeout=10)</code> sends an HTTP GET and returns a <code>Response</code>. <code>timeout=10</code> bounds the wait (seconds, for connecting and for each wait for data) so a server that never answers raises an error instead of freezing the notebook. <strong>Without a timeout, <code>requests</code> can wait forever.</strong> <a class="sref" data-p="45"></a></li>
+    <li><code>response.status_code</code> is the integer <code>200</code>: success.</li>
+    <li><code>response.raise_for_status()</code> does nothing on success and raises <code>requests.HTTPError</code> for any code from 400 upward, so all code after it only ever sees a successful response.</li>
+    <li><code>response.headers["Content-Type"]</code> says the body is HTML in UTF-8. <code>response.content</code> is the body as <em>bytes</em> (17291 of them); <code>response.text</code> decodes it to a <em>string</em> (17137 characters: the Cyrillic names and the <code>m²</code> sign take more than one byte each, so characters and bytes differ) <a class="sref" data-p="46"></a>.</li>
+  </ul>
+
+  <h4>A page that does not exist</h4>
+  <pre class="code"><code>missing = requests.get(urljoin(BASE, "listings/page-99.html"), timeout=10)
+print(missing.status_code, missing.ok)
+try:
+    missing.raise_for_status()
+except requests.HTTPError as error:
+    print(error)</code></pre>
+  <pre class="output">404 False
+404 Client Error: File not found for url: http://127.0.0.1:34319/listings/page-99.html</pre>
+  <p>A missing page still returns a response: the server answered, it just answered "no". <code>requests.get</code> does <em>not</em> raise on a 404; you must ask. <code>response.ok</code> is <code>True</code> for codes below 400 and <code>False</code> from 400 up; <code>raise_for_status()</code> turns the same condition into an exception. Without the call, the scraper would happily parse the server's error page and produce an empty or nonsense table <a class="sref" data-p="9"></a>.</p>
+
+  <table class="tbl compact">
+    <thead><tr><th>Code</th><th>Meaning</th><th>What the scraper does</th></tr></thead>
+    <tbody>
+      <tr><th>200</th><td>Success; the body is the resource.</td><td>Parse it.</td></tr>
+      <tr><th>301, 302</th><td>The resource moved; <code>requests</code> follows the new address.</td><td>Usually nothing (redirects are followed automatically).</td></tr>
+      <tr><th>404</th><td>The resource does not exist; the body is an error page.</td><td>Fix the URL; <code>raise_for_status()</code> stops the run.</td></tr>
+      <tr><th>429</th><td>Too many requests: the client must slow down.</td><td>Wait (see the <code>Retry-After</code> header) and retry slower.</td></tr>
+      <tr><th>500</th><td>The server failed; a later retry may succeed.</td><td>Retry after a pause; do not hammer.</td></tr>
+    </tbody>
+  </table>
+  <p>The families: 2xx success, 3xx redirection, 4xx the <em>client's</em> request was at fault, 5xx the <em>server</em> failed.</p>
+
+  <div class="callout key">
+    <strong class="callout-title">API you must know: requests</strong>
+    <table class="tbl compact">
+      <thead><tr><th>Call</th><th>What it does / when</th></tr></thead>
+      <tbody>
+        <tr><td><code>requests.get(url, timeout=10)</code></td><td>GET with a bounded wait; put <code>timeout</code> on every call.</td></tr>
+        <tr><td><code>params={"page": 2}</code></td><td>Builds the query string <code>?page=2</code>; safer than formatting the URL by hand (it escapes values).</td></tr>
+        <tr><td><code>headers={"User-Agent": "..."}</code></td><td>Identifies the client; some servers expect one (default is <code>python-requests/x.y</code>).</td></tr>
+        <tr><td><code>r.status_code</code>, <code>r.ok</code></td><td>The integer code; <code>ok</code> is true below 400.</td></tr>
+        <tr><td><code>r.raise_for_status()</code></td><td>Raises <code>HTTPError</code> on 4xx/5xx so a failed page cannot pass as data.</td></tr>
+        <tr><td><code>r.text</code> / <code>r.content</code> / <code>r.json()</code></td><td>Decoded string / raw bytes / decoded JSON (dicts and lists).</td></tr>
+        <tr><td><code>r.headers["Content-Type"]</code></td><td>Names the body's format and encoding.</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>Scraping etiquette (beyond the notebook)</h3>
+  <p>The notebook scrapes a stored copy, so no politeness is needed there. On a real site you must be a good guest: read <code>/robots.txt</code> (the site's published rules about which paths automated clients may fetch) and the terms of use first; send an honest <code>User-Agent</code>; pause between requests (<strong>rate limiting</strong> on your side) so you do not overload the server, and slow down or stop on a 429; do not request the same page twice (save what you fetched); prefer an official API when one exists. Requesting <code>/robots.txt</code> from the stored portal gives a 404, because it has none.</p>
+
+  <div class="callout warn">
+    <strong class="callout-title">Common mistakes</strong>
+    <ul>
+      <li>Assuming <code>requests.get</code> raises on a 404 (it does not; call <code>raise_for_status()</code>).</li>
+      <li>Forgetting <code>timeout</code> (the call can hang forever) or treating it as a total-download limit.</li>
+      <li>Mixing up <code>content</code> (bytes) and <code>text</code> (str); <code>len()</code> of the two differs for non-ASCII pages.</li>
+      <li>Building <code>?page=2</code> by string formatting instead of <code>params=</code>.</li>
+    </ul>
+  </div>
+
+  <details class="reveal">
+    <summary>Self-check: the request returned code 404 and you parsed it anyway. What happens?</summary>
+    <p>You parse the server's error page. <code>select("article.listing")</code> finds nothing, the record list stays empty, and you may not notice until much later. Calling <code>raise_for_status()</code> right after <code>get</code> stops the run at the real cause.</p>
+  </details>
+
+  <div class="quiz" data-section="s1"></div>
+</section>
+
+<section id="s2">
+  <h2>Selectors and records</h2>
+
+  <h3>The problem this step solves</h3>
+  <p>A page is one long string of markup. Beautiful Soup parses it into a <strong>tree of elements</strong>, and a <strong>CSS selector</strong> picks elements out of the tree, the same selector language you use in a stylesheet. <code>select(sel)</code> returns <em>every</em> match as a list; <code>select_one(sel)</code> returns the <em>first</em> match, or <code>None</code> <a class="sref" data-p="10-12"></a>.</p>
+
+  <pre class="code" data-title="Section 2: parse and select"><code>soup = BeautifulSoup(response.text, "lxml")
+cards = soup.select("article.listing")
+first = cards[0]
+len(cards), first["data-id"]</code></pre>
+  <pre class="output">(12, '2563')</pre>
+  <p><code>"lxml"</code> is the parser. <code>article.listing</code> means "an <code>article</code> element whose <code>class</code> contains <code>listing</code>": one element per apartment, 12 per page. Indexing an element, <code>first["data-id"]</code>, reads an <strong>attribute</strong>; <code>get_text()</code> reads the <strong>text</strong> inside it.</p>
+
+  <h4>Selector syntax</h4>
+  <table class="tbl compact">
+    <thead><tr><th>Selector</th><th>Matches</th><th>Example on the portal</th></tr></thead>
+    <tbody>
+      <tr><td><code>h2</code></td><td>every element with that tag name</td><td>17 on page 1</td></tr>
+      <tr><td><code>.price</code></td><td>the <code>class</code> attribute contains it (usual hook for repeated items)</td><td>one per listing</td></tr>
+      <tr><td><code>#listing-2563</code></td><td>the one element with that <code>id</code> (ids are unique per page)</td><td>1</td></tr>
+      <tr><td><code>article.listing</code></td><td>tag and class together: both must hold</td><td>12</td></tr>
+      <tr><td><code>ul.features li</code></td><td><strong>descendant</strong>: an <code>li</code> anywhere inside a matching <code>ul</code></td><td>35</td></tr>
+      <tr><td><code>ul.features &gt; li.rooms</code></td><td><strong>child</strong>: a direct child only</td><td>12</td></tr>
+      <tr><td><code>[data-id]</code>, <code>[data-id="2563"]</code></td><td>has an attribute, or an attribute with that value</td><td>12 / 1</td></tr>
+      <tr><td><code>li:nth-of-type(2)</code></td><td>by position among siblings of the same tag</td><td>when no class exists</td></tr>
+      <tr><td><code>article:has(.elevator)</code>, <code>tr:has(td)</code></td><td>an element by what it <em>contains</em></td><td>rows that have data cells</td></tr>
+      <tr><td><code>a, b</code></td><td>union of two selectors</td><td><code>.condition, .elevator</code></td></tr>
+    </tbody>
+  </table>
+
+  <div class="widget" id="w-sel">
+    <div class="widget-title">CSS selector playground</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Selector <input type="text" name="sel" value="article.listing h2" size="30" spellcheck="false" autocomplete="off"></label>
+        <label>Presets <select name="preset"><option value="">choose a preset…</option></select></label>
+      </div>
+      <div class="domtree" id="w-sel-tree"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="count"></b><span>elements matched (<code>len(select(...))</code>)</span></div>
+        <div class="stat"><b data-out="one"></b><span><code>select_one</code> returns</span></div>
+        <div class="stat"><b data-out="status"></b><span>selector status</span></div>
+      </div>
+      <p class="note">The snippet is three real listings (one has no condition, one is priced in MKD), the pagination bar and a side panel. Try <code>h2</code> against <code>article.listing h2</code>, then <code>.balcony</code> (no match is a normal outcome), then <code>article:has(.condition)</code>. Type a broken selector such as <code>article..x</code> to see the error case.</p>
+    </div>
+  </div>
+
+  <p>The playground counts are the same ones Beautiful Soup gives. On the snippet: <code>h2</code> matches 4 (3 titles plus the side panel's heading) but <code>article.listing h2</code> matches 3. <strong>A selector can match more than you intended.</strong> On the full page the notebook counts 17 <code>h2</code> against 12 inside listings, because the other sections of the page have headings too <a class="sref" data-p="11"></a>.</p>
+
+  <pre class="code"><code>{
+    "h2": len(soup.select("h2")),
+    "article.listing h2": len(soup.select("article.listing h2")),
+    "#listing-" + first["data-id"]: len(soup.select(f"#listing-{first['data-id']}")),
+    "ul.features li": len(soup.select("ul.features li")),
+}</code></pre>
+  <pre class="output">{'h2': 17, 'article.listing h2': 12, '#listing-2563': 1, 'ul.features li': 35}</pre>
+  <p>Each listing shows up to three features (rooms, condition, elevator), so 12 listings could hold 36 features; the count is 35. Counting each feature class shows which one is absent from some listing:</p>
+  <pre class="code"><code>{selector: len(soup.select(selector))
+ for selector in [".rooms", ".condition", ".elevator", ".balcony"]}</code></pre>
+  <pre class="output">{'.rooms': 12, '.condition': 11, '.elevator': 12, '.balcony': 0}</pre>
+  <p>One listing has no condition (35 = 36 - 1); nobody has a balcony. <strong>An empty match is a normal outcome:</strong> <code>select()</code> returns <code>[]</code>, <code>select_one()</code> returns <code>None</code>, so the code must check for <code>None</code> before reading an element that may be absent <a class="sref" data-p="12"></a>.</p>
+  <pre class="code"><code>first.select_one(".balcony") is None</code></pre>
+  <pre class="output">True</pre>
+
+  <div class="callout key">
+    <strong class="callout-title">API you must know: Beautiful Soup</strong>
+    <table class="tbl compact">
+      <thead><tr><th>Call</th><th>Returns</th></tr></thead>
+      <tbody>
+        <tr><td><code>BeautifulSoup(text, "lxml")</code></td><td>the parsed tree</td></tr>
+        <tr><td><code>soup.select(sel)</code></td><td>list of all matching elements (possibly empty)</td></tr>
+        <tr><td><code>soup.select_one(sel)</code></td><td>first match or <code>None</code></td></tr>
+        <tr><td><code>el.get_text()</code></td><td>all text inside, concatenated</td></tr>
+        <tr><td><code>el.get_text(strip=True)</code></td><td>each text piece stripped of surrounding whitespace, joined with no separator</td></tr>
+        <tr><td><code>el["href"]</code></td><td>attribute value; <code>KeyError</code> if absent</td></tr>
+        <tr><td><code>el.get("href")</code></td><td>attribute value; <code>None</code> if absent</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="callout warn">
+    <strong class="callout-title">strip=True also removes the space between pieces</strong>
+    <p>The price element is <code>&lt;p class="price"&gt;&lt;span&gt;Price:&lt;/span&gt; 72 000 EUR&lt;/p&gt;</code>. <code>get_text()</code> gives <code>'Price: 72 000 EUR'</code>, but <code>get_text(strip=True)</code> strips each piece and joins them with nothing: <code>'Price:72 000 EUR'</code>. The notebook's regex <code>(\d[\d ]*) (EUR|MKD)</code> still works on both, because it only looks at the digits and currency. Use <code>get_text(" ", strip=True)</code> when you want a space kept between pieces.</p>
+  </div>
+
+  <h3>One record per element</h3>
+  <p>Each listing becomes one <strong>record</strong> (a dict), and the text and attributes of its elements become the fields. There are two kinds of field <a class="sref" data-p="13-15"></a>:</p>
+  <ul>
+    <li>a <strong>required</strong> field (price, summary, title, rooms) is present in every listing, so its absence means the page layout changed and the parser must <em>raise</em> an error;</li>
+    <li>an <strong>optional</strong> field (condition, elevator) may be absent; an absent element becomes a missing value (<code>None</code>).</li>
+  </ul>
+  <p>The price and the summary hold their numbers <em>inside a sentence</em>, so the notebook first looks at the raw text and then reads the numbers out with regular expressions.</p>
+  <pre class="code"><code>print(first.select_one(".price").get_text())
+print(first.select_one(".summary").get_text())</code></pre>
+  <pre class="output">Price: 72 000 EUR
+A 73 m² apartment on floor 6 of 8, built in 1958.</pre>
+
+  <h4>Regular expressions used</h4>
+  <ul>
+    <li><code>\d</code> one digit; <code>\d{4}</code> exactly four digits;</li>
+    <li><code>[\d ]*</code> any run of digits and spaces (the price separates thousands with a space);</li>
+    <li><code>[\d.]+</code> one or more digits and points (an area like <code>41.4</code>);</li>
+    <li><code>(EUR|MKD)</code> either currency; each pair of parentheses <em>captures</em> what it matched, and <code>groups()</code> returns the captures in order;</li>
+    <li><code>re.search</code> returns <code>None</code> if nothing matches, so the helper checks for it, just as the other helper checks for an absent element.</li>
+  </ul>
+  <pre class="code" data-title="Section 3: the parser"><code>PRICE_REGEX = re.compile(r"(\d[\d ]*) (EUR|MKD)")
+SUMMARY_REGEX = re.compile(
+    r"([\d.]+) m² apartment on floor (\d+) of (\d+), built in (\d{4})"
+)
+
+def required_text(card: Tag, selector: str) -> str:
+    element = card.select_one(selector)
+    if element is None:
+        raise ValueError(f"Listing {card['data-id']} has no {selector} element.")
+    return element.get_text(strip=True)
+
+def optional_text(card: Tag, selector: str) -> str | None:
+    element = card.select_one(selector)
+    return element.get_text(strip=True) if element else None
+
+def captures(pattern, text):
+    match = pattern.search(text)
+    if match is None:
+        raise ValueError(f"{text!r} does not match {pattern.pattern!r}.")
+    return match.groups()
+
+def parse_listing(card: Tag) -> dict[str, object]:
+    amount, currency = captures(PRICE_REGEX, required_text(card, ".price"))
+    area, floor, floors, year = captures(SUMMARY_REGEX, required_text(card, ".summary"))
+    elevator = optional_text(card, ".elevator")
+    return {
+        "listing_id": int(card["data-id"]),
+        "municipality": required_text(card, ".title").split(" in ")[-1],
+        "price": int(amount.replace(" ", "")),
+        "currency": currency,
+        "area": float(area),
+        "rooms": int(required_text(card, ".rooms").split()[0]),
+        "floor": int(floor), "floors": int(floors), "year_built": int(year),
+        "condition": optional_text(card, ".condition"),
+        "elevator": None if elevator is None else elevator.endswith("yes"),
+    }
+
+parse_listing(first)</code></pre>
+  <pre class="output">{'listing_id': 2563,
+ 'municipality': 'Гази Баба',
+ 'price': 72000,
+ 'currency': 'EUR',
+ 'area': 73.0,
+ 'rooms': 3,
+ 'floor': 6,
+ 'floors': 8,
+ 'year_built': 1958,
+ 'condition': 'good',
+ 'elevator': True}</pre>
+
+  <h4>How each field is cleaned</h4>
+  <table class="tbl compact">
+    <thead><tr><th>Field</th><th>Raw text</th><th>Cleaning</th><th>Result</th></tr></thead>
+    <tbody>
+      <tr><td>price</td><td><code>Price: 72 000 EUR</code></td><td>regex group 1, <code>.replace(" ", "")</code>, <code>int</code></td><td><code>72000</code></td></tr>
+      <tr><td>currency</td><td>same</td><td>regex group 2</td><td><code>'EUR'</code></td></tr>
+      <tr><td>area</td><td><code>A 73 m² apartment ...</code></td><td>group 1, <code>float</code></td><td><code>73.0</code></td></tr>
+      <tr><td>municipality</td><td><code>3-room apartment in Гази Баба</code></td><td>text after the <em>last</em> <code>" in "</code>: <code>split(" in ")[-1]</code></td><td><code>'Гази Баба'</code></td></tr>
+      <tr><td>rooms</td><td><code>3 rooms</code> / <code>1 room</code></td><td>first word: <code>split()[0]</code>, <code>int</code></td><td><code>3</code></td></tr>
+      <tr><td>elevator</td><td><code>Elevator: yes</code> / <code>no</code> / absent</td><td><code>endswith("yes")</code>; absent gives <code>None</code></td><td><code>True</code> / <code>False</code> / <code>None</code></td></tr>
+      <tr><td>condition</td><td><code>good</code> / absent</td><td><code>optional_text</code></td><td><code>'good'</code> / <code>None</code></td></tr>
+    </tbody>
+  </table>
+  <p>Why <code>replace(" ", "")</code> before <code>int</code>? <code>int("72 000")</code> raises <code>ValueError</code>: Python does not accept the space. A price in MKD such as <code>2 990 000</code> becomes <code>2990000</code> the same way. The three-valued elevator (<code>True</code>, <code>False</code>, <code>None</code>) is why <code>None if elevator is None else ...</code> comes first: the order of the test matters, because <code>None.endswith</code> would crash.</p>
+
+  <div class="callout key">
+    <strong class="callout-title">API you must know: regular expressions</strong>
+    <table class="tbl compact">
+      <thead><tr><th>Construct</th><th>Use</th></tr></thead>
+      <tbody>
+        <tr><td><code>\d  \s  \w  .</code></td><td>one digit / space / word character / any character</td></tr>
+        <tr><td><code>+  *  ?  {4}</code></td><td>one or more / any number / at most once / exactly 4</td></tr>
+        <tr><td><code>( ... )</code>, <code>(?: ... )</code>, <code>(?P&lt;year&gt; ... )</code></td><td>capture / group without capturing / named capture</td></tr>
+        <tr><td><code>re.search</code> / <code>re.fullmatch</code> / <code>re.findall</code></td><td>first match anywhere (or <code>None</code>) / whole text must match / every match as a list</td></tr>
+        <tr><td><code>Series.str.extract(r"floor (?P&lt;floor&gt;\d+) of (?P&lt;floors&gt;\d+)")</code></td><td>apply a pattern with groups to a whole column; one column per group</td></tr>
+      </tbody>
+    </table>
+    <pre class="code"><code>sentence = "A 41.4 m² apartment on floor 5 of 8, built in 2011."
+re.findall(r"\d+(?:\.\d+)?", sentence), re.search(r"built in (?P&lt;year&gt;\d{4})", sentence)["year"]</code></pre>
+    <pre class="output">(['41.4', '5', '8', '2011'], '2011')</pre>
+  </div>
+
+  <div class="callout exam">
+    <strong class="callout-title">Exam trap</strong>
+    <p>A required field that is silently <code>None</code> hides a layout change; an optional field that raises stops the whole scrape because one listing lacks a condition. Decide per field which kind it is. Also: <code>el["data-agency"]</code> raises <code>KeyError</code> when the attribute is absent, <code>el.get("data-agency")</code> returns <code>None</code>.</p>
+  </div>
+
+  <details class="reveal task">
+    <summary>Task: <code>PRICE_REGEX.search("Price:2 990 000 MKD").groups()</code> then the integer price.</summary>
+    <p>The group <code>(\d[\d ]*)</code> starts at the first digit and greedily takes digits and spaces, then the literal space and the currency must follow, so it backtracks one space: <code>('2 990 000', 'MKD')</code>. <code>int("2 990 000".replace(" ", ""))</code> is <code>2990000</code>.</p>
+  </details>
+
+  <div class="quiz" data-section="s2"></div>
+</section>
+
+<section id="s3">
+  <h2>Pagination</h2>
+
+  <h3>The problem this step solves</h3>
+  <p>The 180 listings are spread over 15 pages of 12. One request gets one page, so the scraper must <strong>follow the pages until they are exhausted</strong>, collecting each page's records into one list, and turn the list into a DataFrame once at the end <a class="sref" data-p="17-18"></a>. Each page except the last links to the next one through <code>&lt;a class="next" href="page-2.html"&gt;</code>; page 15 shows a disabled <code>&lt;span class="pager-disabled"&gt;</code> instead, so <code>select_one("a.next")</code> is <code>None</code> there. The stop condition is "no next link", not "15 pages".</p>
+
+  <pre class="code" data-title="Section 4: follow the next link"><code>records, url, pages = [], urljoin(BASE, "listings/page-1.html"), 0
+while url:
+    page = requests.get(url, timeout=10)
+    page.raise_for_status()
+    soup = BeautifulSoup(page.text, "lxml")
+    records += [parse_listing(card) for card in soup.select("article.listing")]
+    link = soup.select_one("a.next")
+    url = urljoin(url, link["href"]) if link else None
+    pages += 1
+
+listings = pd.DataFrame(records)
+pages, listings.shape</code></pre>
+  <pre class="output">(15, (180, 11))</pre>
+
+  <h4>Line by line</h4>
+  <ul>
+    <li>Three variables start together: the list of records, the first URL, a page counter. <code>while url:</code> runs as long as <code>url</code> is a non-empty string; setting it to <code>None</code> ends the loop.</li>
+    <li><code>requests.get</code> plus <code>raise_for_status()</code>: one page per iteration, failing loudly on any error.</li>
+    <li><code>records += [parse_listing(card) for card in ...]</code> appends one record per <code>article.listing</code> (12 each).</li>
+    <li><code>link["href"]</code> is the <em>relative</em> link <code>page-2.html</code>; <code>urljoin(url, href)</code> resolves it against the current page's URL (<code>.../listings/page-1.html</code> becomes <code>.../listings/page-2.html</code>). This is why the loop passes the current <code>url</code>, not <code>BASE</code>.</li>
+    <li>Page 15 has no <code>a.next</code>, so <code>link</code> is <code>None</code>, <code>url</code> becomes <code>None</code>, and the loop ends after 15 iterations: <code>(15, (180, 11))</code>, i.e. 15 x 12 = 180 rows and 11 columns.</li>
+    <li><code>pd.DataFrame(records)</code>: a list of dicts becomes a table with the dict keys as columns. The frame is built <strong>once</strong>, after the loop; growing a DataFrame row by row is slow and clumsy.</li>
+  </ul>
+  <pre class="code"><code>listings.head()</code></pre>
+  <pre class="output">   listing_id municipality   price currency   area  rooms  floor  floors  \
+0        2563    Гази Баба   72000      EUR   73.0      3      6       8   
+1        4159         Чаир   42000      EUR   38.0      1      1      10   
+2        6002     Аеродром   55500      EUR   41.4      1      5       8   
+3        7035       Карпош   90500      EUR   75.0      3      3       4   
+4        1836       Карпош  206500      EUR  110.0      4      4       6   
+
+   year_built         condition elevator  
+0        1958              good     True  
+1        2021         renovated     True  
+2        2011  needs renovation     True  
+3        1964  needs renovation    False  
+4        2008         renovated     True  </pre>
+
+  <div class="widget" id="w-page">
+    <div class="widget-title">Pagination stepper: run the loop one request at a time</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Strategy <select name="mode">
+          <option value="link">HTML pages: follow the next link</option>
+          <option value="api">JSON endpoint: page number until total reached</option>
+        </select></label>
+        <label><input type="checkbox" name="guard" checked> stop also on an empty page (API)</label>
+        <label><input type="checkbox" name="short"> the endpoint holds only 150 records but reports total 200 (API)</label>
+        <button class="btn small" type="button" data-action="step">Step: one request</button>
+        <button class="btn small" type="button" data-action="run">Run to the end</button>
+        <button class="btn small" type="button" data-action="reset">Reset</button>
+      </div>
+      <div id="w-page-boxes" class="pill-row"></div>
+      <table class="mini" id="w-page-log"></table>
+      <div class="readout">
+        <div class="stat"><b data-out="reqs"></b><span>requests sent</span></div>
+        <div class="stat"><b data-out="recs"></b><span>records collected</span></div>
+        <div class="stat"><b data-out="state"></b><span>loop state</span></div>
+      </div>
+      <p class="note">Link mode: the loop stops by itself after 15 requests, 180 records. API mode: 4 requests (50 + 50 + 50 + 31 = 181 records, and 181 reaches the total of 181). Now tick "holds only 150 records" and untick the empty-page guard: the total is never reached, and the loop would run forever (the widget cuts it at 10 requests). With the guard, the empty page ends it.</p>
+    </div>
+  </div>
+
+  <h3>Four pagination styles</h3>
+  <table class="tbl compact">
+    <thead><tr><th>Style</th><th>Stop condition</th><th>Used here?</th></tr></thead>
+    <tbody>
+      <tr><th>Next link</th><td>a page has no next link</td><td>yes, the HTML pages</td></tr>
+      <tr><th>Page number + reported total</th><td>records collected &gt;= <code>total</code> (plus: stop on an empty page)</td><td>yes, the JSON endpoint</td></tr>
+      <tr><th>Offset and limit</th><td>a request returns fewer records than <code>limit</code></td><td>no</td></tr>
+      <tr><th>Cursor</th><td>a response carries no cursor</td><td>no</td></tr>
+    </tbody>
+  </table>
+  <p><a class="sref" data-p="54"></a></p>
+
+  <div class="callout warn">
+    <strong class="callout-title">Common mistakes</strong>
+    <ul>
+      <li>Hard-coding "15 pages": the next page count changes the day the site adds a listing. Follow the link.</li>
+      <li>Resolving the link against <code>BASE</code> instead of the current URL (relative links are relative to the page they sit on).</li>
+      <li>Building a DataFrame inside the loop, or forgetting that <code>records +=</code> keeps <em>all</em> pages (resetting the list per page keeps only the last).</li>
+      <li>No safeguard against an endpoint that ends before its reported total: the loop never ends.</li>
+    </ul>
+  </div>
+
+  <details class="reveal">
+    <summary>Self-check: why is there no <code>sleep</code> in the notebook's loop, and when would you add one?</summary>
+    <p>The portal is a local stored copy, so there is no server to overload. On a real site, add a pause (for example <code>time.sleep(1)</code>) between iterations so you do not exceed the site's rate limit, and slow down on a 429.</p>
+  </details>
+
+  <div class="quiz" data-section="s3"></div>
+</section>
+
+<section id="s4">
+  <h2>JavaScript pages and APIs</h2>
+
+  <h3>A page that renders itself</h3>
+  <p>The <em>market index</em> page builds its table with a script <em>after</em> it loads (in this portal, 500 ms after the page is ready). <code>requests</code> only downloads the markup and runs no script, so it receives an empty <code>&lt;table id="index"&gt;&lt;/table&gt;</code> <a class="sref" data-p="19"></a>.</p>
+  <pre class="code" data-title="Section 5: what requests sees"><code>static = BeautifulSoup(
+    requests.get(urljoin(BASE, "market-index.html"), timeout=10).text, "lxml"
+)
+len(static.select("#index tr"))</code></pre>
+  <pre class="output">0</pre>
+  <p>Zero rows: the data is not in the downloaded HTML at all, it is created in the browser. Selecting harder will not help; you need something that <em>runs the page</em>. <strong>Playwright</strong> drives a real browser. The browser loads the page, the script runs, and then you take the rendered markup and give it to Beautiful Soup as before.</p>
+  <pre class="code" data-title="Section 5: Playwright"><code>async with async_playwright() as playwright:
+    browser = await playwright.chromium.launch()
+    tab = await browser.new_page()
+    await tab.goto(urljoin(BASE, "market-index.html"))
+    await tab.wait_for_selector("#index td")
+    rendered = await tab.content()
+    await browser.close()
+
+rows = BeautifulSoup(rendered, "lxml").select("#index tr:has(td)")
+market_index = pd.DataFrame(
+    [{"municipality": row.select_one(".municipality").get_text(),
+      "portal_eur_per_m2": int(row.select_one(".eur-per-m2").get_text())}
+     for row in rows]
+)
+market_index</code></pre>
+  <pre class="output">   municipality  portal_eur_per_m2
+0        Центар               1977
+1        Карпош               1916
+2      Аеродром               1530
+3   Кисела Вода               1330
+4     Гази Баба               1218
+5  Ѓорче Петров               1064
+6          Чаир               1092
+7         Бутел               1042</pre>
+  <ul>
+    <li><code>async with async_playwright()</code> and <code>await</code>: a notebook already runs an event loop, so it must use the <em>asynchronous</em> interface. In a plain script, use <code>sync_playwright</code> <a class="sref" data-p="53"></a>.</li>
+    <li><code>chromium.launch()</code> starts a (headless) browser; <code>new_page()</code> opens a tab; <code>goto(url)</code> loads the page.</li>
+    <li><code>wait_for_selector("#index td")</code> waits until a table cell <em>exists</em>. This is the most reliable wait: it waits for exactly what the code needs. Without it, <code>content()</code> could be taken at 0 ms and return the empty table. The alternative <code>wait_for_load_state("networkidle")</code> waits until the page stops loading resources, for when no single element marks readiness.</li>
+    <li><code>tab.content()</code> returns the <em>rendered</em> markup as a string, which goes into <code>BeautifulSoup</code>.</li>
+    <li><code>#index tr:has(td)</code> keeps only rows that contain data cells; the first row holds <code>th</code> header cells and is skipped. 8 rows: 8 municipalities.</li>
+  </ul>
+
+  <div class="widget" id="w-render">
+    <div class="widget-title">Static against JavaScript-rendered: when do you read the markup?</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Tool <select name="tool">
+          <option value="requests">requests.get(...).text</option>
+          <option value="early">Playwright, content() right after goto</option>
+          <option value="wait">Playwright, wait_for_selector("#index td")</option>
+        </select></label>
+        <label>Browser read time after load (ms) <input type="range" name="t" min="0" max="1500" step="50" value="0"> <output data-for="t"></output></label>
+      </div>
+      <div class="twocol">
+        <div><strong>What the tool receives</strong><pre class="output" id="w-render-src"></pre></div>
+        <div><strong>Result of <code>select("#index tr:has(td)")</code></strong><table class="mini" id="w-render-tab"></table></div>
+      </div>
+      <div class="readout">
+        <div class="stat"><b data-out="rows"></b><span>rows found</span></div>
+        <div class="stat"><b data-out="when"></b><span>markup read at (ms)</span></div>
+      </div>
+      <p class="note">The page's script fills the table 500 ms after load. With <code>requests</code> the answer is always 0, whatever the time. With Playwright and no wait, it depends on a race (try 0 ms against 600 ms). With <code>wait_for_selector</code> the read time is forced past the fill, so it always works.</p>
+    </div>
+  </div>
+
+  <div class="callout tip">
+    <strong class="callout-title">Decision rule: which tool?</strong>
+    <p>Open the page source (the raw markup). If the data you see on screen is in it: <code>requests</code> + Beautiful Soup. If the source holds only an empty container and a script: either a browser (Playwright) or, better, find the JSON the script itself requests (browser dev tools, Network tab) and call that endpoint directly. A browser is slower and heavier than <code>requests</code>, so use it only when needed.</p>
+  </div>
+
+  <h3>A paged endpoint (JSON API)</h3>
+  <p>The statistics endpoint returns JSON: a fixed number of records per page, and every response reports the <code>total</code> number of records. <code>params={"page": 1}</code> adds <code>?page=1</code> to the URL and <code>.json()</code> decodes the body into dictionaries and lists <a class="sref" data-p="20-21"></a>.</p>
+  <pre class="code" data-title="Section 6: one page of the API"><code>body = requests.get(
+    urljoin(BASE, "api/listing-stats"), params={"page": 1}, timeout=10
+).json()
+{key: body[key] for key in ("total", "page", "per_page")}, body["results"][0]</code></pre>
+  <pre class="output">({'total': 181, 'page': 1, 'per_page': 50},
+ {'listing_id': 4972,
+  'seller': 'private',
+  'agency': None,
+  'days_listed': 18,
+  'views': 72})</pre>
+  <p>The records of a page sit in <code>body["results"]</code>; <code>null</code> in JSON becomes Python <code>None</code> (the private seller has no agency). The client asks for the next page until the records it holds account for the total. It also stops on an empty page, so an endpoint that ends before its reported total cannot trap the client in the loop.</p>
+  <pre class="code"><code>collected, page_number = [], 1
+while True:
+    body = requests.get(
+        urljoin(BASE, "api/listing-stats"), params={"page": page_number}, timeout=10
+    ).json()
+    collected += body["results"]
+    if len(collected) >= body["total"] or not body["results"]:
+        break
+    page_number += 1
+
+stats = pd.DataFrame(collected)
+len(stats), body["total"], len(listings)</code></pre>
+  <pre class="output">(181, 181, 180)</pre>
+  <p>Four requests: 50 + 50 + 50 + 31 records. <strong>Concatenation</strong> here is <code>collected += body["results"]</code> (list of dicts) followed by one <code>pd.DataFrame</code>; if you have one DataFrame per page instead, <code>pd.concat([df1, df2, ...], ignore_index=True)</code> stacks frames with the same columns. The endpoint holds <strong>181</strong> records but the pages hold only <strong>180</strong> listings: one record too many. The join in the next section finds the reason.</p>
+
+  <div class="callout warn">
+    <strong class="callout-title">Common mistakes</strong>
+    <ul>
+      <li>Using <code>requests</code> on a script-built page and concluding "the site has no data" (look at the raw source first).</li>
+      <li>Reading the rendered page with no wait (a race) or waiting a fixed <code>sleep</code> (too long, or too short on a slow machine). Wait for an element.</li>
+      <li>Using the synchronous Playwright API inside a notebook (it clashes with the running event loop).</li>
+      <li>Trusting the reported <code>total</code>: always also stop on an empty page.</li>
+    </ul>
+  </div>
+
+  <details class="reveal">
+    <summary>Self-check: why <code>#index tr:has(td)</code> and not <code>#index tr</code>?</summary>
+    <p>The rendered table starts with a header row of <code>th</code> cells. <code>#index tr</code> would return 9 rows and the header row would break <code>row.select_one(".municipality").get_text()</code> (<code>select_one</code> gives <code>None</code>). <code>tr:has(td)</code> keeps only the 8 data rows.</p>
+  </details>
+
+  <div class="quiz" data-section="s4"></div>
+</section>
+
+<section id="s5">
+  <h2>Joining sources</h2>
+
+  <h3>The problem this step solves</h3>
+  <p>The listings (scraped pages) and the statistics (API) describe the same apartments in different tables. They share the column <code>listing_id</code>, the <strong>merge key</strong>. Each listing should have <em>exactly one</em> statistics record, so the join is declared as one row against one row, and pandas raises an error if either side repeats a key <a class="sref" data-p="22"></a>. Declaring the expectation turns a silent data problem into a loud failure.</p>
+  <pre class="code" data-title="Section 7: the join fails"><code>try:
+    listings.merge(stats, on="listing_id", validate="one_to_one")
+except pd.errors.MergeError as error:
+    print(error)</code></pre>
+  <pre class="output">Merge keys are not unique in right dataset; not a one-to-one merge
+Duplicates in right:
+  listing_id
+       3673 ...</pre>
+  <p>The error names the side (<em>right</em> = <code>stats</code>) and the key (3673). Look at the offending rows:</p>
+  <pre class="code"><code>stats[stats.duplicated("listing_id", keep=False)]</code></pre>
+  <pre class="output">     listing_id   seller agency  days_listed  views
+149        3673  private    NaN            6     43
+150        3673  private    NaN            6     43</pre>
+  <p><code>duplicated("listing_id", keep=False)</code> marks <em>all</em> rows that share a key (with the default <code>keep="first"</code> it would mark only the later copies). The two rows are identical and sit at positions 149 and 150: the last record of page 3 and the first of page 4. The endpoint served the same record on both sides of a page boundary. That is the 181st record: 181 - 1 duplicate = 180.</p>
+
+  <pre class="code"><code>stats = stats.drop_duplicates()
+df = listings.merge(
+    stats, on="listing_id", how="left", validate="one_to_one", indicator=True
+)
+df["_merge"].value_counts()</code></pre>
+  <pre class="output">_merge
+both          180
+left_only       0
+right_only      0
+Name: count, dtype: int64</pre>
+  <pre class="code"><code>df = df.drop(columns="_merge")
+df.shape</code></pre>
+  <pre class="output">(180, 15)</pre>
+
+  <ul>
+    <li><code>drop_duplicates()</code> removes only rows that agree in <strong>every</strong> column. A repeated key whose rows <em>disagreed</em> would survive it, and the join would still fail, which is the right outcome for records that contradict each other: you have to decide which one is correct.</li>
+    <li><code>how="left"</code> keeps every row of the left frame (the listings), with missing values where the right side has no match.</li>
+    <li><code>validate="one_to_one"</code> keeps guarding the join after the cleanup.</li>
+    <li><code>indicator=True</code> adds a <code>_merge</code> column with <code>both</code>, <code>left_only</code> or <code>right_only</code>. <code>180 / 0 / 0</code> confirms that every listing found its statistics and no statistics record is orphaned.</li>
+    <li>The shape <code>(180, 15)</code>: still 180 rows (11 listing columns + 4 new columns: <code>seller</code>, <code>agency</code>, <code>days_listed</code>, <code>views</code>; the key is shared, so it counts once; the <code>_merge</code> helper column was dropped).</li>
+  </ul>
+
+  <table class="tbl compact">
+    <thead><tr><th><code>how=</code></th><th>Keeps</th><th>Use</th></tr></thead>
+    <tbody>
+      <tr><th><code>"inner"</code></th><td>only keys present on both sides</td><td>when unmatched rows are useless</td></tr>
+      <tr><th><code>"left"</code></th><td>every row of the left frame; NaN where the right has no match</td><td>enrich a main table (the notebook)</td></tr>
+      <tr><th><code>"right"</code></th><td>every row of the right frame</td><td>mirror image of left</td></tr>
+      <tr><th><code>"outer"</code></th><td>every key from both sides</td><td>find what each side lacks (with <code>indicator=True</code>)</td></tr>
+    </tbody>
+  </table>
+  <table class="tbl compact">
+    <thead><tr><th>Option</th><th>Effect</th></tr></thead>
+    <tbody>
+      <tr><td><code>validate="one_to_one"</code></td><td>error if <em>either</em> side repeats a key</td></tr>
+      <tr><td><code>validate="many_to_one"</code></td><td>left may repeat; error if the <em>right</em> repeats (a lookup table)</td></tr>
+      <tr><td><code>validate="one_to_many"</code></td><td>right may repeat; error if the <em>left</em> repeats</td></tr>
+      <tr><td><code>indicator=True</code></td><td>adds <code>_merge</code>: where each row came from</td></tr>
+      <tr><td><code>pd.concat([a, b])</code></td><td>stacks frames with the same columns (pages of one source); it is not a join</td></tr>
+    </tbody>
+  </table>
+  <p><a class="sref" data-p="55-56"></a></p>
+
+  <div class="widget" id="w-merge">
+    <div class="widget-title">Merge explorer: how, validate, indicator and the row count</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>how <select name="how"><option>inner</option><option selected>left</option><option>right</option><option>outer</option></select></label>
+        <label>validate <select name="val"><option value="">(none)</option><option value="one_to_one">one_to_one</option><option value="many_to_one">many_to_one</option><option value="one_to_many">one_to_many</option></select></label>
+        <label><input type="checkbox" name="dupR"> the right table repeats key 6002</label>
+        <label><input type="checkbox" name="dupL"> the left table repeats key 4159</label>
+        <label><input type="checkbox" name="ind" checked> indicator=True</label>
+      </div>
+      <div class="twocol">
+        <div><strong>left: listings</strong><table class="mini" id="w-merge-L"></table></div>
+        <div><strong>right: stats</strong><table class="mini" id="w-merge-R"></table></div>
+      </div>
+      <div id="w-merge-code" class="output" style="font:13px var(--mono);margin:8px 0"></div>
+      <table class="mini" id="w-merge-out"></table>
+      <div class="readout">
+        <div class="stat"><b data-out="rows"></b><span>rows in the result</span></div>
+        <div class="stat"><b data-out="verdict"></b><span>outcome</span></div>
+      </div>
+      <p class="note">Start with <code>left</code>: 4 rows, NaN where 2563 and 7035 have no statistics, and the right-only key 8641 is dropped. Switch to <code>outer</code> (5 rows), <code>inner</code> (2 rows). Then tick "right repeats 6002" with no validation: the left join silently grows to 5 rows, with 6002 twice. Choose <code>one_to_one</code> and the same join raises an error instead. That is the whole point of <code>validate</code>.</p>
+    </div>
+  </div>
+
+  <div class="callout exam">
+    <strong class="callout-title">Row-count reasoning</strong>
+    <p>With a unique key on both sides: <code>left</code> gives the left row count; <code>inner</code> gives the number of shared keys; <code>outer</code> gives left + right - shared. If a key is repeated on one side, each match multiplies: a key appearing once on the left and twice on the right yields <em>two</em> result rows. A join that returns <em>more</em> rows than the left table is the symptom of a duplicate key.</p>
+  </div>
+  <div class="callout warn">
+    <strong class="callout-title">Common mistakes</strong>
+    <ul>
+      <li>Joining without <code>validate</code> and noticing the extra rows weeks later.</li>
+      <li>Using <code>inner</code> and silently losing listings that had no statistics; check with <code>indicator=True</code>.</li>
+      <li>Calling <code>drop_duplicates()</code> and assuming repeated keys are gone: it compares <em>whole rows</em>. For "first record per key" use <code>drop_duplicates("listing_id")</code>, but only after deciding that is correct.</li>
+      <li>Mixing up <code>merge</code> (join by key) with <code>pd.concat</code> (stack).</li>
+    </ul>
+  </div>
+
+  <details class="reveal task">
+    <summary>Task: left frame has 180 unique keys, right frame has 181 rows of which one key appears twice (identical rows) and the other 179 keys match listings. How many rows does <code>how="left"</code> return without <code>validate</code>, and how many with <code>drop_duplicates()</code> first?</summary>
+    <p>Without validation each of the left rows matches once, except the duplicated key, which matches twice: 180 + 1 = <strong>181</strong> rows (the repeated key appears twice). After <code>drop_duplicates()</code> the right side is unique: <strong>180</strong>. (Same logic as the notebook: before the cleanup the notebook's inner or left merge with <code>validate</code> refuses to run at all.)</p>
+  </details>
+
+  <div class="quiz" data-section="s5"></div>
+</section>
+
+<section id="s6">
+  <h2>First look: Anscombe, types and missingness</h2>
+  <p>Part 2 of the notebook describes the joined data frame: it classifies the columns, examines what is missing, then summarises each column and relationship with statistics <em>and</em> figures. This is <strong>exploratory data analysis (EDA)</strong>: look before you model, find problems (wrong units, duplicates, structural gaps) and form hypotheses. Nothing here is proved.</p>
+
+  <h3>Anscombe's quartet: always draw it</h3>
+  <p>Four small samples (11 points each) are summarised with the numbers an analyst would usually report <a class="sref" data-p="25"></a>:</p>
+  <pre class="code" data-title="Section 8"><code>anscombe = pd.read_csv(DATA / "anscombe.csv")
+groups = anscombe.groupby("dataset")
+summary = groups[["x", "y"]].agg(["mean", "std"])
+summary["r"] = groups.apply(lambda g: g["x"].corr(g["y"]))
+summary.round(2)</code></pre>
+  <pre class="output">           x          y           r
+        mean   std mean   std      
+dataset                            
+I        9.0  3.32  7.5  2.03  0.82
+II       9.0  3.32  7.5  2.03  0.82
+III      9.0  3.32  7.5  2.03  0.82
+IV       9.0  3.32  7.5  2.03  0.82</pre>
+  <ul>
+    <li><code>groupby("dataset")</code> splits the 44 rows into 4 groups of 11; <code>groups[["x","y"]].agg(["mean","std"])</code> gives two-level columns (variable, statistic).</li>
+    <li><code>groups.apply(lambda g: g["x"].corr(g["y"]))</code> computes the Pearson correlation <em>inside each group</em>, one number per dataset, then stored as the new column <code>r</code>.</li>
+    <li>All four rows are the same: mean of x 9.0, mean of y 7.5, std 3.32 and 2.03, correlation 0.82. Even the fitted line is the same (about y = 3 + 0.5x). The summary cannot tell the datasets apart. The scatter plots can:</li>
+  </ul>
+
+  <div class="widget" id="w-ans">
+    <div class="widget-title">Anscombe viewer: same numbers, four pictures</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Dataset <select name="ds"><option value="I">I</option><option value="II">II</option><option value="III">III</option><option value="IV">IV</option></select></label>
+        <label><input type="checkbox" name="line" checked> show the fitted line</label>
+        <label><input type="checkbox" name="drop"> remove the one unusual point (III and IV)</label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="n"></b><span>points</span></div>
+        <div class="stat"><b data-out="mx"></b><span>mean x</span></div>
+        <div class="stat"><b data-out="my"></b><span>mean y</span></div>
+        <div class="stat"><b data-out="sx"></b><span>std x</span></div>
+        <div class="stat"><b data-out="sy"></b><span>std y</span></div>
+        <div class="stat"><b data-out="r"></b><span>Pearson r</span></div>
+      </div>
+      <p class="note">Flip through I to IV: the readout hardly moves, the picture changes completely: I a straight line with noise, II a curve, III a line with one outlier, IV a vertical stack with one far point. Then tick "remove the unusual point": in III the correlation jumps to 1.00 (the outlier alone had weakened it), and in IV x becomes constant so r is undefined (std x is 0).</p>
+    </div>
+  </div>
+  <div class="callout key"><strong class="callout-title">The lesson</strong><p><strong>Everything measured is also drawn.</strong> Summary statistics (mean, std, r) describe a sample only if the shape is what the statistic assumes: r assumes a straight-line relationship, the mean and std assume no wild outlier. A plot reveals curvature, outliers and clusters that the numbers hide.</p></div>
+
+  <h3>Variable types and pandas dtypes</h3>
+  <p>The <strong>type</strong> of a column decides which summaries and figures suit it <a class="sref" data-p="26"></a>.</p>
+  <table class="tbl compact">
+    <thead><tr><th>Type</th><th>Columns</th><th>Meaningful operations</th></tr></thead>
+    <tbody>
+      <tr><th>Quantitative, continuous</th><td><code>price</code>, <code>area</code></td><td>every arithmetic summary</td></tr>
+      <tr><th>Quantitative, discrete</th><td><code>rooms</code>, <code>floor</code>, <code>floors</code>, <code>year_built</code>, <code>days_listed</code>, <code>views</code></td><td>counts and arithmetic; values are separate steps (whole numbers)</td></tr>
+      <tr><th>Categorical, nominal</th><td><code>municipality</code>, <code>currency</code>, <code>seller</code>, <code>agency</code>, <code>elevator</code> (two-valued)</td><td>only counts, shares and the mode</td></tr>
+      <tr><th>Categorical, ordinal</th><td><code>condition</code></td><td>order, median and mode; distances between labels are not meaningful</td></tr>
+      <tr><th>Identifier</th><td><code>listing_id</code></td><td>none: it names a record rather than measuring anything</td></tr>
+    </tbody>
+  </table>
+  <p><code>listing_id</code> is stored as a number, but its mean or its correlation with anything means nothing (it is left out of the correlation heatmap). <code>price</code> is quantitative but <em>mixes two currencies</em> (handled in the next section).</p>
+
+  <pre class="code" data-title="Section 9: assigning types"><code>for column in ["municipality", "currency", "seller", "agency"]:
+    df[column] = df[column].astype("category")
+df["condition"] = pd.Categorical(
+    df["condition"],
+    categories=["needs renovation", "good", "renovated", "new build"],
+    ordered=True,
+)
+df["elevator"] = df["elevator"].astype("boolean")
+df.dtypes</code></pre>
+  <pre class="output">listing_id         int64
+municipality    category
+price              int64
+currency        category
+area             float64
+rooms              int64
+floor              int64
+floors             int64
+year_built         int64
+condition       category
+elevator         boolean
+seller          category
+agency          category
+days_listed        int64
+views              int64
+dtype: object</pre>
+  <ul>
+    <li><code>astype("category")</code> stores a nominal label with few distinct values compactly (integer codes plus a list of categories).</li>
+    <li><code>pd.Categorical(values, categories=[...], ordered=True)</code> keeps the <em>order</em> of an ordinal variable: <code>"needs renovation" &lt; "good" &lt; "renovated" &lt; "new build"</code>. Sorting and comparing then follow the meaning, not the alphabet (alphabetically <em>good</em> would come first). Without <code>categories=</code> pandas would sort the labels alphabetically.</li>
+    <li><code>astype("boolean")</code> is the <em>nullable</em> boolean. A plain Python/NumPy boolean column has no way to store a missing value (a column with <code>None</code> stays <code>object</code> dtype); the nullable type keeps <code>True</code>, <code>False</code> and <code>&lt;NA&gt;</code>.</li>
+    <li><code>int64</code> and <code>float64</code> hold quantities; <code>float64</code> also holds missing values as <code>NaN</code>.</li>
+  </ul>
+  <p>An ordered category supports comparisons. The next cell counts the listings that are renovated or newly built. <strong>A missing condition compares as false</strong>, so a listing without a condition is not counted.</p>
+  <pre class="code"><code>(df["condition"] &gt;= "renovated").sum()</code></pre>
+  <pre class="output">np.int64(46)</pre>
+  <p>46 = 36 renovated + 10 new build; the 25 listings with no condition and the 109 below "renovated" are not counted.</p>
+
+  <div class="callout key">
+    <strong class="callout-title">API you must know: types</strong>
+    <table class="tbl compact">
+      <thead><tr><th>Tool</th><th>Use</th></tr></thead>
+      <tbody>
+        <tr><td><code>df.dtypes</code>, <code>df.info()</code></td><td>the dtype of each column; <code>info()</code> adds the non-null count per column and memory</td></tr>
+        <tr><td><code>df.describe()</code></td><td>count, mean, std, min, quartiles, max of the numeric columns (<code>include="all"</code> for the rest)</td></tr>
+        <tr><td><code>astype("category")</code></td><td>nominal label, few distinct values, less memory</td></tr>
+        <tr><td><code>pd.Categorical(..., ordered=True)</code></td><td>ordinal label; sort and compare by order</td></tr>
+        <tr><td><code>astype("boolean")</code></td><td>yes/no that can also be missing</td></tr>
+        <tr><td><code>pd.to_numeric(s, errors="coerce")</code></td><td>convert strings to numbers; unparseable become NaN</td></tr>
+        <tr><td><code>groupby(..., observed=True)</code></td><td>for categorical keys: keep only labels that occur</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>The shape of the missingness</h3>
+  <p>Counting missing values says <em>how many</em> there are. Drawing them and crossing them against other columns shows whether they follow a <strong>pattern</strong> <a class="sref" data-p="28-29"></a>.</p>
+  <pre class="code" data-title="Section 10"><code>df.isna().sum()[lambda counts: counts &gt; 0]</code></pre>
+  <pre class="output">condition    25
+elevator     21
+agency       64
+dtype: int64</pre>
+  <p><code>df.isna()</code> is a Boolean frame (True where missing); <code>.sum()</code> adds the Trues per column; <code>[lambda counts: counts &gt; 0]</code> keeps only columns with at least one gap. (<code>isna().mean()</code> would give the <em>share</em> missing: condition 13.9%, elevator 11.7%, agency 35.6%.) Only three columns have gaps. The missing-value map sorts the listings from the oldest building to the newest and marks each gap; there the <code>elevator</code> gaps gather among the oldest buildings while <code>agency</code> and <code>condition</code> gaps spread across all ages. Crossing each column with a candidate cause tests what the map suggests:</p>
+  <pre class="code"><code>pd.crosstab(df["seller"], df["agency"].isna().rename("agency missing"))</code></pre>
+  <pre class="output">agency missing  False  True 
+seller                      
+agency            116      0
+private             0     64</pre>
+  <pre class="code"><code>old_and_low = ((df["year_built"] &lt; 1980) &amp; (df["floors"] &lt;= 4)).rename(
+    "built before 1980, four floors or fewer")
+by_building = (df["elevator"].isna()
+    .groupby(old_and_low)
+    .agg(missing="sum", listings="size", share="mean"))
+by_building.round(2)</code></pre>
+  <pre class="output">                                         missing  listings  share
+built before 1980, four floors or fewer                          
+False                                          3       143   0.02
+True                                          18        37   0.49</pre>
+  <pre class="code"><code>by_seller = (df["condition"].isna()
+    .groupby(df["seller"], observed=True)
+    .agg(missing="sum", listings="size", share="mean"))
+by_seller.round(2)</code></pre>
+  <pre class="output">         missing  listings  share
+seller                           
+agency         5       116   0.04
+private       20        64   0.31</pre>
+  <ul>
+    <li>A Boolean Series (<code>isna()</code>) can be grouped by another Series; <code>"sum"</code> counts the Trues (missing), <code>"size"</code> counts the rows, and <code>"mean"</code> of a Boolean is the <em>share</em> of Trues. So <code>share = missing / listings</code>.</li>
+    <li><code>agency</code> is missing for <strong>every</strong> private seller and <strong>no</strong> agency listing (64 and 0): the field <em>does not apply</em> to a private seller. This is a structural gap.</li>
+    <li><code>elevator</code> is missing for about half (49%, 18 of 37) of the listings in buildings from before 1980 with four floors or fewer, and for very few of the others (2%, 3 of 143): a plausible story is that old low buildings often have no elevator and the seller leaves the field blank, but <em>the data alone cannot confirm the reason</em>.</li>
+    <li><code>condition</code> is missing far more often for private sellers (31%) than for agencies (4%).</li>
+  </ul>
+  <div class="callout key">
+    <strong class="callout-title">Not random gaps</strong>
+    <p>A missing value whose presence depends on another column is not a random gap. Exercise 3 presents the treatment of missing values, and the right treatment depends on which kind of gap it is: a structural gap (agency of a private seller) is not "to fill", it means "not applicable"; a gap that depends on other columns can bias a summary if you simply drop the rows.</p>
+  </div>
+  <div class="callout warn">
+    <strong class="callout-title">Common mistakes</strong>
+    <ul>
+      <li>Averaging or correlating <code>listing_id</code> (an identifier), or coding a nominal label as 1, 2, 3 and averaging it.</li>
+      <li>Sorting an ordinal category alphabetically because <code>ordered=True</code> and <code>categories=</code> were forgotten.</li>
+      <li>Reading "agency has 64 missing, drop those rows" without noticing that the 64 are exactly the private sellers.</li>
+      <li>Forgetting that <code>groupby</code> drops rows whose <em>key</em> is missing (listings without a condition vanish from <code>groupby("condition")</code>).</li>
+      <li>Believing a pattern in the missing-value map <em>proves</em> the cause.</li>
+    </ul>
+  </div>
+  <details class="reveal">
+    <summary>Self-check: which column's type would make <code>df["x"].mean()</code> meaningless although it works numerically?</summary>
+    <p>An identifier such as <code>listing_id</code> (the mean of ids is just a number), and any nominal label that has been stored as integer codes (a mean of municipality codes). The mean exists, but it measures nothing.</p>
+  </details>
+
+  <div class="quiz" data-section="s6"></div>
+</section>
+
+<section id="s7">
+  <h2>Centre, spread and distributions</h2>
+
+  <h3>Measures of centre and spread</h3>
+  <p>The <strong>mean</strong> and the <strong>median</strong> locate the centre of a column. The mean uses every value, so a few extreme values pull it; the median is the middle value and ignores how far the extremes lie <a class="sref" data-p="30-31"></a>.</p>
+  <div class="formula">
+    \[ \bar{x} = \frac{1}{n}\sum_{i=1}^{n} x_i \qquad \text{median} = \begin{cases} x_{((n+1)/2)} & n \text{ odd}\\ \tfrac12\big(x_{(n/2)} + x_{(n/2+1)}\big) & n \text{ even}\end{cases} \]
+    <span class="cap">The sample sorts into \( x_{(1)} \le \dots \le x_{(n)} \); the mode is the most frequent value.</span>
+  </div>
+  <div class="formula">
+    \[ s^2 = \frac{1}{n-1}\sum_{i=1}^{n}(x_i-\bar{x})^2 \qquad s=\sqrt{s^2} \qquad \text{range} = x_{(n)}-x_{(1)} \qquad IQR = Q_3 - Q_1 \]
+    <span class="cap">pandas divides by \( n-1 \) (sample variance); the variance is in squared units, the standard deviation is back in the column's units; the IQR holds the middle half of the values.</span>
+  </div>
+  <pre class="code" data-title="Section 11"><code>def centre_and_spread(values: pd.Series) -&gt; pd.Series:
+    q1, q3 = values.quantile([0.25, 0.75])
+    return pd.Series({
+        "mean": values.mean(), "median": values.median(),
+        "range": values.max() - values.min(),
+        "variance": values.var(), "std": values.std(),
+        "Q1": q1, "Q3": q3, "IQR": q3 - q1,
+    })
+
+pd.DataFrame(
+    {"area": centre_and_spread(df["area"]), "views": centre_and_spread(df["views"])}
+).round(1)</code></pre>
+  <pre class="output">           area      views
+mean       68.4      845.6
+median     65.8      439.5
+range      89.0     6809.0
+variance  494.9  1052049.0
+std        22.2     1025.7
+Q1         52.8      214.0
+Q3        86.0     1057.2
+IQR        33.2      843.2</pre>
+  <ul>
+    <li><code>values.quantile([0.25, 0.75])</code> returns a Series of two numbers, unpacked into <code>q1, q3</code>.</li>
+    <li><strong>area</strong>: mean 68.4 and median 65.8 nearly agree: roughly symmetric, so mean and standard deviation (22.2) describe it well.</li>
+    <li><strong>views</strong>: the mean (845.6) lies far above the median (439.5) and the standard deviation (1025.7) exceeds the mean: a <strong>long right tail</strong>, where a few listings with very many views pull the mean and the standard deviation up. The median and the IQR (843.2) describe a typical listing better. (<code>describe()</code> gives the same numbers: count 180, mean, std, min, 25%, 50%, 75%, max.)</li>
+    <li>Variance is in squared units: <code>views</code> variance 1,052,049 is "views squared", unreadable; the std 1025.7 is back in views. <code>values.var()</code> and <code>values.std()</code> use <code>ddof=1</code> (divide by n-1); NumPy's <code>np.var</code> / <code>np.std</code> default to <code>ddof=0</code>.</li>
+  </ul>
+  <pre class="code"><code>df["rooms"].mode().iloc[0], df["municipality"].mode().iloc[0]</code></pre>
+  <pre class="output">(np.int64(2), 'Карпош')</pre>
+  <p>The <strong>mode</strong> is the most frequent value. It applies to a discrete column and to a label column alike, where the mean and the median do not apply to labels (the mode is the <em>only</em> measure of centre for a nominal variable). <code>mode()</code> returns a <em>Series</em>, because several values can tie, so the cell takes the first with <code>.iloc[0]</code>. Most listings have 2 rooms (70 of 180), most are in Карпош (37).</p>
+
+  <table class="tbl compact">
+    <thead><tr><th>Summary</th><th>Choose it when</th></tr></thead>
+    <tbody>
+      <tr><th>Mean and standard deviation</th><td>roughly symmetric quantity without extreme values</td></tr>
+      <tr><th>Median and IQR</th><td>skewed quantity or one with outliers; extreme values barely move them</td></tr>
+      <tr><th>Mode</th><td>centre of a nominal variable; a useful extra for a discrete one</td></tr>
+      <tr><th>Range</th><td>shows the extremes; one outlier decides it</td></tr>
+      <tr><th>Variance</th><td>squared spread, which later formulas use</td></tr>
+    </tbody>
+  </table>
+  <p><a class="sref" data-p="59-60"></a></p>
+
+  <h3>Histograms and box plots</h3>
+  <p>A <strong>histogram</strong> divides the range of a column into bins and counts the values in each bin, so it shows the <em>shape</em>. The bin count changes what it shows: too few bins hide the shape, too many turn it into noise <a class="sref" data-p="33"></a>.</p>
+  <pre class="code" data-title="Section 12"><code>fig, axes = plt.subplots(1, 3, figsize=(12, 3.2), sharey=False)
+for ax, bins in zip(axes, [5, 20, 80]):
+    ax.hist(df["views"], bins=bins)
+    ax.set(title=f"{bins} bins", xlabel="Views")
+axes[0].set_ylabel("Listings")
+plt.show()</code></pre>
+  <p>With 5 bins, the first bar (views up to about 1364) already holds 145 of the 180 listings, and the tail is a few thin bars; with 80 bins the tallest bar holds 23 listings and the tail breaks into isolated bars of one or two listings with gaps between them. Slide 62 shows automatic bin rules: <code>np.histogram_bin_edges(df["views"], bins=rule)</code> gives <code>{'sturges': 9, 'fd': 23, 'auto': 23}</code>: <code>"sturges"</code> suits a small, roughly normal sample; <code>"fd"</code> (Freedman-Diaconis) uses the IQR so it suits a skewed sample; <code>"auto"</code> takes the larger count of the two <a class="sref" data-p="62"></a>.</p>
+
+  <div class="widget" id="w-hist">
+    <div class="widget-title">Histogram bins and the box plot of one column</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Column <select name="col"><option value="views">views (right-skewed)</option><option value="area">area (symmetric)</option></select></label>
+        <label>Bins <input type="range" name="bins" min="2" max="80" step="1" value="20"> <output data-for="bins"></output></label>
+        <label><input type="checkbox" name="lines" checked> show mean and median</label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="plot-host" id="w-hist-box"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="mean"></b><span>mean</span></div>
+        <div class="stat"><b data-out="median"></b><span>median</span></div>
+        <div class="stat"><b data-out="iqr"></b><span>IQR</span></div>
+        <div class="stat"><b data-out="out"></b><span>points beyond the whiskers</span></div>
+        <div class="stat"><b data-out="skew"></b><span>skewness</span></div>
+      </div>
+      <p class="note">Drag the bins slider from 2 to 80 on <code>views</code>: at 2 bins there is one tall bar and nothing else, at 80 the tail dissolves into noise. Switch to <code>area</code>: mean and median coincide, no points beyond the whiskers, skewness near 0. For <code>views</code> the mean sits right of the median and 18 points lie beyond the upper whisker.</p>
+    </div>
+  </div>
+
+  <p>A <strong>box plot</strong> draws the same column more compactly <a class="sref" data-p="34"></a>. The box spans the interquartile range (\( Q_1 \) to \( Q_3 \)), the line inside is the median, the <strong>whiskers</strong> reach the furthest values that lie within 1.5 IQR of the box, and each value beyond them is drawn as a separate point (a potential outlier).</p>
+  <div class="formula">
+    \[ \text{fences: } Q_1 - 1.5\,IQR \quad\text{and}\quad Q_3 + 1.5\,IQR \]
+    <span class="cap">For views: \( 1057.2 + 1.5\cdot 843.2 \approx 2322 \); 18 listings exceed it; the upper whisker ends at the largest value below the fence (2160).</span>
+  </div>
+  <pre class="code"><code>fig, ax = plt.subplots(figsize=(8, 2.2))
+sns.boxplot(df, x="views", ax=ax, color=PALETTE[5])
+ax.set_title("Views")
+plt.show()</code></pre>
+  <p>The <strong>skewness</strong> coefficient summarises asymmetry in one number: near zero for a symmetric distribution, positive when the long tail lies on the right, negative when on the left; beyond 1 in either direction marks a strongly skewed column <a class="sref" data-p="60"></a>.</p>
+  <pre class="code"><code>df[["area", "views"]].skew().round(2)</code></pre>
+  <pre class="output">area     0.13
+views    2.41
+dtype: float64</pre>
+  <p><code>area</code> is nearly symmetric; <code>views</code> is strongly skewed to the right, as both figures show. (Skewness is named after the side of the long tail; a log scale or the median/IQR are the usual responses.)</p>
+
+  <h3>A column that mixes units</h3>
+  <p><code>price</code> holds amounts in two currencies, EUR and MKD, and a flat priced in MKD carries a number about <strong>sixty times</strong> larger than the same flat in EUR. A summary of the pooled column mixes two units, so the column is compared <em>within each currency</em> before it is converted <a class="sref" data-p="35-36"></a>.</p>
+  <pre class="code" data-title="Section 13"><code>pooled = pd.DataFrame(
+    {"count": [len(df)], "median": [df["price"].median()], "skew": [df["price"].skew()]},
+    index=pd.Index(["pooled"], name="currency"),
+)
+by_currency = df.groupby("currency", observed=True)["price"].agg(["count", "median", "skew"])
+pd.concat([pooled, by_currency]).round(2)</code></pre>
+  <pre class="output">          count     median  skew
+currency                        
+pooled      180   126000.0  1.96
+EUR         127   100000.0  0.67
+MKD          53  4830000.0  1.20</pre>
+  <ul>
+    <li>The pooled median 126,000 is a number in <em>no</em> currency: it is neither a typical EUR price (100,000) nor a typical MKD price (4,830,000).</li>
+    <li>Pooled, the column is strongly skewed (1.96) because the MKD prices form a <strong>second cluster far to the right</strong> of the EUR prices. Within each currency the skew is smaller (0.67 and 1.20): much of the pooled skew comes from <em>mixing the units</em>, not from the prices themselves. On the figure, the histogram of pooled prices has a big bump near zero and a thin second cluster, and the box plot by currency needs a log axis (<code>log_scale=True</code>) to show both groups.</li>
+    <li><code>pd.concat([pooled, by_currency])</code> stacks two frames that have the same columns into one table for comparison.</li>
+  </ul>
+  <p>The remedy: convert every price to EUR at a fixed rate, and use the price per square metre so flats of different sizes are comparable <a class="sref" data-p="35"></a>.</p>
+  <pre class="code"><code>MKD_PER_EUR = 61.5
+df["price_eur"] = df["price"].where(df["currency"] == "EUR", df["price"] / MKD_PER_EUR)
+df["eur_per_m2"] = df["price_eur"] / df["area"]
+df[["price_eur", "eur_per_m2"]].agg(["median", "skew"]).round(2)</code></pre>
+  <pre class="output">        price_eur  eur_per_m2
+median   95500.00     1467.38
+skew         0.78        0.45</pre>
+  <ul>
+    <li><code>Series.where(cond, other)</code> <strong>keeps</strong> the value where the condition is True and replaces it with <code>other</code> where it is False. Here: keep the price where the currency is EUR, otherwise use <code>price / 61.5</code>. (Easy to read backwards: it is not "replace where True".)</li>
+    <li>A 4,830,000 MKD flat becomes 4,830,000 / 61.5 = 78,537 EUR.</li>
+    <li><code>agg(["median", "skew"])</code> on two columns gives a 2 x 2 table. After the conversion both columns are only moderately skewed (0.78 and 0.45).</li>
+  </ul>
+  <div class="callout warn">
+    <strong class="callout-title">Common mistakes</strong>
+    <ul>
+      <li>Reporting the mean of a column that mixes units (or of anything measured on different scales) without checking the groups first.</li>
+      <li>Reporting mean and std of a strongly skewed column such as <code>views</code>; use median and IQR.</li>
+      <li>Reading a histogram made with one arbitrary bin count as "the" shape.</li>
+      <li>Calling every point beyond the whiskers a mistake: it is only unusual by the 1.5 IQR rule (here 18 of 180 listings have very many views, and they are genuine).</li>
+      <li>Mixing up <code>var()</code> (n-1) and NumPy's default (n): small samples differ visibly.</li>
+    </ul>
+  </div>
+  <details class="reveal task">
+    <summary>Task: five values 2, 4, 6, 8, 100. Mean, median, and sample standard deviation?</summary>
+    <p>Mean = 120 / 5 = 24.0; median = 6 (middle of the sorted values); sample std = 42.54 (it is dominated by the 100). The outlier drags the mean to 24 while the median stays at 6: the robust measure of centre.</p>
+  </details>
+
+  <div class="quiz" data-section="s7"></div>
+</section>
+
+<section id="s8">
+  <h2>Categories, relationships and grouping</h2>
+
+  <h3>Counts of a category</h3>
+  <p>A categorical column is described by the <strong>count and share of each label</strong> and drawn as a bar plot. A nominal variable is sorted by count (the bars read from most to least common); an ordinal one keeps its own order <a class="sref" data-p="37"></a>.</p>
+  <pre class="code" data-title="Section 14"><code>counts = df["municipality"].value_counts()
+pd.DataFrame({"count": counts, "share": (counts / counts.sum()).round(3)})</code></pre>
+  <pre class="output">              count  share
+municipality              
+Карпош           37  0.206
+Аеродром         36  0.200
+Центар           26  0.144
+Гази Баба        22  0.122
+Бутел            17  0.094
+Кисела Вода      15  0.083
+Ѓорче Петров     14  0.078
+Чаир             13  0.072</pre>
+  <ul>
+    <li><code>value_counts()</code> counts each label and sorts descending; <code>value_counts(normalize=True)</code> returns shares that add to 1 directly (the notebook's <code>counts / counts.sum()</code> does the same by hand).</li>
+    <li><code>sns.countplot(df, y="municipality", order=counts.index)</code> draws one bar per label; <code>order=counts.index</code> fixes the bars from most to least common. The condition plot uses <code>x="condition"</code> and keeps the ordinal order.</li>
+  </ul>
+  <p>The condition plot counts <strong>only the listings that have a condition</strong>, so its bars sum to fewer listings than the frame holds:</p>
+  <pre class="code"><code>df["condition"].notna().sum(), len(df)</code></pre>
+  <pre class="output">(np.int64(155), 180)</pre>
+  <p>155 of 180 (the 25 missing are in no bar). <code>value_counts()</code> ignores missing values by default as well; <code>dropna=False</code> adds a row for them. <em>Shares</em> from <code>normalize=True</code> are then shares <strong>of the non-missing values</strong>: for condition, good 62/155 = 0.40, not 62/180.</p>
+
+  <h3>Relationships and correlation</h3>
+  <p>A <strong>scatter plot</strong> shows how two quantitative columns move together, one point per listing. The notebook draws price (EUR) against area, coloured by currency (<code>hue="currency"</code>), and views against days listed <a class="sref" data-p="38-39"></a>.</p>
+  <div class="formula">
+    \[ s_{xy}=\frac{1}{n-1}\sum_i (x_i-\bar{x})(y_i-\bar{y}) \qquad r_{xy}=\frac{s_{xy}}{s_x s_y} \qquad \rho_{xy}=r_{uv},\; u_i=\operatorname{rank}(x_i),\; v_i=\operatorname{rank}(y_i) \]
+    <span class="cap">Covariance, Pearson's r, and Spearman's rho, which is Pearson's r computed on the ranks.</span>
+  </div>
+  <ul>
+    <li><strong>Pearson</strong> measures how close the points lie to a <em>straight line</em>; value between -1 and 1.</li>
+    <li><strong>Spearman</strong> measures how close the relationship is to <em>monotonic</em> (one column rises whenever the other does, whatever the shape). A rank does not grow with the distance of an extreme value, so Spearman is <em>less sensitive to a long tail</em>. It also suits ordinal data.</li>
+  </ul>
+  <pre class="code" data-title="Section 15"><code>pairs = [("area", "price_eur"), ("days_listed", "views"), ("eur_per_m2", "views")]
+pd.DataFrame(
+    {
+        "pearson": [df[a].corr(df[b]) for a, b in pairs],
+        "spearman": [df[a].corr(df[b], method="spearman") for a, b in pairs],
+    },
+    index=[f"{a} and {b}" for a, b in pairs],
+).round(2)</code></pre>
+  <pre class="output">                       pearson  spearman
+area and price_eur        0.73      0.73
+days_listed and views     0.51      0.64
+eur_per_m2 and views     -0.44     -0.49</pre>
+  <ul>
+    <li><code>area</code> and <code>price_eur</code>: both coefficients agree (0.73): bigger flats cost more, roughly linearly.</li>
+    <li><code>days_listed</code> and <code>views</code>: Spearman (0.64) is larger than Pearson (0.51), because the long tail of <code>views</code> weakens the straight-line fit more than it weakens the order.</li>
+    <li><code>eur_per_m2</code> and <code>views</code>: negative (-0.44 and -0.49): the more expensive per square metre, the fewer views.</li>
+    <li>The heatmap <code>df[numeric].corr(method="spearman")</code> shows the Spearman coefficient of every pair of numeric columns (<code>annot=True</code>, <code>vmin=-1</code>, <code>vmax=1</code>, a diverging <code>cmap="RdBu_r"</code> so that zero is neutral). <code>listing_id</code> is left out: it is an identifier.</li>
+  </ul>
+  <div class="callout key">
+    <strong class="callout-title">Correlation is not causation</strong>
+    <p>A correlation says two columns move together, not which one moves the other, or whether a third factor moves both. Views and days listed correlate, and here the mechanism is known (views accumulate while a listing stays online). Views and price per square metre correlate negatively, which fits "buyers look more at cheaper flats", but the data alone cannot confirm that or rule out another explanation (for instance, location could drive both price and attention). Pearson's r near 0 means "no <em>linear</em> relation", not "no relation" (Anscombe II: a perfect curve, r still 0.82 here).</p>
+  </div>
+  <p><a class="sref" data-p="40"></a> <a class="sref" data-p="63"></a></p>
+
+  <h3>Grouping and aggregation</h3>
+  <p><strong>Grouping</strong> splits the rows by a label, <strong>aggregation</strong> reduces each group to a few numbers, and sorting and pivoting arrange the result. The question here: does the portal's market index (mean price per square metre, MKD converted to EUR) agree with the listings? <a class="sref" data-p="41"></a></p>
+  <pre class="code" data-title="Section 16"><code>by_municipality = (
+    df.groupby("municipality", observed=True)
+    .agg(
+        listings=("listing_id", "size"),
+        mean_eur_per_m2=("eur_per_m2", "mean"),
+        median_eur_per_m2=("eur_per_m2", "median"),
+    )
+    .round(0)
+    .reset_index()
+    .astype({"municipality": str})
+    .merge(market_index, on="municipality", validate="one_to_one")
+    .sort_values("mean_eur_per_m2", ascending=False)
+)
+by_municipality</code></pre>
+  <pre class="output">  municipality  listings  mean_eur_per_m2  median_eur_per_m2  portal_eur_per_m2
+6       Центар        26           1977.0             1934.0               1977
+4       Карпош        37           1916.0             1877.0               1916
+1      Аеродром        36           1530.0             1458.0               1530
+5  Кисела Вода        15           1330.0             1297.0               1330
+3    Гази Баба        22           1218.0             1205.0               1218
+7         Чаир        13           1092.0             1025.0               1092
+0  Ѓорче Петров        14           1064.0             1003.0               1064
+2         Бутел        17           1042.0             1009.0               1042</pre>
+  <ul>
+    <li><code>groupby("municipality", observed=True)</code> groups by the categorical column; <code>observed=True</code> keeps only labels that occur.</li>
+    <li><strong>Named aggregation</strong> <code>name=(column, function)</code> names every result column: <code>listings=("listing_id", "size")</code>. <code>"size"</code> counts <em>rows</em> in the group; <code>"count"</code> counts the <em>non-missing</em> values of a column <a class="sref" data-p="63"></a>.</li>
+    <li><code>.round(0).reset_index()</code> rounds, and turns the group label from the index back into a column; <code>.astype({"municipality": str})</code> converts the category to plain strings so the key matches the scraped <code>market_index</code> column; <code>.merge(..., validate="one_to_one")</code> joins the two (8 groups against 8 index rows); <code>.sort_values(..., ascending=False)</code> orders by the mean.</li>
+    <li>The mean computed from the listings <strong>reproduces the portal's index in every municipality</strong> (columns 3 and 5 are equal). The <em>median</em> lies below the mean everywhere, because a few expensive flats pull the mean up. The index row labels (6, 4, 1, ...) are the old positions, kept by <code>sort_values</code>.</li>
+  </ul>
+
+  <p>A <strong>pivot table</strong> crosses two labels; each cell below holds the number of listings for one municipality and one condition. <a class="sref" data-p="42"></a></p>
+  <pre class="code"><code>cell_counts = df.pivot_table(
+    index="municipality",
+    columns="condition",
+    values="listing_id",
+    aggfunc="size",
+    observed=True,
+    fill_value=0,
+).loc[by_municipality["municipality"]]
+cell_counts</code></pre>
+  <pre class="output">condition     needs renovation  good  renovated  new build
+municipality                                              
+Центар                       8    10          2          0
+Карпош                       6    15          6          3
+Аеродром                     9    11          7          2
+Кисела Вода                  6     4          2          2
+Гази Баба                    3    10          8          1
+Чаир                         2     3          6          1
+Ѓорче Петров                 8     0          4          0
+Бутел                        5     9          1          1</pre>
+  <p><code>pivot_table(index=rows, columns=columns, values=column, aggfunc=function)</code>; <code>fill_value=0</code> puts 0 where a combination does not occur (instead of NaN); <code>.loc[by_municipality["municipality"]]</code> reorders the rows to the sorted order. The rows do not add to the municipality totals: Центар has 26 listings but 20 in the table, because the 6 with no condition are in no column. A median built from one or two listings is as noisy as its count suggests, so the heatmap of the median price per square metre (<code>pivot_table(..., aggfunc="median")</code> with <code>mask=cell_counts &lt; MIN_LISTINGS</code>, <code>MIN_LISTINGS = 3</code>) leaves blank every cell with fewer than three listings.</p>
+
+  <div class="widget" id="w-grp">
+    <div class="widget-title">Groupby and pivot_table explorer (the 180 listings)</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Mode <select name="mode"><option value="group">groupby(...).agg(...)</option><option value="pivot">pivot_table(index=municipality, columns=condition)</option></select></label>
+        <label>Group by <select name="by"><option value="municipality">municipality</option><option value="seller">seller</option><option value="condition">condition</option><option value="currency">currency</option></select></label>
+        <label>Value column <select name="val"><option value="eur_per_m2">eur_per_m2</option><option value="price_eur">price_eur</option><option value="area">area</option><option value="views">views</option><option value="days_listed">days_listed</option></select></label>
+        <label>aggfunc <select name="fn"><option>mean</option><option selected>median</option><option>std</option><option>min</option><option>max</option><option>size</option></select></label>
+        <label>Pivot: blank cells with fewer than <input type="range" name="minn" min="0" max="8" step="1" value="3"> <output data-for="minn"></output> listings</label>
+      </div>
+      <pre class="output" id="w-grp-code" style="font:13px var(--mono)"></pre>
+      <div style="overflow-x:auto"><table class="mini" id="w-grp-out"></table></div>
+      <p class="note">Group by <code>condition</code>: the group sizes add to 155, not 180, because rows whose key is missing drop out of <code>groupby</code>. Group by <code>seller</code> with <code>size</code> (116 and 64) and compare the median and the mean of <code>views</code> (the mean is higher in every group: right skew). In pivot mode, move the slider from 0 to 3: the cells built from one or two listings go blank, exactly as in the notebook's heatmap.</p>
+    </div>
+  </div>
+
+  <div class="callout key">
+    <strong class="callout-title">API you must know: grouping</strong>
+    <table class="tbl compact">
+      <thead><tr><th>Call</th><th>Use</th></tr></thead>
+      <tbody>
+        <tr><td><code>groupby(...).agg(name=(col, fn))</code></td><td>named aggregation: one named result column per tuple</td></tr>
+        <tr><td><code>size</code> against <code>count</code></td><td>rows in the group against non-missing values of a column</td></tr>
+        <tr><td><code>groupby(...).transform("median")</code></td><td>returns a value <em>per row</em> (the median of the row's group), same length as the frame</td></tr>
+        <tr><td><code>pivot_table(index, columns, values, aggfunc)</code></td><td>crosses two labels, aggregates a value in each cell</td></tr>
+        <tr><td><code>pd.crosstab(a, b, normalize="index")</code></td><td>counts the combinations of two labels; <code>normalize="index"</code> makes each <em>row</em> sum to 1</td></tr>
+        <tr><td><code>sort_values(col, ascending=False)</code>, <code>nlargest(3, col)</code></td><td>order a result, or keep the top rows</td></tr>
+        <tr><td><code>value_counts(normalize=True)</code></td><td>shares of the labels (of the non-missing values)</td></tr>
+      </tbody>
+    </table>
+    <pre class="code"><code>median = df.groupby("municipality", observed=True)["eur_per_m2"].transform("median")
+df.assign(relative=df["eur_per_m2"] / median).nlargest(3, "relative")[
+    ["listing_id", "municipality", "eur_per_m2", "relative"]].round({"eur_per_m2": 0, "relative": 2})</code></pre>
+    <pre class="output">    listing_id municipality  eur_per_m2  relative
+48        4201        Бутел      1786.0      1.77
+25        9674         Чаир      1686.0      1.64
+85        4634 Ѓорче Петров      1645.0      1.64</pre>
+    <pre class="code"><code>pd.crosstab(df["municipality"], df["seller"], normalize="index").round(2).head(3)</code></pre>
+    <pre class="output">seller        agency  private
+municipality                 
+Ѓорче Петров    0.64     0.36
+Аеродром        0.58     0.42
+Бутел           0.82     0.18</pre>
+  </div>
+
+  <div class="callout warn">
+    <strong class="callout-title">Common mistakes</strong>
+    <ul>
+      <li>Using Pearson on a long-tailed column and concluding the relationship is weak (try Spearman, and plot it).</li>
+      <li>Reading a correlation as a cause, or a coefficient near 0 as "no relationship".</li>
+      <li>Forgetting <code>observed=True</code> with categorical keys (pandas may list labels that never occur) or that rows with a missing key vanish.</li>
+      <li>Treating the mean of group means as the overall mean (the groups have different sizes) or a median of a cell with 1 or 2 listings as reliable.</li>
+      <li>Using <code>transform</code> when you want one row per group (that is <code>agg</code>), or <code>agg</code> when you want a value per original row.</li>
+      <li>Confusing <code>size</code> and <code>count</code>: they differ exactly by the missing values.</li>
+    </ul>
+  </div>
+
+  <details class="reveal task">
+    <summary>Task: which municipality has the highest share of private sellers, and how does <code>crosstab(..., normalize="index")</code> differ from <code>normalize="columns"</code>?</summary>
+    <p><code>normalize="index"</code> makes each row sum to 1: within a municipality, the share of agency against private (Аеродром 0.58 / 0.42, Бутел 0.82 / 0.18). <code>normalize="columns"</code> would make each column sum to 1: within agency listings, the share per municipality. The row-wise table answers "how many sellers in this municipality are private?".</p>
+  </details>
+
+  <div class="quiz" data-section="s8"></div>
+</section>
+
+<section id="s9">
+  <h2>Summary and exam checklist</h2>
+
+  <figure class="fig">
+    <svg viewBox="0 0 760 150" width="760" role="img" aria-label="Pipeline from request to description">
+      <g font-size="12" text-anchor="middle">
+        <rect x="6" y="20" width="104" height="52" rx="8" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="58" y="42">Request</text><text x="58" y="58" fill="var(--ink-3)">get + timeout</text>
+        <rect x="132" y="20" width="104" height="52" rx="8" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="184" y="42">Check</text><text x="184" y="58" fill="var(--ink-3)">raise_for_status</text>
+        <rect x="258" y="20" width="104" height="52" rx="8" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="310" y="42">Parse</text><text x="310" y="58" fill="var(--ink-3)">select, get_text</text>
+        <rect x="384" y="20" width="104" height="52" rx="8" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="436" y="42">Record</text><text x="436" y="58" fill="var(--ink-3)">regex, int, float</text>
+        <rect x="510" y="20" width="104" height="52" rx="8" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="562" y="42">Paginate</text><text x="562" y="58" fill="var(--ink-3)">next link, total</text>
+        <rect x="636" y="20" width="118" height="52" rx="8" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="695" y="42">DataFrame</text><text x="695" y="58" fill="var(--ink-3)">one row per record</text>
+        <rect x="132" y="88" width="150" height="52" rx="8" fill="var(--warn-soft)" stroke="var(--warn)"/><text x="207" y="110">JS page: Playwright</text><text x="207" y="126" fill="var(--ink-3)">or the JSON endpoint</text>
+        <rect x="310" y="88" width="130" height="52" rx="8" fill="var(--good-soft)" stroke="var(--good)"/><text x="375" y="110">Join</text><text x="375" y="126" fill="var(--ink-3)">merge + validate</text>
+        <rect x="468" y="88" width="286" height="52" rx="8" fill="var(--good-soft)" stroke="var(--good)"/><text x="611" y="110">Describe: types, missing, centre/spread,</text><text x="611" y="126" fill="var(--ink-3)">plots, correlation, groupby</text>
+      </g>
+      <g stroke="var(--ink-3)" stroke-width="1.6" fill="none">
+        <path d="M110 46 H128"/><path d="M236 46 H254"/><path d="M362 46 H380"/><path d="M488 46 H506"/><path d="M614 46 H632"/>
+        <path d="M695 72 V80 H375 V88"/><path d="M282 114 H306"/><path d="M440 114 H464"/>
+      </g>
+    </svg>
+    <figcaption>The whole exercise: three kinds of source feed one DataFrame, which is then described.</figcaption>
+  </figure>
+
+  <h3>Which tool for which job</h3>
+  <table class="tbl compact">
+    <thead><tr><th>Situation</th><th>Tool</th></tr></thead>
+    <tbody>
+      <tr><td>Data is in the page source</td><td><code>requests</code> + <code>BeautifulSoup(text, "lxml")</code> + <code>select</code></td></tr>
+      <tr><td>Source holds an empty container and a script</td><td>Playwright (<code>async_playwright</code> in a notebook), <code>wait_for_selector</code>, <code>content()</code>; or call the JSON endpoint</td></tr>
+      <tr><td>Endpoint returns JSON</td><td><code>requests.get(..., params=...).json()</code> and a page loop</td></tr>
+      <tr><td>Page links to the next page</td><td>loop until <code>select_one("a.next")</code> is <code>None</code></td></tr>
+      <tr><td>Two tables with a shared key</td><td><code>merge(on, how, validate, indicator)</code></td></tr>
+      <tr><td>Column has a number inside a sentence</td><td>regex with groups, then <code>int</code>/<code>float</code></td></tr>
+      <tr><td>Skewed column</td><td>median + IQR, histogram, box plot, skewness</td></tr>
+      <tr><td>Long tail or ordinal data, relationship</td><td>Spearman; Pearson only for linear, tail-free</td></tr>
+      <tr><td>Per-group summary / two-label table</td><td><code>groupby().agg(name=(col, fn))</code> / <code>pivot_table</code> / <code>crosstab</code></td></tr>
+    </tbody>
+  </table>
+
+  <div class="callout key">
+    <strong class="callout-title">Checklist: can you do each of these without notes?</strong>
+    <ul>
+      <li>Say what 200, 301, 404, 429, 500 mean and what <code>raise_for_status()</code> and <code>ok</code> do.</li>
+      <li>Predict the count of a selector on a given snippet; explain <code>select</code> against <code>select_one</code>; <code>[]</code> against <code>None</code>.</li>
+      <li>Write <code>parse_listing</code>'s logic for a required and an optional field; clean <code>"2 990 000 MKD"</code> to <code>2990000</code>.</li>
+      <li>Write both pagination loops and state their stop conditions (and the empty-page guard).</li>
+      <li>Explain why <code>requests</code> sees an empty table and what <code>wait_for_selector</code> fixes.</li>
+      <li>Explain the 181-against-180 mystery, the <code>one_to_one</code> error and the <code>indicator</code> result 180/0/0; predict merge row counts for each <code>how</code>.</li>
+      <li>State what Anscombe's quartet shows and what the shared numbers are (9.0, 3.32, 7.5, 2.03, r = 0.82).</li>
+      <li>Assign nominal, ordinal, discrete, continuous and identifier to columns; name the pandas type for each (<code>category</code>, ordered <code>Categorical</code>, <code>boolean</code>).</li>
+      <li>Read <code>isna().sum()</code>; interpret the three missingness patterns (structural, building-dependent, seller-dependent).</li>
+      <li>Choose centre and spread for a skewed or a symmetric column; read a histogram and box plot; name the 1.5 IQR rule.</li>
+      <li>Explain why a pooled summary of two currencies is wrong and how to fix it (<code>where</code>, a fixed rate, price per m2).</li>
+      <li>Compare Pearson and Spearman and say why Spearman was larger for days listed and views.</li>
+      <li>Write a named aggregation, a pivot table and a normalised crosstab.</li>
+    </ul>
+  </div>
+
+  <h3>Mixed exam-style tasks</h3>
+  <details class="reveal task">
+    <summary>Task 1: A teammate's scraper prints <code>0 listings</code> for a page you can see in the browser. List three things to check, in order.</summary>
+    <ol>
+      <li><code>response.status_code</code> / <code>raise_for_status()</code>: is it really a 200 and not an error page or a block (429)?</li>
+      <li>The raw <code>response.text</code>: is the data in the source at all? If only an empty container and a script are there, the page is rendered by JavaScript: use Playwright (with <code>wait_for_selector</code>) or find the underlying JSON endpoint.</li>
+      <li>The selector: compare the count of <code>article.listing</code> with a looser one (<code>article</code>, <code>.price</code>) to see whether the markup changed, and check for a typo in the class name.</li>
+    </ol>
+  </details>
+  <details class="reveal task">
+    <summary>Task 2: The merged frame has 181 rows instead of 180 and no error was raised. Why, and what is the one-line guard?</summary>
+    <p>A key is repeated on one side (here, the API served listing 3673 twice), and a join without <code>validate</code> multiplies the matches. The guard is <code>validate="one_to_one"</code> in the <code>merge</code> call; the cure is to inspect with <code>duplicated(key, keep=False)</code> and then <code>drop_duplicates()</code> if the rows are identical.</p>
+  </details>
+  <details class="reveal task">
+    <summary>Task 3: For <code>views</code> the mean is 845.6, the median 439.5, the standard deviation 1025.7 and the skewness 2.41. Which summary do you report and why?</summary>
+    <p>Median and IQR (843.2): the column is strongly right-skewed (skewness well above 1, mean far above the median, std larger than the mean), so a few listings with very many views pull the mean and std up. Add a histogram and a box plot; a log scale helps to draw the tail.</p>
+  </details>
+  <details class="reveal task">
+    <summary>Task 4: <code>df.groupby("condition").size()</code> sums to 155. Where are the other 25 listings, and how would you see them?</summary>
+    <p><code>groupby</code> drops rows whose key is missing. The 25 listings with no condition are in no group. Use <code>groupby("condition", dropna=False, observed=True)</code> to keep them as a <code>NaN</code> group, or <code>df["condition"].isna().sum()</code> to count them.</p>
+  </details>
+  <details class="reveal task">
+    <summary>Task 5: Explain in one sentence why the price column could not be summarised before the conversion, and write the line that converts it.</summary>
+    <p>The column mixes EUR and MKD amounts (MKD numbers are about 61.5 times larger), so any pooled mean, median or skew is in no unit. <code>df["price_eur"] = df["price"].where(df["currency"] == "EUR", df["price"] / 61.5)</code>.</p>
+  </details>
+
+  <div class="quiz" data-section="s9"></div>
+</section>
+
+</main>
+<script src="../assets/manifest.js"></script>
+<script src="../assets/app.js"></script>
+<script>
+VNP.onReady(function () {
+const D={names:["Ѓорче Петров", "Аеродром", "Бутел", "Гази Баба", "Карпош", "Кисела Вода", "Центар", "Чаир"],conds:["needs renovation", "good", "renovated", "new build"],rows:[[3,0,1,0,73.0,34,1,72000.0,986.3,1958,3],[7,0,2,0,38.0,397,25,42000.0,1105.26,2021,1],[1,0,0,0,41.4,302,49,55500.0,1340.58,2011,1],[4,0,0,0,75.0,962,82,90500.0,1206.67,1964,3],[4,0,2,0,110.0,270,103,206500.0,1877.27,2008,4],[4,0,-1,0,60.0,1302,113,96000.0,1600.0,1982,2],[3,0,2,0,84.0,1810,97,131500.0,1565.48,2008,3],[3,0,1,0,89.9,603,39,100000.0,1112.35,1992,3],[1,0,1,0,58.2,227,21,92500.0,1589.35,2010,2],[1,0,3,0,79.0,281,116,162000.0,2050.63,2026,3],[6,1,0,0,86.0,797,67,127000.0,1476.74,1956,3],[2,0,1,1,48.2,306,30,48617.89,1008.67,2019,2],[6,1,2,0,68.2,73,30,199000.0,2917.89,1991,2],[4,1,0,0,92.0,133,48,152000.0,1652.17,1969,3],[6,1,-1,0,78.4,284,55,149000.0,1900.51,1992,3],[6,0,1,0,109.0,248,85,200000.0,1834.86,1985,4],[6,0,1,0,42.0,214,50,93500.0,2226.19,1978,1],[6,0,2,0,61.0,223,40,124000.0,2032.79,1970,2],[2,0,1,1,26.0,1280,43,25528.46,981.86,1952,1],[7,0,1,0,55.1,559,52,56500.0,1025.41,1952,2],[3,1,2,0,99.0,1761,94,119500.0,1207.07,1953,4],[5,0,2,0,43.0,2667,119,70500.0,1639.53,1984,1],[1,0,1,0,88.0,1661,61,125500.0,1426.14,1989,3],[2,0,-1,1,50.6,167,5,41626.02,822.65,1971,2],[1,1,1,0,69.0,132,18,107000.0,1550.72,1979,2],[7,0,3,0,35.0,487,97,59000.0,1685.71,2025,1],[0,1,2,0,59.0,158,9,71000.0,1203.39,1974,2],[6,0,0,0,60.0,44,10,106500.0,1775.0,1979,2],[7,1,1,1,42.0,1136,64,48292.68,1149.83,2009,1],[2,1,0,1,81.0,2030,44,64552.85,796.95,1958,3],[1,0,2,0,65.2,501,52,94500.0,1449.39,1990,2],[1,1,0,0,64.0,881,98,74500.0,1164.06,1957,2],[2,0,1,1,106.0,2720,83,94796.75,894.31,2020,4],[1,0,1,0,90.0,232,15,123500.0,1372.22,1986,3],[7,1,2,1,83.0,437,18,114796.75,1383.09,2001,3],[4,0,3,0,45.0,131,59,115500.0,2566.67,2025,2],[1,1,-1,0,48.0,1648,90,58000.0,1208.33,1972,1],[1,1,-1,0,92.0,521,101,182000.0,1978.26,2013,3],[3,0,2,1,39.2,672,80,51056.91,1302.47,1993,1],[3,0,1,1,66.0,4950,88,54634.15,827.79,1950,2],[1,0,1,1,61.0,501,77,97235.77,1594.03,1972,2],[5,0,0,0,37.0,2081,99,48000.0,1297.3,1968,1],[3,0,1,0,55.0,2440,90,61500.0,1118.18,1963,2],[2,0,1,1,44.0,1411,35,45203.25,1027.35,2007,1],[1,1,1,0,104.0,767,42,165000.0,1586.54,2011,4],[3,0,0,1,65.0,18,2,76097.56,1170.73,2012,2],[1,1,1,0,27.0,644,51,31000.0,1148.15,1966,1],[0,0,0,0,83.0,2766,104,69000.0,831.33,1954,3],[2,0,3,1,106.0,1196,89,189268.29,1785.55,2023,4],[5,0,0,0,88.0,719,48,95500.0,1085.23,1971,3],[4,1,2,0,75.0,890,119,115500.0,1540.0,1985,2],[4,0,1,0,99.0,258,56,221000.0,2232.32,2010,4],[3,0,1,1,82.0,307,13,93983.74,1146.14,2013,3],[1,1,0,1,35.6,3065,118,35121.95,986.57,1950,1],[4,1,1,0,43.0,11,7,76000.0,1767.44,1970,1],[4,0,0,1,84.0,214,42,151382.11,1802.17,2015,3],[1,0,-1,0,108.0,281,89,218000.0,2018.52,2007,4],[7,0,2,0,33.0,417,39,30000.0,909.09,1989,1],[1,1,2,0,67.0,361,44,97000.0,1447.76,1950,2],[0,0,0,0,54.0,1117,47,55500.0,1027.78,1975,2],[3,0,0,0,41.0,318,13,39500.0,963.41,1971,1],[2,0,0,0,108.4,4012,103,85500.0,788.75,1970,4],[3,1,2,1,39.7,994,21,54796.75,1380.27,1999,1],[7,0,2,0,61.0,577,44,72500.0,1188.52,1980,2],[2,0,2,1,86.0,73,4,107804.88,1253.55,1966,3],[4,0,1,0,59.0,1048,91,115000.0,1949.15,2006,2],[4,0,2,0,64.8,2880,110,150000.0,2314.81,2015,2],[4,0,0,0,94.0,555,102,138000.0,1468.09,1952,3],[5,0,3,1,63.0,613,97,113008.13,1793.78,2026,2],[1,1,-1,0,85.0,446,39,110500.0,1300.0,1967,3],[3,1,0,1,65.0,460,22,62439.02,960.6,1982,2],[3,0,1,1,88.1,1085,110,108943.09,1236.58,2001,3],[3,0,3,1,37.0,729,105,53983.74,1459.02,2024,1],[4,1,-1,0,92.0,270,55,157500.0,1711.96,1998,3],[7,1,-1,0,83.2,313,9,68000.0,817.31,1963,3],[1,1,2,0,80.3,350,45,140000.0,1743.46,1951,3],[6,0,0,0,42.5,167,26,85000.0,2000.0,1989,1],[4,0,3,0,58.4,364,37,109500.0,1875.0,2023,2],[4,1,-1,0,72.0,160,96,126500.0,1756.94,2015,2],[4,1,1,0,57.0,1166,105,95500.0,1675.44,1964,2],[4,1,1,0,58.1,42,4,112000.0,1927.71,1992,2],[4,0,1,0,54.6,23,7,121500.0,2225.27,2013,2],[4,0,1,1,29.9,157,53,62926.83,2104.58,2019,1],[3,0,2,0,89.9,220,39,137000.0,1523.92,1982,3],[1,0,2,0,90.1,117,50,144500.0,1603.77,2012,3],[0,1,2,0,107.0,136,39,176000.0,1644.86,2014,4],[4,0,1,0,43.0,353,101,78000.0,1813.95,1995,1],[6,1,0,0,101.0,320,30,170000.0,1683.17,1979,4],[4,1,0,0,59.4,882,103,79500.0,1338.38,1980,2],[4,1,-1,0,66.0,598,75,108500.0,1643.94,1974,2],[1,1,1,1,36.3,87,55,63577.24,1751.44,2004,1],[6,1,-1,1,92.0,307,61,206178.86,2241.07,1995,3],[3,1,2,0,65.5,121,25,87500.0,1335.88,1987,2],[1,0,3,0,112.0,784,77,247000.0,2205.36,2025,4],[6,0,1,0,42.0,147,17,71000.0,1690.48,1972,1],[0,0,0,0,47.0,6812,107,38000.0,808.51,1950,2],[2,0,0,1,115.0,424,33,118699.19,1032.17,2000,4],[4,1,-1,0,70.2,338,60,124500.0,1773.5,1997,2],[1,0,-1,0,53.0,465,38,66000.0,1245.28,1955,2],[6,0,1,0,62.0,159,32,125000.0,2016.13,1954,2],[1,0,1,0,40.0,322,83,66000.0,1650.0,2000,1],[0,0,2,0,66.0,1747,93,64500.0,977.27,1960,2],[1,1,0,0,30.0,1043,54,43000.0,1433.33,1952,1],[5,0,1,0,37.0,2433,76,39000.0,1054.05,1952,1],[0,0,0,1,64.3,3664,79,59186.99,920.48,1959,2],[2,1,0,1,77.8,1901,77,54796.75,704.33,1972,3],[2,0,1,1,90.9,295,47,108292.68,1191.34,2008,3],[5,0,2,0,54.0,185,26,73500.0,1361.11,2001,2],[0,0,0,0,60.4,442,19,49000.0,811.26,1964,2],[6,1,-1,0,78.6,122,68,181000.0,2302.8,2024,3],[4,1,2,0,65.0,179,65,146000.0,2246.15,1990,2],[6,0,1,0,69.0,454,79,109000.0,1579.71,1951,2],[1,0,0,0,68.0,991,75,90000.0,1323.53,1995,2],[0,1,0,0,71.0,1609,69,78000.0,1098.59,1968,2],[0,1,0,1,79.0,4357,40,63902.44,808.89,1951,3],[7,0,1,1,47.6,2714,119,42113.82,884.74,1970,1],[3,0,2,1,69.0,272,12,85853.66,1244.26,1957,2],[1,1,-1,1,38.0,43,6,51707.32,1360.72,1998,1],[3,0,2,0,46.7,717,76,71500.0,1531.05,1973,1],[7,0,2,0,82.0,912,52,96500.0,1176.83,1999,3],[6,1,-1,0,37.0,25,4,56500.0,1527.03,1989,1],[5,0,0,0,27.0,194,10,22000.0,814.81,1953,1],[6,1,0,1,94.0,2109,70,177398.37,1887.22,2019,3],[4,1,-1,0,64.0,270,72,140500.0,2195.31,1983,2],[6,0,1,0,67.0,2599,118,141000.0,2104.48,2013,2],[7,1,2,1,75.9,2074,72,72357.72,953.33,1963,3],[5,1,-1,1,71.0,3,1,108455.28,1527.54,1985,2],[0,1,-1,1,94.0,1127,69,108780.49,1157.24,2015,3],[3,0,1,0,35.2,1218,60,36000.0,1022.73,1953,1],[4,1,1,0,103.5,70,18,232500.0,2246.38,2004,4],[7,1,0,0,78.0,2652,64,70000.0,897.44,1960,3],[1,0,2,0,99.0,615,113,212000.0,2141.41,2011,4],[4,0,1,0,87.0,103,38,166000.0,1908.05,1994,3],[4,0,3,0,45.0,234,56,105500.0,2344.44,2023,1],[1,1,1,1,82.0,281,64,124390.24,1516.95,1967,3],[6,0,0,0,54.4,154,41,90000.0,1654.41,1950,2],[1,0,0,0,57.4,994,48,71000.0,1236.93,1973,2],[4,0,1,0,35.8,240,84,78000.0,2178.77,2000,1],[2,0,1,1,65.0,1903,114,86504.07,1330.83,1983,2],[1,0,2,0,53.0,470,105,93000.0,1754.72,2015,2],[1,0,0,0,62.7,257,19,83000.0,1323.76,2007,2],[1,1,-1,1,28.0,85,26,42764.23,1527.29,2009,1],[5,1,0,0,80.0,915,49,91500.0,1143.75,1958,3],[6,0,1,0,41.0,187,90,103500.0,2524.39,2000,1],[6,0,0,0,61.0,149,46,120000.0,1967.21,2007,2],[2,0,1,1,55.0,679,24,63089.43,1147.08,1997,2],[1,0,1,0,78.5,468,62,142000.0,1808.92,1990,3],[5,1,1,1,54.0,153,34,75772.36,1403.19,1977,2],[6,1,-1,0,41.0,301,95,103500.0,2524.39,2019,1],[5,0,0,1,54.0,907,62,53333.33,987.65,1965,2],[2,1,1,0,105.9,2160,70,96500.0,911.24,1974,4],[6,0,0,0,79.0,1998,109,123000.0,1556.96,1960,3],[5,0,1,0,64.0,83,11,81500.0,1273.44,2008,2],[1,0,2,0,101.7,83,8,147000.0,1445.43,1950,4],[3,0,1,1,99.0,915,55,148455.28,1499.55,2019,3],[0,0,0,1,95.0,477,39,78536.59,826.7,1959,3],[4,0,2,0,84.5,76,34,193500.0,2289.94,2001,3],[2,0,1,1,62.0,2618,78,57886.18,933.65,1988,2],[1,0,0,0,60.0,1130,113,88000.0,1466.67,1954,2],[4,0,1,0,62.0,39,13,123500.0,1991.94,1980,2],[4,0,2,0,90.4,245,41,184000.0,2035.4,1961,3],[6,1,1,0,47.0,283,26,88500.0,1882.98,1975,1],[4,1,-1,1,89.3,162,95,237886.18,2663.9,2024,3],[4,1,1,0,91.0,489,120,202500.0,2225.27,2002,3],[6,0,1,0,51.0,267,65,117500.0,2303.92,1953,2],[5,1,3,1,76.6,72,18,152520.33,1991.13,2024,3],[6,0,1,0,60.0,328,112,122000.0,2033.33,2020,2],[7,0,0,0,52.1,2804,105,53000.0,1017.27,1953,2],[4,0,1,0,106.0,3006,113,147000.0,1386.79,1952,4],[0,0,-1,1,99.0,151,28,160000.0,1616.16,2022,3],[5,1,1,1,67.0,1040,101,100650.41,1502.24,1958,2],[6,1,-1,0,51.0,349,55,90000.0,1764.71,2010,2],[5,0,0,1,104.0,375,40,111869.92,1075.67,2017,4],[4,0,1,0,78.0,307,82,139500.0,1788.46,2001,3],[0,0,2,0,66.0,1864,84,76500.0,1159.09,1994,2],[3,1,1,1,67.0,397,30,80650.41,1203.74,2018,2],[4,0,0,0,106.0,537,59,167000.0,1575.47,1998,4],[1,0,0,0,93.0,139,22,125000.0,1344.09,1980,4],[2,0,0,0,63.3,1577,110,69500.0,1097.95,2000,2],[3,0,1,1,108.3,622,22,107317.07,990.92,1951,4]]};
+const ANS={"I":[[10.0,8.04],[8.0,6.95],[13.0,7.58],[9.0,8.81],[11.0,8.33],[14.0,9.96],[6.0,7.24],[4.0,4.26],[12.0,10.84],[7.0,4.82],[5.0,5.68]],"II":[[10.0,9.14],[8.0,8.14],[13.0,8.74],[9.0,8.77],[11.0,9.26],[14.0,8.1],[6.0,6.13],[4.0,3.1],[12.0,9.13],[7.0,7.26],[5.0,4.74]],"III":[[10.0,7.46],[8.0,6.77],[13.0,12.74],[9.0,7.11],[11.0,7.81],[14.0,8.84],[6.0,6.08],[4.0,5.39],[12.0,8.15],[7.0,6.42],[5.0,5.73]],"IV":[[8.0,6.58],[8.0,5.76],[8.0,7.71],[8.0,8.84],[8.0,8.47],[8.0,7.04],[8.0,5.25],[19.0,12.5],[8.0,5.56],[8.0,7.91],[8.0,6.89]]};
+const $ = VNP.$, S = VNP.stats;
+const esc = t => String(t).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+function row(cells, cls, tag) { return '<tr' + (cls ? ' class="' + cls + '"' : '') + '>' + cells.map(c => '<' + (tag||'td') + '>' + esc(c) + '</' + (tag||'td') + '>').join('') + '</tr>'; }
+
+/* ---------- selector playground ---------- */
+(function () {
+  const SNIP = [
+  '<main>','<section class="results">',
+  '<article class="listing" id="listing-2563" data-id="2563">',
+  '<p class="price"><span>Price:</span> 72 000 EUR</p>',
+  '<h2 class="title"><a href="#listing-2563">3-room apartment in Гази Баба</a></h2>',
+  '<p class="summary">A 73 m² apartment on floor 6 of 8, built in 1958.</p>',
+  '<ul class="features"><li class="rooms">3 rooms</li><li class="condition">good</li><li class="elevator">Elevator: yes</li></ul>',
+  '</article>',
+  '<article class="listing" id="listing-5213" data-id="5213">',
+  '<p class="price"><span>Price:</span> 96 000 EUR</p>',
+  '<h2 class="title"><a href="#listing-5213">2-room apartment in Карпош</a></h2>',
+  '<p class="summary">A 60 m² apartment on floor 1 of 4, built in 1982.</p>',
+  '<ul class="features"><li class="rooms">2 rooms</li><li class="elevator">Elevator: no</li></ul>',
+  '</article>',
+  '<article class="listing" id="listing-3498" data-id="3498">',
+  '<p class="price"><span>Price:</span> 2 990 000 MKD</p>',
+  '<h2 class="title"><a href="#listing-3498">2-room apartment in Бутел</a></h2>',
+  '<p class="summary">A 48.2 m² apartment on floor 2 of 8, built in 2019.</p>',
+  '<ul class="features"><li class="rooms">2 rooms</li><li class="condition">good</li><li class="elevator">Elevator: yes</li></ul>',
+  '</article>',
+  '<nav class="pagination"><span class="pager-disabled">Previous</span><a class="next" href="page-2.html">Next</a></nav>',
+  '</section>','<aside class="side"><div class="panel"><h2>What does a square metre cost?</h2></div></aside>','</main>'].join('\n');
+  const doc = new DOMParser().parseFromString('<!doctype html><html><body>' + SNIP + '</body></html>', 'text/html');
+  const root = doc.body.firstElementChild;
+  const presets = ['h2','article.listing','article.listing h2','#listing-2563','ul.features li','.rooms','.condition','.elevator','.balcony','a.next','ul.features > li.rooms','[data-id]','[data-id="5213"]','article:nth-of-type(2)','article:has(.condition)','article:not(:has(.condition))','li.condition, li.elevator','.price'];
+  const host = document.getElementById('w-sel');
+  const ps = host.querySelector('[name=preset]');
+  presets.forEach(p => { const o = document.createElement('option'); o.value = p; o.textContent = p; ps.appendChild(o); });
+  const tree = document.getElementById('w-sel-tree');
+  function describe(e) {
+    let s = '<' + e.tagName.toLowerCase();
+    ['id','class','data-id','href'].forEach(a => { if (e.hasAttribute(a)) s += ' ' + a + '="' + e.getAttribute(a) + '"'; });
+    return s + '>';
+  }
+  function walk(e, depth, hits, out) {
+    let txt = '';
+    const kids = Array.from(e.childNodes).filter(n => n.nodeType === 3 && n.textContent.trim());
+    if (kids.length) txt = ' ' + kids.map(n => n.textContent.trim()).join(' ');
+    out.push('<div class="ln' + (hits.has(e) ? ' hit' : '') + '">' + '  '.repeat(depth) + esc(describe(e) + txt) + '</div>');
+    Array.from(e.children).forEach(c => walk(c, depth + 1, hits, out));
+  }
+  VNP.widget('#w-sel', function (v, el) {
+    const inp = el.querySelector('[name=sel]');
+    if (v.preset) { inp.value = v.preset; v.sel = v.preset; ps.value = ''; }
+    let hits = new Set(), list = [], status = 'ok';
+    const sel = (v.sel || '').trim();
+    if (!sel) status = 'empty';
+    else { try { list = Array.from(doc.querySelectorAll(sel)); hits = new Set(list); if (!list.length) status = 'no match'; } catch (e) { status = 'invalid selector'; } }
+    const out = []; walk(root, 0, hits, out);
+    tree.innerHTML = out.join('');
+    VNP.out(el, { count: list.length, one: list.length ? describe(list[0]) : 'None', status: status });
+    el.querySelectorAll('[data-out=one]').forEach(n => n.textContent = list.length ? describe(list[0]) : 'None');
+  });
+})();
+
+/* ---------- pagination stepper ---------- */
+(function () {
+  const host = document.getElementById('w-page');
+  let st;
+  function fresh() { return { n: 0, recs: 0, log: [], done: false, p: 1, note: 'not started', fail: false }; }
+  st = fresh();
+  function stepOnce(v) {
+    if (st.done) return;
+    if (v.mode === 'link') {
+      st.n++; st.recs += 12;
+      const hasNext = st.n < 15;
+      st.log.push(['page-' + st.n + '.html', 200, 12, st.recs, hasNext ? 'a.next -> page-' + (st.n + 1) + '.html' : 'None']);
+      if (!hasNext) { st.done = true; st.note = 'stopped: no next link'; } else st.note = 'running';
+    } else {
+      const avail = v.short ? 150 : 181, total = v.short ? 200 : 181;
+      const k = Math.max(0, Math.min(50, avail - (st.p - 1) * 50));
+      st.n++; st.recs += k;
+      let stop = '';
+      if (st.recs >= total) stop = 'collected >= total';
+      else if (v.guard && k === 0) stop = 'empty page';
+      st.log.push(['api/listing-stats?page=' + st.p, 200, k, st.recs, stop ? 'break (' + stop + ')' : 'page_number += 1']);
+      if (stop) { st.done = true; st.note = 'stopped: ' + stop; }
+      else if (st.n >= 10) { st.done = true; st.fail = true; st.note = 'never ends (cut at 10)'; }
+      else { st.p++; st.note = 'running'; }
+    }
+  }
+  VNP.widget('#w-page', function (v, el, action) {
+    if (action === 'reset' || action === null || action === 'init') st = fresh();
+    if (action === 'step') stepOnce(v);
+    if (action === 'run') { let g = 0; while (!st.done && g++ < 30) stepOnce(v); }
+    const boxes = document.getElementById('w-page-boxes');
+    const count = v.mode === 'link' ? 15 : Math.max(4, st.n + 1);
+    let h = '';
+    for (let i = 1; i <= Math.min(count, 12); i++) h += '<span class="pgbox' + (i <= st.n ? (st.fail && i > 4 && v.short ? ' bad' : ' done') : (i === st.n + 1 && !st.done ? ' now' : '')) + '">' + i + '</span>';
+    boxes.innerHTML = h;
+    document.getElementById('w-page-log').innerHTML = row(['request', 'status', 'records on page', 'collected', 'next'], '', 'th') + st.log.map((r, i) => row(r, i === st.log.length - 1 ? 'hit' : '')).join('');
+    VNP.out(el, { reqs: st.n, recs: st.recs, state: st.note });
+  });
+})();
+
+/* ---------- static vs rendered ---------- */
+(function () {
+  const names = ['Центар','Карпош','Аеродром','Кисела Вода','Гази Баба','Ѓорче Петров','Чаир','Бутел'];
+  VNP.widget('#w-render', function (v, el) {
+    let t = v.t;
+    if (v.tool === 'wait') t = Math.max(t, 500);
+    const filled = v.tool !== 'requests' && t >= 500;
+    const src = filled
+      ? '<table id=' + '"index"' + '>\n  <tr><th>Municipality</th>...</tr>\n  <tr><td class="municipality">Центар</td>...</tr>\n  ... (8 data rows)\n</table>'
+      : '<p class="loading">Loading the latest figures</p>\n<table id=' + '"index"' + '></table>\n<scr' + 'ipt>... setTimeout(fill, 500) ...<' + '/script>';
+    document.getElementById('w-render-src').textContent = src;
+    document.getElementById('w-render-tab').innerHTML = filled ? names.map((n, i) => row([n, i], 'hit')).join('') : row(['(no rows)'], 'warnrow');
+    VNP.out(el, { rows: filled ? 8 : 0, when: v.tool === 'requests' ? 'no script runs' : String(t) });
+  });
+})();
+
+/* ---------- merge explorer ---------- */
+(function () {
+  VNP.widget('#w-merge', function (v, el) {
+    const L = [[2563, 72000], [4159, 42000], [6002, 55500], [7035, 90500]];
+    const R = [[4159, 397], [6002, 302], [8641, 307]];
+    if (v.dupL) L.push([4159, 42000]);
+    if (v.dupR) R.push([6002, 302]);
+    const dup = a => new Set(a.map(r => r[0])).size < a.length;
+    const dL = dup(L), dR = dup(R);
+    const hl = (a, d) => a.map((r, i) => row(r, d && a.filter(x => x[0] === r[0]).length > 1 ? 'warnrow' : '')).join('');
+    document.getElementById('w-merge-L').innerHTML = row(['listing_id', 'price'], '', 'th') + hl(L, dL);
+    document.getElementById('w-merge-R').innerHTML = row(['listing_id', 'views'], '', 'th') + hl(R, dR);
+    document.getElementById('w-merge-code').textContent = 'listings.merge(stats, on="listing_id", how="' + v.how + '"' + (v.val ? ', validate="' + v.val + '"' : '') + (v.ind ? ', indicator=True' : '') + ')';
+    let err = '';
+    const kind = v.val ? v.val.replace(/_/g, '-') : '';
+    if (v.val === 'one_to_one' && (dL || dR)) err = 'Merge keys are not unique in ' + (dR ? 'right' : 'left') + ' dataset; not a one-to-one merge';
+    if (v.val === 'many_to_one' && dR) err = 'Merge keys are not unique in right dataset; not a many-to-one merge';
+    if (v.val === 'one_to_many' && dL) err = 'Merge keys are not unique in left dataset; not a one-to-many merge';
+    const tb = document.getElementById('w-merge-out');
+    if (err) { tb.innerHTML = row(['MergeError: ' + err], 'warnrow'); VNP.out(el, { rows: '-', verdict: 'MergeError, no result' }); return; }
+    const out = [];
+    const nan = 'NaN';
+    const keep = v.how === 'left' || v.how === 'outer' || v.how === 'inner';
+    if (v.how === 'right') {
+      R.forEach(r => { const m = L.filter(l => l[0] === r[0]); if (m.length) m.forEach(l => out.push([r[0], l[1], r[1], 'both'])); else out.push([r[0], nan, r[1], 'right_only']); });
+    } else {
+      L.forEach(l => { const m = R.filter(r => r[0] === l[0]); if (m.length) m.forEach(r => out.push([l[0], l[1], r[1], 'both'])); else if (v.how !== 'inner') out.push([l[0], l[1], nan, 'left_only']); });
+      if (v.how === 'outer') R.forEach(r => { if (!L.some(l => l[0] === r[0])) out.push([r[0], nan, r[1], 'right_only']); });
+    }
+    const hd = v.ind ? ['listing_id', 'price', 'views', '_merge'] : ['listing_id', 'price', 'views'];
+    tb.innerHTML = row(hd, '', 'th') + out.map(r => row(v.ind ? r : r.slice(0, 3), r[3] === 'both' ? 'hit' : 'nat')).join('');
+    const extra = out.length > (v.how === 'right' ? R.length : L.length) && v.how !== 'outer';
+    VNP.out(el, { rows: out.length, verdict: extra ? 'ok, but more rows than the base side (duplicate key)' : 'ok' });
+  });
+})();
+
+/* ---------- Anscombe ---------- */
+(function () {
+  const plot = VNP.plot(document.querySelector('#w-ans .plot-host'), { w: 560, h: 300, x: [2, 20], y: [2, 14], xlabel: 'x', ylabel: 'y', xticks: 9, yticks: 6 });
+  const odd = { III: p => p[1] > 12, IV: p => p[0] > 15 };
+  VNP.widget('#w-ans', function (v, el) {
+    let pts = ANS[v.ds].slice();
+    if (v.drop && odd[v.ds]) pts = pts.filter(p => !odd[v.ds](p));
+    const x = pts.map(p => p[0]), y = pts.map(p => p[1]);
+    plot.clear();
+    const sx = S.sd(x), sy = S.sd(y);
+    if (v.line && sx > 0) { const f = S.linreg(x, y); plot.line([[3, f.intercept + f.slope * 3], [20, f.intercept + f.slope * 20]], { color: 'var(--c2)', width: 2 }); }
+    plot.dots(pts, { r: 4.5, color: 'var(--c1)' });
+    const r = sx > 0 && sy > 0 ? S.corr(x, y) : NaN;
+    VNP.out(el, { n: pts.length, mx: S.mean(x), my: S.mean(y), sx: sx, sy: sy }, 2);
+    VNP.out(el, { r: isNaN(r) ? 'undefined' : r.toFixed(2) });
+  });
+})();
+
+/* ---------- histogram and box ---------- */
+(function () {
+  const el0 = document.getElementById('w-hist');
+  const p1 = VNP.plot(el0.querySelector('.plot-host'), { w: 600, h: 240, x: [0, 7000], y: [0, 100], xlabel: 'value', ylabel: 'listings', xticks: 7, yticks: 5 });
+  const p2 = VNP.plot(document.getElementById('w-hist-box'), { w: 600, h: 90, x: [0, 7000], y: [0, 1], xticks: 7, yticks: [], grid: false });
+  const cols = { views: D.rows.map(r => r[5]), area: D.rows.map(r => r[4]) };
+  const skew = a => { const n = a.length, m = S.mean(a), s = S.sd(a); return n / ((n - 1) * (n - 2)) * a.reduce((t, x) => t + Math.pow((x - m) / s, 3), 0); };
+  VNP.widget('#w-hist', function (v, el) {
+    const a = cols[v.col] || cols.views;
+    const lo = S.min(a), hi = S.max(a);
+    const h = S.histogram(a, Math.max(1, Math.round(v.bins)), [lo, hi]);
+    const ymax = Math.max.apply(null, h.map(b => b[2])) * 1.1 + 1;
+    const dom = [lo - (hi - lo) * 0.03, hi + (hi - lo) * 0.03];
+    p1.domain({ x: dom, y: [0, ymax] }); p2.domain({ x: dom, y: [0, 1] });
+    p1.clear(); p2.clear();
+    p1.bars(h, { color: 'var(--c1)', gap: 1 });
+    const m = S.mean(a), md = S.median(a);
+    if (v.lines) {
+      p1.vline(m, { color: 'var(--c2)' }); p1.vline(md, { color: 'var(--c3)' });
+      const yTop = p1.opts.y[1], right = m >= md;
+      p1.text(m, yTop, 'mean', { anchor: right ? 'start' : 'end', dx: right ? 5 : -5, dy: 12, color: 'var(--c2)', size: 11.5 });
+      p1.text(md, yTop, 'median', { anchor: right ? 'end' : 'start', dx: right ? -5 : 5, dy: 12, color: 'var(--c3)', size: 11.5 });
+    }
+    const q1 = S.quantile(a, .25), q3 = S.quantile(a, .75), iqr = q3 - q1;
+    const fl = q1 - 1.5 * iqr, fh = q3 + 1.5 * iqr;
+    const inside = a.filter(x => x >= fl && x <= fh), wl = S.min(inside), wh = S.max(inside);
+    const outs = a.filter(x => x < fl || x > fh);
+    p2.seg(wl, .5, q1, .5, { color: 'var(--ink-2)', width: 1.5 }); p2.seg(q3, .5, wh, .5, { color: 'var(--ink-2)', width: 1.5 });
+    p2.seg(wl, .35, wl, .65, { color: 'var(--ink-2)', width: 1.5 }); p2.seg(wh, .35, wh, .65, { color: 'var(--ink-2)', width: 1.5 });
+    p2.rect(q1, .2, q3, .8, { color: 'var(--accent-soft)', opacity: 1, stroke: 'var(--accent)' });
+    p2.seg(md, .2, md, .8, { color: 'var(--accent)', width: 2.5 });
+    p2.dots(outs.map(x => [x, .5]), { r: 3, color: 'var(--c2)' });
+    VNP.out(el, { mean: m, median: md, iqr: iqr, skew: skew(a) }, 2);
+    VNP.out(el, { out: outs.length });
+  });
+})();
+
+/* ---------- groupby / pivot ---------- */
+(function () {
+  const sellers = ['agency', 'private'], curs = ['EUR', 'MKD'];
+  const idx = { eur_per_m2: 8, price_eur: 7, area: 4, views: 5, days_listed: 6 };
+  const keyOf = { municipality: r => D.names[r[0]], seller: r => sellers[r[1]], condition: r => r[2] < 0 ? null : D.conds[r[2]], currency: r => curs[r[3]] };
+  const agg = (a, fn) => {
+    if (fn === 'size') return a.length;
+    if (!a.length) return NaN;
+    if (fn === 'mean') return S.mean(a); if (fn === 'median') return S.median(a);
+    if (fn === 'std') return a.length > 1 ? S.sd(a) : NaN;
+    if (fn === 'min') return S.min(a); return S.max(a);
+  };
+  const f = x => isNaN(x) ? 'NaN' : (Number.isInteger(x) ? String(x) : x.toFixed(1));
+  VNP.widget('#w-grp', function (v, el) {
+    const vi = idx[v.val] || 8, tb = document.getElementById('w-grp-out'), code = document.getElementById('w-grp-code');
+    if (v.mode === 'group') {
+      const g = {}; let dropped = 0;
+      D.rows.forEach(r => { const k = keyOf[v.by](r); if (k === null) { dropped++; return; } (g[k] = g[k] || []).push(r[vi]); });
+      let keys = Object.keys(g);
+      if (v.by === 'condition') keys = D.conds.filter(c => g[c]); else keys.sort();
+      code.textContent = 'df.groupby("' + v.by + '", observed=True).agg(\n    listings=("listing_id", "size"),\n    ' + v.fn + '_' + v.val + '=("' + v.val + '", "' + v.fn + '"),\n)';
+      tb.innerHTML = row([v.by, 'listings', v.fn + '_' + v.val], '', 'th') + keys.map(k => row([k, g[k].length, f(agg(g[k], v.fn))])).join('') +
+        (dropped ? row(['(' + dropped + ' rows with a missing key are not in any group)', '', ''], 'warnrow') : '');
+    } else {
+      const cell = {}, nm = {};
+      D.rows.forEach(r => { if (r[2] < 0) return; const k = D.names[r[0]] + '|' + r[2]; (cell[k] = cell[k] || []).push(r[vi]); });
+      code.textContent = 'df.pivot_table(index="municipality", columns="condition", values="' + v.val + '",\n               aggfunc="' + v.fn + '", observed=True)' + (v.minn > 0 ? '\n# cells built from fewer than ' + v.minn + ' listings are masked' : '');
+      const names = D.names.slice().sort();
+      tb.innerHTML = row(['municipality'].concat(D.conds), '', 'th') + names.map(n => {
+        const cs = D.conds.map((c, i) => { const a = cell[n + '|' + i] || []; if (v.fn === 'size') return a.length < v.minn ? '' : String(a.length); return (!a.length || a.length < v.minn) ? '' : f(agg(a, v.fn)); });
+        return row([n].concat(cs));
+      }).join('');
+    }
+  });
+})();
+
+});
+</script>
+</body>
+</html>

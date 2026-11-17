@@ -1,0 +1,1443 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A3 · Data preparation — I2DS exam prep</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-page="a3">
+<main class="page">
+
+<header class="page-head">
+  <p class="eyebrow">Auditory exercise 3</p>
+  <h1>Data preparation</h1>
+  <p class="lede">A model learns only from the table it is given. This exercise turns the raw Automobile table (205 cars, 25 descriptive columns, a price) into a table ready for modelling: gaps found and explained, outliers understood, labels turned into numbers, scales made comparable, and every step fitted on the training rows only, inside one pipeline.</p>
+</header>
+
+<div class="callout key">
+  <strong class="callout-title">What you must know for the exam</strong>
+  <ul>
+    <li>Find disguised missing values (<code>na_values="?"</code>, sentinels), count them with <code>isna().sum()</code>, and say whether they look MCAR, MAR or MNAR and what each does to a mean.</li>
+    <li>Decide per column: drop the row (response), drop the column (mostly empty), or impute (and flag). Know what listwise deletion cost here: 159 of 205 rows and four whole makes.</li>
+    <li>Split first (<code>train_test_split</code>), then fit every imputer, encoder, scaler and capping bound on the training rows only: <code>fit_transform</code> on train, <code>transform</code> on test.</li>
+    <li>Choose the right tool: <code>SimpleImputer</code> strategy, <code>KNNImputer</code>, <code>IterativeImputer</code>, <code>add_indicator</code>, <code>interpolate</code>, IQR fences vs z-scores, <code>OrdinalEncoder(categories=...)</code> vs <code>OneHotEncoder</code>, three scalers, <code>PowerTransformer</code>.</li>
+    <li>Build <code>ColumnTransformer</code> + <code>make_pipeline</code>, read the fitted steps back, and recognise every form of leakage together with the measured size of its effect.</li>
+  </ul>
+</div>
+
+<section id="s1">
+  <h2>The table and its disguised gaps</h2>
+  <p>Before a model sees a table, it has to be <em>prepared</em>. A model is a function of its inputs only: whatever mistakes the table contains (gaps, words instead of numbers, columns in pounds next to columns in inches, a few giant values) become mistakes of the model. Preparation has four jobs and one rule <a class="sref" data-p="1-3"></a>.</p>
+
+  <div class="grid4">
+    <div class="card"><h4>1. Gaps</h4><p>Missing values are found, explained and then dropped or filled.</p></div>
+    <div class="card"><h4>2. Outliers</h4><p>Extreme values are understood: errors are fixed, real values kept, capped or transformed.</p></div>
+    <div class="card"><h4>3. Labels</h4><p>Categories become numbers in a way that respects whether they have an order.</p></div>
+    <div class="card"><h4>4. Scales</h4><p>Columns are brought to comparable units for distances and penalties.</p></div>
+  </div>
+  <div class="callout key"><strong class="callout-title">The one rule</strong><p>Every step learns something from the data (a median, a category list, a mean and an SD, a capping bound). It must learn it from the <strong>training rows only</strong>. The test rows stand in for cars the preparation has never seen.</p></div>
+
+  <h3>Setup and the worked example</h3>
+  <p>The worked example is <code>data/automobile.csv</code>: 205 cars imported into the United States in 1985, 25 columns describing each car and its list price in dollars (the <em>response</em>). The table is small and messy: it marks missing values with <code>?</code>, mixes numbers, words and labels, and contains a few very large, expensive cars <a class="sref" data-p="3"></a>. A second file, <code>bike-hours.csv</code> (hourly rentals from exercise 2), returns in the interpolation section.</p>
+
+  <pre class="code" data-title="Imports and seeds (notebook cell 2)"><code>from pathlib import Path
+import numpy as np
+import pandas as pd
+from scipy import stats
+from sklearn.base import BaseEstimator, TransformerMixin, clone
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import IsolationForest
+from sklearn.experimental import enable_iterative_imputer  # noqa: F401
+from sklearn.impute import IterativeImputer, KNNImputer, MissingIndicator, SimpleImputer
+from sklearn.model_selection import train_test_split
+from sklearn.neighbors import LocalOutlierFactor
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import (MinMaxScaler, OneHotEncoder, OrdinalEncoder,
+                                   PowerTransformer, RobustScaler, StandardScaler)
+
+DATA = Path("data")
+SEED = 2026
+rng = np.random.default_rng(SEED)</code></pre>
+  <table class="tbl compact">
+    <thead><tr><th>Line</th><th>What it does and why</th></tr></thead>
+    <tbody>
+      <tr><td><code>enable_iterative_imputer</code></td><td>Looks unused, but <code>IterativeImputer</code> is marked <em>experimental</em> in scikit-learn; importing this module is the switch that unlocks it. Without it, <code>from sklearn.impute import IterativeImputer</code> raises an error. <code># noqa: F401</code> only silences the linter. <a class="sref" data-p="2"></a></td></tr>
+      <tr><td><code>SEED = 2026</code></td><td>One seed is reused for the split, the iterative imputer, the isolation forest and the hidden-value masks, so every run gives the same numbers.</td></tr>
+      <tr><td><code>rng = np.random.default_rng(SEED)</code></td><td>NumPy generator for the missingness simulation (<code>rng.random(n) &lt; 0.3</code> is True with probability 0.3).</td></tr>
+      <tr><td><code>TransformerMixin, BaseEstimator</code></td><td>Base classes of the hand-written <code>FrequencyEncoder</code> later: they give <code>fit_transform</code>, <code>get_params</code>, <code>set_output</code> and make the class cloneable.</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Reading the file: the <code>?</code> problem</h3>
+  <p>The file writes a missing value as a question mark. A question mark is not a number, so a column that holds even one <code>?</code> is read as <strong>text</strong> and every number in it becomes a string.</p>
+  <pre class="code" data-title="Without and with na_values"><code>raw = pd.read_csv(DATA / "automobile.csv")                    # no na_values
+print(raw[["horsepower", "price", "bore"]].dtypes)
+print((raw == "?").sum().loc[lambda s: s &gt; 0])
+raw["price"].astype(float)                                   # ValueError
+
+cars = pd.read_csv(DATA / "automobile.csv", na_values="?")
+print(cars[["horsepower", "price"]].dtypes)
+cars.shape</code></pre>
+  <pre class="output">horsepower    str
+price         str
+bore          str
+dtype: object
+normalized-losses    41
+num-of-doors          2
+bore                  4
+stroke                4
+horsepower            2
+peak-rpm              2
+price                 4
+dtype: int64
+ValueError: could not convert string to float: '?'
+
+horsepower    float64
+price         float64
+dtype: object
+(205, 26)</code></pre>
+  <p>(In pandas 3 the text dtype prints as <code>str</code>; older versions print <code>object</code>. The lesson is the same: a numeric column that is not numeric.) With <code>na_values="?"</code> pandas converts every <code>?</code> to <code>NaN</code> while parsing, and the columns become <code>float64</code>. <code>NaN</code> is a float, which is also why an integer column with a gap becomes float.</p>
+
+  <div class="callout warn"><strong class="callout-title">Disguised missing values</strong>
+    <p>A missing value is often not written as <code>NaN</code>. Typical disguises: <code>"?"</code>, <code>"N/A"</code>, <code>"unknown"</code>, an empty string, or a <strong>sentinel number</strong> such as <code>-999</code>, <code>9999</code> or <code>0</code> in a column where zero is impossible (a blood pressure of 0). <code>isna().sum()</code> reports zero gaps for all of them, and a mean of a column with <code>-999</code> in it is silently wrong. How to find them: (1) a numeric column read as text (<code>dtypes</code>); (2) <code>value_counts()</code> or <code>describe()</code> showing an impossible minimum or maximum, or one value repeated suspiciously often; (3) reading the data dictionary. Fix: <code>pd.read_csv(..., na_values=["?", "N/A", -999])</code>, or <code>df.replace(-999, np.nan)</code> after loading.</p></div>
+
+  <h3>What the table holds</h3>
+  <p>Each row is one model of car; the response is <code>price</code>. The 26 columns are of four kinds, and the kind decides the treatment <a class="sref" data-p="5"></a>:</p>
+  <table class="tbl">
+    <thead><tr><th>Kind</th><th>Examples</th><th>Treatment later</th></tr></thead>
+    <tbody>
+      <tr><td>Numerical measurements</td><td><code>curb-weight</code> (pounds), <code>engine-size</code> (cubic inches), <code>horsepower</code></td><td>impute, then standardize</td></tr>
+      <tr><td>Counts written as words (ordered)</td><td><code>num-of-doors</code>, <code>num-of-cylinders</code></td><td>most-frequent fill, ordinal encoding in the true order</td></tr>
+      <tr><td>Labels without order (nominal)</td><td><code>body-style</code>, <code>fuel-type</code>, <code>drive-wheels</code></td><td>one-hot encoding</td></tr>
+      <tr><td>A label with many values</td><td><code>make</code>: 22 values, several with 1 or 2 cars</td><td>frequency encoding</td></tr>
+    </tbody>
+  </table>
+  <p><code>symboling</code> is an insurance risk rating from -3 (safe) to 3 (risky); <code>normalized-losses</code> is the average insurance loss payment per insured vehicle year. The misspellings <code>alfa-romero</code> and <code>peugot</code> are kept as the data spell them.</p>
+
+  <h3>First look: <code>describe()</code> already shows gaps and skew</h3>
+  <pre class="code"><code>cars.describe().T.round(1)      # excerpt of the notebook output</code></pre>
+  <pre class="output">                   count     mean     std     min     25%      50%      75%      max
+normalized-losses  164.0    122.0    35.4    65.0    94.0    115.0    150.0    256.0
+curb-weight        205.0   2555.6   520.7  1488.0  2145.0   2414.0   2935.0   4066.0
+engine-size        205.0    126.9    41.6    61.0    97.0    120.0    141.0    326.0
+compression-ratio  205.0     10.1     4.0     7.0     8.6      9.0      9.4     23.0
+horsepower         203.0    104.3    39.7    48.0    70.0     95.0    116.0    288.0
+price              201.0  13207.1  7947.1  5118.0  7775.0  10295.0  16500.0  45400.0</pre>
+  <ul>
+    <li><strong>count</strong> below 205 means gaps: <code>normalized-losses</code> has 164 (so 41 missing), <code>horsepower</code> 203, <code>price</code> 201.</li>
+    <li><strong>mean vs median</strong> hints at skew: price has mean 13 207 &gt; median 10 295, a few expensive cars pull the mean up (right skew).</li>
+    <li><strong>mean vs 75% vs std vs max</strong> hints at a small group of huge values: <code>compression-ratio</code> has Q3 = 9.4 but max 23 and std 4.0. Remember this; it becomes the diesel story in the outlier section.</li>
+  </ul>
+
+  <details class="reveal">
+    <summary>Check: a column <code>age</code> has min 0 and 11 rows with 0 in a survey of adults. What do you do?</summary>
+    <p>Treat 0 as a disguised missing value (a sentinel): replace it by <code>NaN</code> (<code>na_values=[0]</code> or <code>replace</code>), then handle it like any gap. Leaving it makes the mean age too low and imputation impossible, because <code>isna()</code> does not see it.</p>
+  </details>
+
+  <div class="quiz" data-section="s1"></div>
+</section>
+
+<section id="s2">
+  <h2>Where the gaps are and why: MCAR, MAR, MNAR</h2>
+  <p>Gaps are counted per column and also looked at row by row, because the <em>pattern</em> of the gaps says more than their number <a class="sref" data-p="6"></a>.</p>
+  <pre class="code" data-title="Counting gaps"><code>missing = cars.isna().sum()
+missing[missing &gt; 0]                      # only columns that have a gap
+cars.isna().mean()["normalized-losses"]   # share instead of count</code></pre>
+  <pre class="output">normalized-losses    41
+num-of-doors          2
+bore                  4
+stroke                4
+horsepower            2
+peak-rpm              2
+price                 4
+dtype: int64
+0.2</pre>
+  <p><code>cars.isna()</code> is a True/False table of the same shape; <code>.sum()</code> counts True as 1 per column; <code>missing[missing &gt; 0]</code> is boolean indexing that keeps only columns with at least one gap. In total there are 59 gaps in seven columns. <code>.mean()</code> instead of <code>.sum()</code> gives the share (0.2 = 20 % of the losses are missing).</p>
+
+  <h3>Three kinds of gap, three decisions</h3>
+  <div class="grid3">
+    <div class="card"><h4><code>price</code>: the response</h4><p>Four cars lack it. A car without a price can neither train nor test a model of the price.</p></div>
+    <div class="card"><h4><code>bore</code>, <code>stroke</code>: structural</h4><p>Missing for the <em>same</em> four cars: Mazdas with a rotary (<code>rotor</code>) engine. A rotor has no cylinders, so the value does not exist; it was not "forgotten".</p></div>
+    <div class="card"><h4><code>normalized-losses</code>: clustered</h4><p>41 gaps (20 %), and the share depends on the make. It is the interesting case for the mechanisms.</p></div>
+  </div>
+  <pre class="code" data-title="The rotary engines"><code>cars.loc[cars["bore"].isna(), ["make", "engine-type", "num-of-cylinders", "bore", "stroke"]]</code></pre>
+  <pre class="output">     make engine-type num-of-cylinders  bore  stroke
+55  mazda       rotor              two   NaN     NaN
+56  mazda       rotor              two   NaN     NaN
+57  mazda       rotor              two   NaN     NaN
+58  mazda       rotor              two   NaN     NaN</pre>
+  <pre class="code" data-title="Does the gap depend on another column?"><code>by_make = cars["normalized-losses"].isna().groupby(cars["make"]).mean().sort_values()
+by_make.round(2)</code></pre>
+  <pre class="output">chevrolet        0.00     dodge            0.00     honda            0.00
+nissan           0.00     subaru           0.00     volvo            0.00
+saab             0.00     toyota           0.03     mazda            0.12
+plymouth         0.14     mitsubishi       0.23     volkswagen       0.33
+peugot           0.36     mercedes-benz    0.38     audi             0.43
+bmw              0.50     jaguar           0.67     porsche          0.80
+alfa-romero      1.00     isuzu            1.00     mercury          1.00
+renault          1.00</pre>
+  <p>The trick <code>isna().groupby(other).mean()</code> works because the mean of True/False values is the share of True: it is the standard way to test whether missingness depends on another observed column. Here every car of four makes (<code>alfa-romero</code>, <code>isuzu</code>, <code>mercury</code>, <code>renault</code>) lacks the losses and seven makes lack none <a class="sref" data-p="9"></a>.</p>
+
+  <h3>The three mechanisms</h3>
+  <table class="tbl">
+    <thead><tr><th>Mechanism</th><th>The chance of a gap depends on</th><th>Consequence <a class="sref" data-p="7"></a></th></tr></thead>
+    <tbody>
+      <tr><th>MCAR, missing completely at random</th><td>nothing</td><td>The observed values are a fair sample; deletion or any imputation is unbiased on average (it only costs information).</td></tr>
+      <tr><th>MAR, missing at random</th><td>other <em>observed</em> columns (here the make)</td><td>A model that uses those columns can fill the gap; plain deletion biases the sample.</td></tr>
+      <tr><th>MNAR, missing not at random</th><td>the <em>missing value itself</em></td><td>No observed column fully explains the gap; every imputation is biased. Flag it and state the limitation.</td></tr>
+    </tbody>
+  </table>
+  <div class="grid3">
+    <div class="card"><h4>MCAR example</h4><p>A lab technician drops a random test tube. Which samples are lost has nothing to do with anything.</p></div>
+    <div class="card"><h4>MAR example</h4><p>Older respondents skip the income question more often. If age is recorded, then within an age group the gaps are random.</p></div>
+    <div class="card"><h4>MNAR example</h4><p>People with very high incomes refuse to state their income. The gap depends on the very value that is missing.</p></div>
+  </div>
+  <div class="callout exam"><strong class="callout-title">The table can rule out MCAR, never prove MAR</strong>
+    <p>If the gap rate differs between groups of an observed column (the make), the gaps depend on something, so they are <strong>not MCAR</strong>. But separating MAR from MNAR would require the hidden values themselves, which by definition you do not have. MAR is an <em>assumption</em> justified by how the data were collected. "MAR" does not mean random in the everyday sense: it means random <em>once you condition on the observed columns</em>. For <code>normalized-losses</code> the notebook concludes: not MCAR; whether it also depends on the losses themselves cannot be checked.</p></div>
+
+  <h3>What each mechanism does to a mean: the simulation</h3>
+  <p>The horsepower of the 203 complete cars is hidden in three ways, 30 % each time. Under MCAR 54 cars are hidden by chance; under MAR the 60 cars with the biggest engines (an observed column) go missing; under MNAR the 60 cars with the highest horsepower go missing <a class="sref" data-p="8"></a>.</p>
+  <pre class="code" data-title="Three ways to hide 30 %"><code>complete = cars.dropna(subset=["horsepower"])
+hp, size = complete["horsepower"].to_numpy(), complete["engine-size"].to_numpy()
+hidden = {
+    "MCAR": rng.random(len(hp)) &lt; 0.3,                       # a coin per row
+    "MAR, by engine size": size &gt; np.quantile(size, 0.7),    # top 30 % of an OBSERVED column
+    "MNAR, by horsepower": hp &gt; np.quantile(hp, 0.7),        # top 30 % of the VALUE ITSELF
+}
+pd.Series({name: hp[~mask].mean() for name, mask in hidden.items()} | {"all values": hp.mean()}).round(1)</code></pre>
+  <pre class="output">MCAR                   104.9
+MAR, by engine size     86.6
+MNAR, by horsepower     83.6
+all values             104.3
+dtype: float64</pre>
+  <p><code>mask</code> is True for hidden cars, so <code>~mask</code> (not mask) selects the <em>observed</em> ones, and <code>hp[~mask].mean()</code> is the mean an analyst who ignores the gaps would report. The dictionary merge <code>d1 | d2</code> needs Python 3.9 or newer.</p>
+  <p><strong>Interpretation.</strong> Under MCAR the observed mean (104.9) stays close to the true 104.3. Under MAR and MNAR the powerful cars go missing and the observed mean falls to 86.6 and 83.6. The difference between the last two: under MAR the observed engine size predicts the hidden horsepower (a regression of horsepower on engine size, fitted on the observed cars, can still extend to the big engines), under MNAR nothing observed does. The spread suffers too: the observed standard deviation is 40.8 (MCAR), 23.3 (MAR) and 17.2 (MNAR) against 39.6 for all cars: whole top ends of the distribution vanish.</p>
+
+  <div class="widget" id="w-mech">
+    <div class="widget-title">Missingness simulator: true mean, observed mean, and what mean imputation does</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Mechanism <select name="mech"><option value="mcar">MCAR (a coin per row)</option><option value="mar">MAR (big engines go missing)</option><option value="mnar">MNAR (high horsepower goes missing)</option></select></label>
+        <label>Share hidden <input type="range" name="frac" min="5" max="60" step="5" value="30"> <output data-for="frac"></output> %</label>
+        <label><input type="checkbox" name="fill"> fill the gaps with the observed mean</label>
+        <button class="btn small" type="button" data-action="resample">New random cars</button>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="tmean"></b><span>true mean of y</span></div>
+        <div class="stat"><b data-out="omean"></b><span>mean of observed values</span></div>
+        <div class="stat"><b data-out="bias"></b><span>bias (observed - true)</span></div>
+        <div class="stat"><b data-out="tsd"></b><span>true SD</span></div>
+        <div class="stat"><b data-out="osd"></b><span>SD after ignoring or filling</span></div>
+      </div>
+      <p class="note">Dots are observed cars, crosses are hidden ones (x = engine size, y = horsepower-like value). Compare the bias for the three mechanisms at the same share, then tick the fill box: the hidden cars collapse onto one horizontal line and the SD shrinks under every mechanism, while the mean stays wrong under MAR and MNAR.</p>
+    </div>
+  </div>
+
+  <div class="callout warn"><strong class="callout-title">Consequences you must be able to state</strong>
+    <ul>
+      <li>Under <strong>MCAR</strong> the mean of the observed values is unbiased; deletion only wastes rows (a larger standard error).</li>
+      <li>Under <strong>MAR</strong> the observed mean is biased, but the bias can be removed by using the columns that explain the gap (model-based imputation, weighting).</li>
+      <li>Under <strong>MNAR</strong> nothing in the table fully repairs the bias; add a missingness flag and say so.</li>
+      <li><strong>Any</strong> single-value fill (mean, median) shrinks the variance of the column, even under MCAR.</li>
+    </ul></div>
+
+  <details class="reveal">
+    <summary>Why does <code>isna().groupby(cars["make"]).mean()</code> show that the losses are not MCAR?</summary>
+    <p>Under MCAR the chance of a gap is the same for every make, so the shares would all be near 0.20 (apart from sampling noise on small makes). The observed shares run from 0.00 for seven makes to 1.00 for four makes: the gap depends on the make, an observed column.</p>
+  </details>
+
+  <div class="quiz" data-section="s2"></div>
+</section>
+
+<section id="s3">
+  <h2>Deletion or imputation, and why the split comes first</h2>
+  <p>Deleting is the simplest way to remove a gap, and the counts show its cost. <code>dropna()</code> drops every <em>row</em> that has any gap (<strong>listwise deletion</strong>, also called complete-case analysis); <code>dropna(axis=1)</code> drops every <em>column</em> that has one <a class="sref" data-p="10"></a>.</p>
+  <pre class="code" data-title="What deletion costs"><code>complete_rows = cars.dropna()
+complete_columns = cars.dropna(axis=1)
+lost_makes = sorted(set(cars["make"]) - set(complete_rows["make"]))
+len(complete_rows), lost_makes, list(cars.columns.difference(complete_columns.columns))</code></pre>
+  <pre class="output">(159,
+ ['alfa-romero', 'isuzu', 'mercury', 'renault'],
+ ['bore', 'horsepower', 'normalized-losses', 'num-of-doors', 'peak-rpm', 'price', 'stroke'])</pre>
+  <table class="tbl">
+    <thead><tr><th>Option</th><th>Result here</th><th>What it costs</th></tr></thead>
+    <tbody>
+      <tr><td><code>cars.dropna()</code> (rows)</td><td>159 of 205 cars kept</td><td class="bad">46 cars lost (22 %), and <strong>four whole makes disappear</strong> because their losses are always missing: the remaining cars are no longer a fair sample of the makes.</td></tr>
+      <tr><td><code>cars.dropna(axis=1)</code> (columns)</td><td>19 of 26 columns kept (<code>complete_columns.shape[1]</code>)</td><td class="bad">Seven columns lost, <code>price</code>, the response, among them.</td></tr>
+      <tr><td><code>cars.dropna(subset=["price"])</code></td><td>201 cars</td><td class="good">Only the 4 rows without the response go.</td></tr>
+    </tbody>
+  </table>
+  <p>Neither blanket deletion is acceptable, so <strong>each column is decided on its own</strong>:</p>
+  <ul>
+    <li>a row without the response is dropped, because a car without a price can neither train nor test a model of the price (an imputed price is a guess: training on it teaches the model your guess, testing on it measures how well the model reproduces your guess);</li>
+    <li>every other gap is filled, and the fill is learned from the training rows.</li>
+  </ul>
+  <pre class="code"><code>cars = cars.dropna(subset=["price"]).reset_index(drop=True)
+len(cars)</code></pre>
+  <pre class="output">201</pre>
+  <p><code>subset=[...]</code> restricts the check to named columns. <code>reset_index(drop=True)</code> renumbers the rows 0..200; <code>drop=True</code> throws the old index away instead of keeping it as a column.</p>
+
+  <h3>Deletion in pandas and when each is right</h3>
+  <table class="tbl compact">
+    <thead><tr><th>Call</th><th>Right choice when</th></tr></thead>
+    <tbody>
+      <tr><td><code>df.dropna(subset=[...])</code></td><td>Drop rows with a gap in named columns, such as the response <a class="sref" data-p="38"></a>.</td></tr>
+      <tr><td><code>df.dropna(thresh=n)</code></td><td>Keep rows with at least <em>n</em> values present.</td></tr>
+      <tr><td><code>df.dropna(axis=1)</code></td><td>The column is mostly empty and its absence carries nothing.</td></tr>
+      <tr><td><code>df.dropna()</code></td><td>The gaps are few and MCAR.</td></tr>
+    </tbody>
+  </table>
+  <table class="tbl compact">
+    <thead><tr><th>Situation</th><th>Decision <a class="sref" data-p="39"></a></th></tr></thead>
+    <tbody>
+      <tr><td>The response is missing</td><td>Drop the row.</td></tr>
+      <tr><td>A value does not exist (bore of a rotary engine)</td><td>Fill a constant or typical value <em>and add a flag</em>.</td></tr>
+      <tr><td>A column is mostly empty</td><td>Drop the column, unless the absence is informative.</td></tr>
+      <tr><td>Dropping rows would remove whole groups</td><td>Impute, because the rows that remain are no longer a fair sample.</td></tr>
+    </tbody>
+  </table>
+  <div class="callout exam"><strong class="callout-title">Exam trap</strong><p>"Deletion is always safe because it adds no invented values." False: it is unbiased only for few, MCAR gaps. With MAR or MNAR it biases the sample, and with clustered gaps it can remove entire groups (four makes here).</p></div>
+
+  <h3>The split comes first</h3>
+  <p>Every later step learns a statistic from the data, so the test rows are set aside before any of them runs <a class="sref" data-p="11"></a>.</p>
+  <pre class="code" data-title="train_test_split"><code>X, y = cars.drop(columns="price"), cars["price"]
+X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.25, random_state=SEED)
+len(X_train), len(X_test)</code></pre>
+  <pre class="output">(150, 51)</pre>
+  <table class="tbl compact">
+    <thead><tr><th>Part</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td><code>X, y = cars.drop(columns="price"), cars["price"]</code></td><td>Split features (25 columns) from the response. <code>drop(columns=...)</code> returns a copy without that column.</td></tr>
+      <tr><td>four return values</td><td>Always in the order <code>X_train, X_test, y_train, y_test</code> (the arrays you pass, each split in two).</td></tr>
+      <tr><td><code>test_size=0.25</code></td><td>Fraction of rows held out (or an integer count). 201 &times; 0.25 = 50.25, which scikit-learn rounds <em>up</em> to 51 test rows, leaving 150 for training. <code>train_size</code> is the complementary argument.</td></tr>
+      <tr><td><code>random_state=SEED</code></td><td>Fixes the shuffle, so the split is identical on every run (reproducibility). Without it every run holds out different cars.</td></tr>
+      <tr><td><code>shuffle=False</code></td><td>Keeps the row order: required for time-ordered data, where the test set must be the <em>latest</em> period (you cannot train on the future).</td></tr>
+      <tr><td><code>stratify=labels</code></td><td>Keeps the class proportions equal in both parts: for a classification target with a rare class. (Not used in the notebook, because price is numeric.) With 100 rows, 10 % positives and <code>test_size=0.3, stratify=y</code> the 30 test rows hold exactly 3 positives.</td></tr>
+    </tbody>
+  </table>
+  <p>From here on every decision is made on <code>X_train</code> and <code>y_train</code>. The test rows are only <em>transformed</em> with what the training rows taught <a class="sref" data-p="52"></a>.</p>
+  <div class="callout def"><strong class="callout-title">Why the split must come before preparation</strong>
+    <p>The test set simulates future, unseen data. When the model is deployed, new cars were not part of computing the median, the scale or the category list. If test rows influence those statistics, the test score is optimistic: it no longer reflects real performance. That is <strong>data leakage</strong> (section 9 measures it).</p></div>
+  <details class="reveal">
+    <summary>Why is it fine to drop the rows without a price <em>before</em> the split?</summary>
+    <p>The rule "drop a row if its price is missing" looks at each row on its own. It computes no statistic across rows (no mean, no scale, no category list), so the test rows teach the preparation nothing. A leak needs information flowing <em>between</em> rows.</p>
+  </details>
+  <details class="reveal">
+    <summary>Why is <code>dropna()</code> on the whole table before the split a bad idea even apart from leakage?</summary>
+    <p>It silently removes 46 cars and four whole makes, so the sample no longer represents the cars the model will be used on, and every later statistic is learned from a biased sample.</p>
+  </details>
+
+  <div class="quiz" data-section="s3"></div>
+</section>
+
+<section id="s4">
+  <h2>Imputation: simple, nearest-neighbour, iterative, with flags</h2>
+  <h3>SimpleImputer: one value per column, learned on the training rows</h3>
+  <p><code>SimpleImputer</code> learns <strong>one number per column</strong> in <code>fit</code> (the mean, the median, the most frequent value, or a constant) and writes it into every gap of that column in <code>transform</code>: in the training rows and in the test rows alike <a class="sref" data-p="12"></a>.</p>
+  <pre class="code" data-title="Median imputer fitted on the training rows"><code>numeric = ["symboling", "normalized-losses", "wheel-base", "length", "width", "height", "curb-weight",
+           "engine-size", "bore", "stroke", "compression-ratio", "horsepower", "peak-rpm", "city-mpg",
+           "highway-mpg"]
+median = SimpleImputer(strategy="median").fit(X_train[numeric])
+pd.Series(median.statistics_, index=numeric).round(2)</code></pre>
+  <pre class="output">symboling               1.00
+normalized-losses     113.00
+wheel-base             96.90
+length                172.80
+width                  65.40
+height                 54.10
+curb-weight          2404.00
+engine-size           110.00
+bore                    3.31
+stroke                  3.29
+compression-ratio       9.00
+horsepower             95.00
+peak-rpm             5000.00
+city-mpg               25.00
+highway-mpg            30.00
+dtype: float64
+</pre>
+  <table class="tbl compact">
+    <thead><tr><th>Piece</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td><code>.fit(X_train[numeric])</code></td><td>Learns 15 medians from <em>training rows only</em>. Nothing is changed yet.</td></tr>
+      <tr><td><code>median.statistics_</code></td><td>The learned values. A trailing underscore marks an attribute created by <code>fit</code>. Ignores NaN while computing.</td></tr>
+      <tr><td><code>median.transform(X_test[numeric])</code></td><td>Fills the test gaps with the <em>training</em> medians (e.g. every missing horsepower becomes 95).</td></tr>
+    </tbody>
+  </table>
+  <table class="tbl compact">
+    <thead><tr><th>Strategy <a class="sref" data-p="40"></a></th><th>Right choice when</th></tr></thead>
+    <tbody>
+      <tr><td><code>"median"</code></td><td>Numerical column that is skewed or has outliers (the median is robust).</td></tr>
+      <tr><td><code>"mean"</code></td><td>Roughly symmetric numerical column.</td></tr>
+      <tr><td><code>"most_frequent"</code></td><td>Categorical column, or a count with few values (works on strings; used for <code>num-of-doors</code>).</td></tr>
+      <tr><td><code>"constant", fill_value=...</code></td><td>The gap has a meaning: 0 for an absent quantity, <code>"none"</code> for an absent label.</td></tr>
+    </tbody>
+  </table>
+  <div class="callout example"><strong class="callout-title">Worked example: mean or median?</strong>
+    <p>A skewed column in the training rows: 1, 2, 3, 4, 100 and one gap. The mean imputer learns 22.0 (the 100 drags it), the median imputer learns 3.0. Filling the gap with 22 puts a value larger than 80 % of the data where there is no evidence for it; 3 sits in the bulk.</p></div>
+  <div class="callout warn"><strong class="callout-title">What a single-value fill does to the data</strong>
+    <p>Every gap of a column gets the <em>same</em> number. Two consequences: (1) the <strong>variance shrinks</strong>, because a spike of identical values appears at the centre; (2) <strong>relationships with other columns are ignored</strong>, so correlations are weakened toward zero: a 300 hp Jaguar and a 60 hp Honda would both get 95. In the notebook's training rows, with 22 of 150 horsepower values hidden and mean-filled, the SD of horsepower drops from 34.9 to 31.8 and the correlation with engine size from 0.79 to 0.63. If a fraction \( m \) of 100 values is replaced by the observed mean, the sum of squared deviations stays the same but the denominator grows: with 20 of 100 filled, \( s^2 \) falls by the factor \( 79/99 \), so the SD falls by \( \sqrt{79/99} = 0.893 \) (a 10.7 % shrink).</p></div>
+
+  <h3>KNNImputer and IterativeImputer: use the other columns</h3>
+  <ul>
+    <li><strong><code>KNNImputer(n_neighbors=5)</code></strong>: for a row with a gap in column <em>c</em>, find the <em>k</em> nearest rows (distance computed on the columns present in both rows, <code>nan_euclidean</code>) that have <em>c</em> observed, and average their value of <em>c</em>. Because it uses distances, the columns must be on comparable scales, otherwise <code>curb-weight</code> (thousands) swamps <code>bore</code> (about 3).</li>
+    <li><strong><code>IterativeImputer(max_iter=, random_state=)</code></strong> (MICE style, experimental): start by filling every gap with the mean; then, column by column, fit a regression (default <code>BayesianRidge</code>) that predicts the column from all others on rows where it is observed, and replace its gaps by the predictions; repeat the round up to <code>max_iter</code> times or until the fills stop changing. It suits gaps that are missing at random.</li>
+  </ul>
+  <p>To compare imputers fairly the notebook uses <strong>hide and recover</strong>: you cannot measure the error on real gaps (the truth is unknown), so you create artificial gaps where you know the truth. A fifth of the known horsepower values of the training rows are hidden, imputed, and compared with the truth by the mean absolute difference <a class="sref" data-p="13-14"></a>.</p>
+  <pre class="code" data-title="Hide 20 % of horsepower and recover it"><code>known = X_train[numeric].dropna(subset=["horsepower"])
+mask = np.random.default_rng(SEED).random(len(known)) &lt; 0.2     # True = hide (22 of 150)
+masked = known.copy()
+masked.loc[mask, "horsepower"] = np.nan
+column = numeric.index("horsepower")
+truth = known.loc[mask, "horsepower"].to_numpy()
+
+def impute_scaled(imputer, frame):
+    # Distances need comparable units, so the neighbours are found on standardized columns.
+    scaler = StandardScaler().fit(frame)
+    return scaler.inverse_transform(imputer.fit_transform(scaler.transform(frame)))
+
+filled = {
+    "mean": SimpleImputer(strategy="mean").fit_transform(masked),
+    "median": SimpleImputer(strategy="median").fit_transform(masked),
+    "k nearest neighbours": impute_scaled(KNNImputer(n_neighbors=5), masked),
+    "iterative": IterativeImputer(max_iter=20, random_state=SEED).fit_transform(masked),
+}
+errors = pd.Series({name: np.abs(truth - values[mask, column]).mean() for name, values in filled.items()})
+errors.round(1)</code></pre>
+  <pre class="output">mean                    29.4
+median                  28.2
+k nearest neighbours    10.6
+iterative                9.1
+dtype: float64</pre>
+  <table class="tbl compact">
+    <thead><tr><th>Line</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td><code>masked.loc[mask, "horsepower"] = np.nan</code></td><td>Creates the artificial gaps; <code>truth</code> keeps the real values for comparison.</td></tr>
+      <tr><td><code>StandardScaler().fit(frame)</code></td><td>Scalers ignore NaN when computing mean and SD and keep NaN in the output, so KNN receives standardized data with the gaps still in place.</td></tr>
+      <tr><td><code>scaler.inverse_transform(...)</code></td><td>Converts the filled, standardized table back to pounds, inches and horsepower.</td></tr>
+      <tr><td><code>values[mask, column]</code></td><td>Picks the imputed horsepower of exactly the hidden rows from each filled array (they are NumPy arrays; rows keep their order).</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Interpretation.</strong> The mean and median miss by 29.4 and 28.2 hp: every hidden car gets the same value, so the error is as large as the spread of the column. The model-based imputers use engine size and weight, which predict horsepower well, and cut the error to about a third (10.6 for KNN, 9.1 for the iterative imputer). <strong>Justification</strong> for the final pipeline: relationships between columns are strong here, so the iterative imputer is chosen for the numeric group.</p>
+
+  <div class="widget" id="w-imp">
+    <div class="widget-title">Imputers on a scatter plot: what a fill does to the cloud</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Method <select name="method"><option value="mean">mean (one value)</option><option value="median">median (one value)</option><option value="knn">nearest neighbours (k = 3 on x)</option><option value="reg">regression on x (iterative-style)</option></select></label>
+        <label>True correlation <input type="range" name="rho" min="0" max="0.95" step="0.05" value="0.8"> <output data-for="rho"></output></label>
+        <label>Share hidden (y) <input type="range" name="frac" min="5" max="60" step="5" value="30"> <output data-for="frac"></output> %</label>
+        <button class="btn small" type="button" data-action="resample">New data</button>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="rho0"></b><span>correlation, full data</span></div>
+        <div class="stat"><b data-out="rho1"></b><span>correlation after filling</span></div>
+        <div class="stat"><b data-out="sd0"></b><span>SD of y, full data</span></div>
+        <div class="stat"><b data-out="sd1"></b><span>SD of y after filling</span></div>
+        <div class="stat"><b data-out="mae"></b><span>mean absolute error of the fills</span></div>
+      </div>
+      <p class="note">Filled points are the orange diamonds, hidden truths are faint rings. Under "mean" they form a flat line and the correlation drops (more so with more hidden values). Under "regression" they follow the cloud, the correlation survives and the error is small. Set the true correlation to 0: then every method is as good as the mean.</p>
+    </div>
+  </div>
+
+  <h3>Missingness indicators: keep the fact that a value was missing</h3>
+  <p>A filled value hides that it was ever missing, and the <em>absence itself</em> can carry information (the losses of rare makes). <code>MissingIndicator</code> adds one 0/1 flag column for each column that had gaps <strong>during fitting</strong>; <code>add_indicator=True</code> makes an imputer append the same flags <a class="sref" data-p="15"></a>.</p>
+  <pre class="code"><code>MissingIndicator().fit(X_train[numeric]).get_feature_names_out()</code></pre>
+  <pre class="output">array(['missingindicator_normalized-losses', 'missingindicator_bore',
+       'missingindicator_stroke'], dtype=object)</pre>
+  <ul>
+    <li>The training rows have gaps in three numeric columns (23 losses, 3 bore, 3 stroke), so <strong>three flags</strong> are added.</li>
+    <li>The bore flag marks exactly the rotary engines: an imputed bore is a stand-in for a value that <em>does not exist</em>, and the flag says so.</li>
+    <li>The test rows also miss <code>horsepower</code> (2) and <code>peak-rpm</code> (2), which the training rows never miss. The imputer still fills them, but <strong>no flag</strong> is created: flags are learned from the training rows only. (A fitted pipeline never changes its column set because of new data.)</li>
+    <li>Flags matter most for MNAR gaps: every fill is biased there, and the flag at least makes the gap visible; a model can learn "imputed value + flag = this number is not real".</li>
+  </ul>
+  <table class="tbl compact">
+    <thead><tr><th>Option <a class="sref" data-p="41"></a></th><th>Right choice when</th></tr></thead>
+    <tbody>
+      <tr><td><code>KNNImputer(n_neighbors=5)</code></td><td>Fill a gap from similar rows, <em>on scaled columns</em>, when columns are related.</td></tr>
+      <tr><td><code>IterativeImputer(max_iter=, random_state=)</code></td><td>Predict each column from the others, when gaps are missing at random. Needs <code>enable_iterative_imputer</code> first.</td></tr>
+      <tr><td><code>add_indicator=True</code>, <code>MissingIndicator()</code></td><td>Flag imputed cells, when the absence itself may carry information.</td></tr>
+    </tbody>
+  </table>
+  <table class="tbl compact">
+    <thead><tr><th>Situation <a class="sref" data-p="42"></a></th><th>Decision</th></tr></thead>
+    <tbody>
+      <tr><td>Gaps few and MCAR</td><td>Deletion or simple imputation is unbiased.</td></tr>
+      <tr><td>Gaps depend on observed columns (MAR)</td><td>Model-based imputer, and add a flag.</td></tr>
+      <tr><td>Gaps depend on the missing value (MNAR)</td><td>Every fill is biased: flag the gap and state the limitation.</td></tr>
+    </tbody>
+  </table>
+
+  <div class="callout exam"><strong class="callout-title">API you must know: the imputers</strong>
+    <table class="tbl compact">
+      <thead><tr><th>Class</th><th>What it does</th><th>Key arguments</th><th><code>fit</code> learns / <code>transform</code> does</th></tr></thead>
+      <tbody>
+        <tr><td><code>SimpleImputer</code></td><td>One value per column</td><td><code>strategy</code> (mean, median, most_frequent, constant), <code>fill_value</code>, <code>add_indicator</code></td><td>learns <code>statistics_</code>; fills every NaN (train or test) with it</td></tr>
+        <tr><td><code>KNNImputer</code></td><td>Mean of the <em>k</em> nearest rows that have the value</td><td><code>n_neighbors</code>, <code>weights</code></td><td>stores the training rows; fills a new row from its nearest training rows</td></tr>
+        <tr><td><code>IterativeImputer</code></td><td>Regress each gappy column on the others, in rounds</td><td><code>max_iter</code>, <code>random_state</code>, <code>estimator</code>, <code>add_indicator</code></td><td>learns one regression per gappy column; applies them to new rows</td></tr>
+        <tr><td><code>MissingIndicator</code></td><td>0/1 flag of where values were NaN</td><td><code>features="missing-only"</code> (default) or <code>"all"</code></td><td>learns which columns had gaps in <code>fit</code>; flags only those in <code>transform</code></td></tr>
+      </tbody>
+    </table></div>
+
+  <details class="reveal task">
+    <summary>Exam-style task: <code>imp = SimpleImputer(strategy="mean").fit(train)</code>, where <code>train</code> has the column [2, 4, NaN, 6]. What does <code>imp.transform(test)</code> give for the column [NaN, 50]? What if the imputer had been fitted on <code>pd.concat([train, test])</code>?</summary>
+    <p>Fitted on the training column the mean is (2+4+6)/3 = 4, so the result is [4, 50]. Fitted on train and test together the mean is (2+4+6+50)/4 = 15.5, so the test gap would be filled with 15.5: the test value 50 has leaked into the fill. (Verified by running both.)</p>
+  </details>
+
+  <div class="quiz" data-section="s4"></div>
+</section>
+
+<section id="s5">
+  <h2>Interpolation: gaps in a time series</h2>
+  <p>In a series a gap has neighbours <em>in time</em>, and interpolation fills it from them. The hourly bike rentals of exercise 2 have a row for only 17,379 of the 17,544 hours of the two years, so <strong>165 hours have no row at all</strong>. The raw file simply omits them, so the gaps are invisible until the series is reindexed to a complete hourly grid with <code>asfreq("h")</code> <a class="sref" data-p="16"></a>.</p>
+  <pre class="code" data-title="Making the gaps visible"><code>bikes = pd.read_csv(DATA / "bike-hours.csv")
+hours = pd.to_datetime(bikes["date"]) + pd.to_timedelta(bikes["hour"], unit="h")
+rentals = pd.Series(bikes["rentals"].to_numpy(), index=hours).asfreq("h")
+gap = rentals.isna()
+gap.sum(), gap[gap].index.hour.isin(range(2, 6)).sum()</code></pre>
+  <pre class="output">(np.int64(165), np.int64(98))</pre>
+  <table class="tbl compact">
+    <thead><tr><th>Line</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td><code>pd.to_datetime(date) + pd.to_timedelta(hour, unit="h")</code></td><td>Builds a full timestamp: 2012-10-29 plus 3 h gives 2012-10-29 03:00.</td></tr>
+      <tr><td><code>pd.Series(values, index=hours)</code></td><td>A series indexed by time. <code>.to_numpy()</code> avoids aligning to the old row index.</td></tr>
+      <tr><td><code>.asfreq("h")</code></td><td>The crucial step: reindexes to a complete hourly grid (17,544 points) and inserts NaN for each absent hour.</td></tr>
+      <tr><td><code>gap[gap].index.hour.isin(range(2, 6))</code></td><td>Of the missing hours, how many fall between 02:00 and 05:59: 98 of 165.</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Why are the hours missing?</strong> Most gaps fall between 2 and 6 a.m., where the neighbouring hours count only a few rentals: consistent with hours in which <em>nobody rented a bike, so no row was written</em>. The longest gap covers 36 hours on 29 and 30 October 2012, when storm Sandy shut the system down. Neither kind is a measurement that failed at random: the night gaps mean "zero rentals" (the missing value is a small value, close to MNAR), the storm gap means "closed".</p>
+  <pre class="code" data-title="Three ways to fill"><code>rentals.interpolate(method="time")                                 # a straight line across every gap
+short = rentals.interpolate(method="time", limit=3, limit_area="inside")
+rentals.fillna(0)                                                  # a missing hour = no rentals
+rentals.isna().sum(), short.isna().sum(), rentals.interpolate(method="time").isna().sum(), rentals.fillna(0).isna().sum()</code></pre>
+  <pre class="output">(np.int64(165), np.int64(74), np.int64(0), np.int64(0))</pre>
+  <p><strong>Interpretation.</strong> Plain linear interpolation draws a straight line across the 36 storm hours and <em>invents rentals for a closed system</em>. <code>limit=3</code> fills only the first three hours of each gap and leaves the rest missing: the short night gaps are filled, the storm stays visible (165 gaps become 74). <code>limit_area="inside"</code> fills only between observed values (never at the ends of the series, where there is nothing to interpolate towards). For the night gaps <code>fillna(0)</code> is the other reasonable choice, because a missing row there most likely means no rentals <a class="sref" data-p="17"></a>.</p>
+
+  <h3>How the fills work</h3>
+  <div class="formula">
+    \[ \hat{x}(t) \;=\; a + (b-a)\,\frac{t-t_1}{t_2-t_1} \]
+    <span class="cap">Linear interpolation between the observed values a at time t1 and b at time t2.</span>
+  </div>
+  <div class="callout example"><strong class="callout-title">Worked example (checked by running)</strong>
+    <p>A series with values 10, NaN, NaN, 22 at hours 0 to 3: the step is (22-10)/3 = 4, so the gaps become 14 and 18. Series 10, NaN, NaN, 22, NaN, NaN, NaN, NaN, 30: <code>interpolate()</code> gives 14, 18 and then 23.6, 25.2, 26.8, 28.4. With <code>limit=2</code> only the first two of the four-hour gap are filled (23.6, 25.2) and the last two stay NaN. <code>ffill()</code> carries the previous value forward (10, 10, 10, 22, 22, ...), <code>bfill()</code> the next one backward (10, 22, 22, 22, 30, 30, ...).</p></div>
+  <table class="tbl compact">
+    <thead><tr><th>Call</th><th>Meaning and when to use <a class="sref" data-p="43-44"></a></th></tr></thead>
+    <tbody>
+      <tr><td><code>s.asfreq("h")</code></td><td>Insert a row for every missing step of a regular series, so gaps become visible.</td></tr>
+      <tr><td><code>s.interpolate()</code></td><td>Straight line between neighbours, treating steps as evenly spaced <em>by position</em> (<code>method="linear"</code>, the default).</td></tr>
+      <tr><td><code>s.interpolate(method="time")</code></td><td>Line weighted by the actual time between neighbours: for an uneven index. Values 4 at 00:00, NaN at 01:00, 10 at 05:00: <code>linear</code> gives 7.0 (the midpoint by position), <code>time</code> gives 5.2 (1 hour out of 5).</td></tr>
+      <tr><td><code>limit=n</code>, <code>limit_area="inside"</code></td><td>Fill at most n consecutive gaps, and only between observed values. Short gaps only.</td></tr>
+      <tr><td><code>s.ffill()</code>, <code>s.bfill()</code></td><td>Carry the last or next value: for a quantity that stays constant until it changes (a price, a status).</td></tr>
+      <tr><td><code>s.fillna(0)</code></td><td>A gap that means "none", such as an hour without rentals.</td></tr>
+    </tbody>
+  </table>
+  <p>After <code>asfreq</code> the rows are evenly spaced, so <code>linear</code> and <code>time</code> agree on this series; <code>time</code> is the safe choice for any datetime index.</p>
+
+  <div class="widget" id="w-interp">
+    <div class="widget-title">Interpolating a gappy series against the hidden truth</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Method <select name="method"><option value="linear">linear interpolation</option><option value="limit">linear, limit = 3</option><option value="ffill">forward fill</option><option value="bfill">backward fill</option><option value="zero">fillna(0)</option></select></label>
+        <label>Long gap length (hours) <input type="range" name="len" min="2" max="36" step="1" value="24"> <output data-for="len"></output></label>
+        <label><input type="checkbox" name="closed" checked> the long gap is a shutdown (true value 0)</label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="cells"></b><span>cells that were missing</span></div>
+        <div class="stat"><b data-out="left"></b><span>still NaN after the fill</span></div>
+        <div class="stat"><b data-out="mae"></b><span>mean absolute error on the filled cells</span></div>
+        <div class="stat"><b data-out="maxerr"></b><span>largest single error</span></div>
+      </div>
+      <p class="note">Grey line: the hidden truth (a daily rhythm with noise). Orange: the filled cells; the shaded bands mark the gaps. Two short gaps are filled well by every method. Lengthen the long gap with the shutdown box ticked: interpolation invents a bump over a closed period, <code>limit = 3</code> leaves most of the gap empty (honest but incomplete), and <code>fillna(0)</code> is exactly right. Untick it: now interpolation is good and zero-fill is wrong. The right fill depends on what the gap <em>means</em>.</p>
+    </div>
+  </div>
+
+  <div class="callout warn"><strong class="callout-title">Pitfalls</strong>
+    <ul>
+      <li>Interpolating across a long gap invents data; cap it with <code>limit</code> or leave the gap and say so.</li>
+      <li>Interpolation uses neighbours on <em>both</em> sides, including the future. Never interpolate across the train/test boundary of a time series: a gap in the past would be filled using future values. Split by time (<code>shuffle=False</code>) first.</li>
+      <li>A gap that means "none" (no rentals) should be filled with 0, not smoothed.</li>
+    </ul></div>
+
+  <div class="quiz" data-section="s5"></div>
+</section>
+
+<section id="s6">
+  <h2>Outliers: detect, understand, then decide</h2>
+  <p>An <strong>outlier</strong> is a value far from the rest. Detection only <em>flags</em> a value for inspection; it never decides what to do. Two one-column rules <a class="sref" data-p="20"></a>:</p>
+  <div class="grid2">
+    <div class="card"><h4>IQR rule (Tukey fences)</h4>
+      <div class="formula">\[ x &lt; Q_1 - 1.5\,\mathrm{IQR}\quad\text{or}\quad x &gt; Q_3 + 1.5\,\mathrm{IQR},\qquad \mathrm{IQR}=Q_3-Q_1 \]</div>
+      <p>The same fences as the whiskers of a box plot. Quartiles ignore the extremes, so the rule is <strong>robust</strong>: it suits one skewed column.</p></div>
+    <div class="card"><h4>z-score rule</h4>
+      <div class="formula">\[ |z|>3,\qquad z=\frac{x-\bar{x}}{s} \]</div>
+      <p>For normal data only 0.3 % of values have \(|z|>3\). The mean and SD are <strong>not</strong> robust: extremes inflate the very scale used to judge them (<em>masking</em>).</p></div>
+  </div>
+  <pre class="code" data-title="Both rules on compression-ratio (training rows)"><code>def iqr_outliers(values: pd.Series) -&gt; pd.Series:
+    q1, q3 = values.quantile([0.25, 0.75])
+    return (values &lt; q1 - 1.5 * (q3 - q1)) | (values &gt; q3 + 1.5 * (q3 - q1))
+
+ratio = X_train["compression-ratio"]
+flagged = iqr_outliers(ratio)
+z_flagged = np.abs(stats.zscore(ratio)) &gt; 3
+flagged.sum(), z_flagged.sum(), pd.crosstab(flagged, X_train["fuel-type"])</code></pre>
+  <pre class="output">(np.int64(29),
+ np.int64(0),
+ fuel-type          diesel  gas
+ compression-ratio             
+ False                   0  121
+ True                   18   11)</pre>
+  <table class="tbl compact">
+    <thead><tr><th>Piece</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td><code>values.quantile([0.25, 0.75])</code></td><td>Unpacks Q1 = 8.7 and Q3 = 9.4 in one call.</td></tr>
+      <tr><td><code>(a) | (b)</code></td><td>Element-wise OR of two boolean Series. Brackets are required; Python's <code>or</code> would fail on a Series.</td></tr>
+      <tr><td><code>stats.zscore(ratio)</code></td><td>\((x-\bar{x})/s\) with <strong>ddof = 0</strong> (population SD, NumPy style) by default. <code>np.abs(...) &gt; 3</code> turns it into a flag.</td></tr>
+      <tr><td><code>pd.crosstab(flagged, fuel)</code></td><td>Counts flagged / not flagged against fuel type: the diagnosis tool.</td></tr>
+    </tbody>
+  </table>
+  <div class="callout example"><strong class="callout-title">The numbers behind the output</strong>
+    <p>\(Q_1 = 8.7\), \(Q_3 = 9.4\), \(\mathrm{IQR}=0.7\). Fences: \(8.7-1.05 = 7.65\) and \(9.4+1.05 = 10.45\). Gas cars are mostly between 7.0 and 10.0, so 11 gas cars (values 7.0 to 7.6) fall below 7.65, and all 18 diesels (21 to 23) lie above 10.45: 29 flagged. For the z-score: mean 10.44, SD 4.35, so the cut is \(10.44 + 3\cdot 4.35 = 23.5\), higher than the largest value 23 (largest \(|z|\) = 2.89): <strong>0 flagged</strong>.</p></div>
+  <p><strong>Interpretation.</strong> The IQR rule flags every diesel car, because a diesel engine compresses its air about twice as much as a petrol engine (about 22 against 9: there is no spark plug, the air must get hot enough to ignite the fuel). These values are <em>correct</em> and <code>fuel-type</code> already explains them, so they are kept. The z-score flags none of them, because the 18 diesels inflate the SD it divides by (masking). The quartiles of this column are very close together (IQR 0.7), so the rule also flags a few petrol cars that are only slightly unusual <a class="sref" data-p="20"></a>.</p>
+
+  <div class="widget" id="w-out">
+    <div class="widget-title">IQR fences, z-score limits and clipping</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Diesel-like cars (about 22) <input type="range" name="k" min="0" max="25" step="1" value="12"> <output data-for="k"></output></label>
+        <label>One extra extreme value <input type="range" name="ext" min="10" max="60" step="1" value="10"> <output data-for="ext"></output></label>
+        <label>Clip at percentiles <select name="clip"><option value="0">no clipping</option><option value="1">1st and 99th</option><option value="5">5th and 95th</option></select></label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="fences"></b><span>IQR fences</span></div>
+        <div class="stat"><b data-out="niqr"></b><span>flagged by IQR rule</span></div>
+        <div class="stat"><b data-out="nz"></b><span>flagged by |z| &gt; 3</span></div>
+        <div class="stat"><b data-out="zcut"></b><span>z cut-off (mean + 3 SD)</span></div>
+        <div class="stat"><b data-out="sd"></b><span>SD after clipping</span></div>
+      </div>
+      <p class="note">60 petrol-like values near 9 plus the cars you add. Dots outside the orange fences are IQR-flagged; the dashed lines are the z limits. Add diesel-like cars: the IQR fences stay put (quartiles barely move) while the z cut-off runs away, so z flags nobody: masking. With 0 diesels and one extra value of 25, both rules catch it. Clipping pulls the dots onto the bounds and shrinks the SD.</p>
+    </div>
+  </div>
+
+  <h3>Several columns at once: Isolation Forest and LOF</h3>
+  <p>The two rules look at one column at a time. A row can be ordinary in each column and still odd in combination (a very heavy car with a tiny engine). Both models below look at several columns together and return <strong>-1 for an outlier</strong> and 1 for a normal row <a class="sref" data-p="21"></a>.</p>
+  <ul>
+    <li><strong>IsolationForest</strong>: build many random trees; each picks a random column and a random split value until every point is alone. An outlier lies in an empty region, so a few random cuts isolate it (short path); the average path length is the anomaly score. It splits one column at a time, so it does not care about scale.</li>
+    <li><strong>LocalOutlierFactor</strong>: compare the local density around a point (from its distance to its <code>n_neighbors</code> nearest neighbours) with that of its neighbours. LOF near 1 means "as dense as my neighbours"; much larger means a sparse spot next to a dense one. It uses distances, so scale matters. Plain <code>fit_predict</code> labels only the rows it was fitted on; to score <em>new</em> rows use <code>LocalOutlierFactor(novelty=True)</code>, fit on the training rows, then <code>predict</code>.</li>
+    <li><code>contamination=0.05</code> is the share of rows you <em>expect</em> to be outliers: it sets the threshold so that about 5 % of 150 rows (8) are flagged. It is a choice, not a discovery.</li>
+  </ul>
+  <pre class="code"><code>pair = X_train[["engine-size", "curb-weight"]]
+forest = IsolationForest(contamination=0.05, random_state=SEED).fit_predict(pair) == -1
+lof = LocalOutlierFactor(n_neighbors=20, contamination=0.05).fit_predict(pair) == -1
+forest.sum(), lof.sum()
+X_train.loc[forest | lof, ["make", "engine-size", "curb-weight"]].assign(forest=forest[forest | lof], lof=lof[forest | lof])</code></pre>
+  <pre class="output">(np.int64(8), np.int64(8))
+
+             make  engine-size  curb-weight  forest    lof
+45         jaguar          258         4066    True   True
+16            bmw          209         3505    True  False
+69  mercedes-benz          234         3685    True   True
+67  mercedes-benz          183         3770    True   True
+64  mercedes-benz          183         3515   False   True
+14            bmw          209         3230    True  False
+70  mercedes-benz          308         3900    True   True
+17      chevrolet           61         1488    True   True
+68  mercedes-benz          234         3740    True   True
+29          honda           92         1713   False   True</pre>
+  <p>Both flag the largest engines (the most expensive makes) and the lightest car; LOF also flags a few cars that sit apart from a dense group (the Honda). These are real cars and their prices are part of what the data describe, so they stay <a class="sref" data-p="22"></a>.</p>
+
+  <h3>Keep, cap, transform or remove</h3>
+  <p><strong>An outlier is removed only when it is an error.</strong> Otherwise it is kept, capped or transformed <a class="sref" data-p="47"></a>:</p>
+  <table class="tbl compact">
+    <thead><tr><th>Situation</th><th>Decision</th></tr></thead>
+    <tbody>
+      <tr><td>The value is an error (typing mistake, impossible value)</td><td>Remove it, or set it to missing and impute it.</td></tr>
+      <tr><td>The value is correct and another column explains it</td><td>Keep it (diesel compression ratios).</td></tr>
+      <tr><td>The value is correct but dominates a fit</td><td>Cap it at training bounds, or transform the column.</td></tr>
+      <tr><td>The column is skewed with a long tail</td><td>Apply a power transform or the logarithm.</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Capping</strong> (winsorizing) replaces every value beyond a bound with the bound. The bounds are quantiles of the <em>training</em> rows, and the <em>same</em> bounds are applied to the test rows <a class="sref" data-p="22"></a>.</p>
+  <pre class="code"><code>low, high = X_train["engine-size"].quantile([0.01, 0.99])
+capped = X_test["engine-size"].clip(low, high)
+(low, high), (X_test["engine-size"] != capped).sum()</code></pre>
+  <pre class="output">((70.0, 246.23999999999978), np.int64(3))</pre>
+  <p><code>clip(low, high)</code> sets everything below <code>low</code> to <code>low</code> and above <code>high</code> to <code>high</code>; comparing the original with the clipped series counts the changed cars. Three test cars (engines of 258, 304 and 326 cubic inches) are larger than 99 % of the training cars, and capping would record them as 246. Capping suits a value believed extreme <em>by error</em> or one that would dominate a fit; the large engines here are correct, so <strong>the table keeps them</strong>.</p>
+  <div class="callout warn"><strong class="callout-title">Pitfall: bounds from all the data</strong><p>Computing the 99th percentile on <code>X</code> instead of <code>X_train</code> is leakage: the bound moves from 246 to 304 because of the test cars (section 9).</p></div>
+  <table class="tbl compact">
+    <thead><tr><th>Tool <a class="sref" data-p="45-46"></a></th><th>Right choice when</th></tr></thead>
+    <tbody>
+      <tr><td>IQR rule \([Q_1-1.5\,\mathrm{IQR},\,Q_3+1.5\,\mathrm{IQR}]\)</td><td>One skewed column; quartiles ignore the extremes.</td></tr>
+      <tr><td>z-score \(|z|>3\)</td><td>One roughly normal column; extremes inflate their own scale.</td></tr>
+      <tr><td><code>IsolationForest(contamination=, random_state=)</code></td><td>Rows unusual across many columns.</td></tr>
+      <tr><td><code>LocalOutlierFactor(n_neighbors=, contamination=)</code></td><td>Rows in sparse regions next to dense ones; <code>novelty=True</code> to score new rows.</td></tr>
+      <tr><td><code>s.clip(low, high)</code></td><td>Cap values at bounds learned from the training rows.</td></tr>
+    </tbody>
+  </table>
+
+  <details class="reveal task">
+    <summary>Exam-style task: for the values 12, 14, 15, 18, 19, 20, 21, 22, 24, 25, 36, 48 compute the IQR fences and decide which values the rule flags. Then say whether |z| &gt; 3 flags anything.</summary>
+    <p>With the pandas (linear interpolation) quartiles: \(Q_1 = 17.25\), \(Q_3 = 24.25\), IQR = 7. Fences: \(17.25 - 10.5 = 6.75\) and \(24.25 + 10.5 = 34.75\). The values 36 and 48 are flagged; nothing is below 6.75. Mean 22.83, population SD 9.66 (sample SD 10.09): the largest z-score is \((48-22.83)/9.66 = 2.61 &lt; 3\), so the z rule flags <strong>nothing</strong>, even though 48 is about twice the median. Reason: the extremes inflate the SD. (All numbers checked by running.)</p>
+  </details>
+
+  <div class="quiz" data-section="s6"></div>
+</section>
+
+<section id="s7">
+  <h2>Encoding categories: ordinal, one-hot, frequency</h2>
+  <p>A model needs numbers, so every label becomes one or more numeric columns, and <strong>the encoding follows the kind of variable</strong> <a class="sref" data-p="23"></a>.</p>
+  <table class="tbl">
+    <thead><tr><th>Kind</th><th>Example</th><th>Encoding</th><th>Why</th></tr></thead>
+    <tbody>
+      <tr><td>Ordinal (has an order)</td><td><code>num-of-cylinders</code>, <code>num-of-doors</code></td><td><code>OrdinalEncoder</code> with the categories <em>in their order</em></td><td>One column keeps the order (but not the distances).</td></tr>
+      <tr><td>Nominal (no order)</td><td><code>body-style</code>, <code>fuel-type</code>, <code>drive-wheels</code></td><td><code>OneHotEncoder</code>: one 0/1 column per category</td><td>Numbers would invent an order that does not exist.</td></tr>
+      <tr><td>Nominal with many rare categories</td><td><code>make</code>: 22 values</td><td>Frequency encoding: the share of the training rows</td><td>One-hot would add 22 columns, several holding only one or two cars.</td></tr>
+    </tbody>
+  </table>
+  <div class="callout warn"><strong class="callout-title">Never label-encode a nominal feature</strong><p>Coding sedan = 3, hatchback = 2, wagon = 4 tells a linear model or a distance-based model that wagon &gt; sedan &gt; hatchback and that wagon is "twice" hatchback. Nothing like that is true. Use one-hot for nominal labels. The converse mistake is also real: one-hot-encoding an ordered variable throws the order away.</p></div>
+
+  <h3>OrdinalEncoder: pass the order explicitly</h3>
+  <pre class="code" data-title="Ordered counts written as words"><code>ordinal = ["num-of-doors", "num-of-cylinders"]
+orders = [["two", "four"], ["two", "three", "four", "five", "six", "eight", "twelve"]]
+encoded = OrdinalEncoder(categories=orders).fit_transform(X_train[ordinal].dropna())
+pd.DataFrame(encoded, columns=ordinal).value_counts().sort_index()</code></pre>
+  <pre class="output">num-of-doors  num-of-cylinders
+0.0           0.0                  3
+              1.0                  1
+              2.0                 50
+              3.0                  1
+              4.0                  7
+              5.0                  1
+1.0           2.0                 69
+              3.0                  5
+              4.0                  9
+              5.0                  2
+Name: count, dtype: int64</pre>
+  <ul>
+    <li><code>categories=orders</code> is a <em>list of lists</em>, one list per column, in column order, each listing the categories from lowest to highest. Codes are the positions: two = 0, three = 1, four = 2, five = 3, six = 4, <strong>eight = 5, twelve = 6</strong>.</li>
+    <li><strong>Without</strong> <code>categories=</code> the encoder sorts the words alphabetically: <code>['eight', 'five', 'four', 'six', 'three', 'two']</code>, so eight = 0 and four = 2: the order is broken (8 cylinders "smaller" than 4).</li>
+    <li>The explicit list also contains <code>twelve</code>, which only a test car has: the order of the counts is known before any data are seen, so the encoder does not fail on it. (Without the list, <code>twelve</code> in the test rows raises an unknown-category error.)</li>
+    <li>The codes keep the <em>order but not the distances</em>: eight becomes 5 and twelve 6, one step apart, though 12 - 8 = 4 cylinders. A tree does not care; a linear model might.</li>
+    <li><code>OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)</code> gives a category unseen in fitting its own code <a class="sref" data-p="48"></a>.</li>
+    <li>The <code>.dropna()</code> here is only for the demonstration; in the pipeline a <code>SimpleImputer(strategy="most_frequent")</code> fills the 2 missing <code>num-of-doors</code> first (that is why the ordinal group is "mode, order, scale").</li>
+  </ul>
+
+  <h3>OneHotEncoder: one column per category</h3>
+  <pre class="code" data-title="The seven nominal labels"><code>nominal = ["fuel-type", "aspiration", "body-style", "drive-wheels", "engine-location", "engine-type", "fuel-system"]
+one_hot = OneHotEncoder(drop="if_binary", handle_unknown="ignore", sparse_output=False).fit(X_train[nominal])
+len(one_hot.get_feature_names_out()), one_hot.get_feature_names_out()[:6]</code></pre>
+  <pre class="output">(25, array(['fuel-type_gas', 'aspiration_turbo', 'body-style_convertible',
+       'body-style_hardtop', 'body-style_hatchback', 'body-style_sedan'],
+      dtype=object))</pre>
+  <div class="callout example"><strong class="callout-title">How many columns? (checked by running)</strong>
+    <p>The seven labels have 2, 2, 5, 3, 2, 6 and 8 categories in the training rows: 28 columns with plain one-hot. <code>drop="if_binary"</code> keeps one column for each of the three two-category labels (<code>fuel-type</code>, <code>aspiration</code>, <code>engine-location</code>), because the second column would just repeat the first: 28 - 3 = <strong>25</strong>. <code>drop="first"</code> would drop one column of <em>every</em> label: 28 - 7 = 21.</p></div>
+  <table class="tbl compact">
+    <thead><tr><th>Argument <a class="sref" data-p="49"></a></th><th>Effect</th></tr></thead>
+    <tbody>
+      <tr><td><code>handle_unknown="ignore"</code></td><td>A category the training rows never held is encoded as a row of zeros. The default <code>"error"</code> raises <code>ValueError: Found unknown categories</code> in <code>transform</code>.</td></tr>
+      <tr><td><code>drop="if_binary"</code></td><td>One column for a two-category variable. Needed for unpenalized linear models to avoid the dummy-variable trap (perfect collinearity); harmless otherwise.</td></tr>
+      <tr><td><code>drop="first"</code></td><td>Drops the first category of every variable (the reference level).</td></tr>
+      <tr><td><code>sparse_output=False</code></td><td>Returns a dense array. Required for <code>set_output(transform="pandas")</code>. (Older scikit-learn called it <code>sparse</code>.)</td></tr>
+      <tr><td><code>min_frequency=</code>, <code>max_categories=</code></td><td>Group rare categories into one "infrequent" column.</td></tr>
+    </tbody>
+  </table>
+  <p>Feature names are <code>variable_category</code>, e.g. <code>body-style_sedan</code>; a category that was dropped (with <code>drop</code>) is represented by all zeros in its variable's columns.</p>
+  <div class="callout warn"><strong class="callout-title">Unseen category and <code>drop</code> together</strong><p>With <code>drop="first"</code> and <code>handle_unknown="ignore"</code> an unseen category and the dropped category both give all zeros: they become indistinguishable. Know what your zeros mean.</p></div>
+
+  <div class="widget" id="w-enc">
+    <div class="widget-title">One-hot and ordinal encoding of one car, including an unseen category</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>fuel-type <select name="fuel"><option value="gas">gas</option><option value="diesel">diesel</option></select></label>
+        <label>body-style <select name="body"><option value="sedan">sedan</option><option value="hatchback">hatchback</option><option value="wagon">wagon</option><option value="hardtop">hardtop</option><option value="convertible">convertible</option><option value="limousine">limousine (never seen in training)</option></select></label>
+        <label>drop <select name="drop"><option value="none">none</option><option value="if_binary" selected>if_binary</option><option value="first">first</option></select></label>
+        <label>handle_unknown <select name="unk"><option value="ignore">ignore</option><option value="error">error</option></select></label>
+        <label>num-of-cylinders <select name="cyl"><option value="two">two</option><option value="three">three</option><option value="four" selected>four</option><option value="five">five</option><option value="six">six</option><option value="eight">eight</option><option value="twelve">twelve (only a test car has it)</option></select></label>
+        <label>order <select name="ord"><option value="explicit">categories=[two, three, ..., twelve]</option><option value="alpha">default (alphabetical)</option></select></label>
+      </div>
+      <div class="plot-host" style="overflow-x:auto"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="ncols"></b><span>one-hot columns for these two labels</span></div>
+        <div class="stat"><b data-out="code"></b><span>ordinal code of num-of-cylinders</span></div>
+        <div class="stat"><b data-out="msg"></b><span>result</span></div>
+      </div>
+      <p class="note">Pick "limousine": with <code>ignore</code> the body-style columns are all zero, with <code>error</code> the call fails. Switch drop to "first" and see which column disappears. For the cylinders compare eight and four under the explicit and the alphabetical order; with the alphabetical order "twelve" is an unseen category and fails.</p>
+    </div>
+  </div>
+
+  <h3>Frequency encoding for <code>make</code></h3>
+  <p>A variable with many categories, several of them rare, would add one column per category. <strong>Frequency encoding</strong> replaces each category with its share of the training rows. Scikit-learn has no frequency encoder, so a small transformer learns the shares in <code>fit</code> and maps them in <code>transform</code> <a class="sref" data-p="25"></a>.</p>
+  <pre class="code" data-title="A hand-written transformer"><code>class FrequencyEncoder(TransformerMixin, BaseEstimator):
+    def fit(self, X: pd.DataFrame, y: object = None) -&gt; "FrequencyEncoder":
+        self.shares_ = {column: X[column].value_counts(normalize=True) for column in X.columns}
+        return self
+
+    def transform(self, X: pd.DataFrame) -&gt; np.ndarray:
+        return np.column_stack([X[column].map(share).fillna(0).to_numpy(dtype=float)
+                                for column, share in self.shares_.items()])
+
+    def get_feature_names_out(self, input_features: object = None) -&gt; np.ndarray:
+        return np.array([f"{column}_frequency" for column in self.shares_])
+
+frequency = FrequencyEncoder().fit(X_train[["make"]])
+frequency.shares_["make"].head().round(3), sorted(set(X_test["make"]) - set(X_train["make"]))</code></pre>
+  <pre class="output">(make
+toyota    0.180
+mazda     0.093
+nissan    0.087
+honda     0.073
+subaru    0.073
+Name: proportion, dtype: float64, ['renault'])</pre>
+  <table class="tbl compact">
+    <thead><tr><th>Piece</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td><code>fit</code></td><td>Learns the shares from the training rows and stores them in <code>shares_</code> (underscore = learned). Returns <code>self</code> so calls can be chained. Toyota: 27 of 150 cars = 0.18.</td></tr>
+      <tr><td><code>X[column].map(share)</code></td><td>Looks each make up in the share table; a make that is not in the table becomes NaN.</td></tr>
+      <tr><td><code>.fillna(0)</code></td><td>The unseen make gets share 0. <code>renault</code> occurs only among the test cars, so it is encoded as 0, the share it has in the training rows.</td></tr>
+      <tr><td><code>get_feature_names_out</code></td><td>Lets <code>ColumnTransformer</code> name the output column <code>make_frequency</code>.</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Trade-off.</strong> One column instead of 22, and unseen makes are handled; but two different makes with the same share get the same code (the encoding says "how common", not "which"), and the code is only meaningful if frequency relates to the target.</p>
+
+  <details class="reveal task">
+    <summary>Exam-style task: the training rows of a column <code>size</code> hold only "S" and "L"; the test rows contain "M". <code>OneHotEncoder(handle_unknown="ignore")</code> is fitted on train. What does it return for "M" and for "S"? What if the argument is left at its default?</summary>
+    <p>For "M" the row of zeros [0, 0] (columns <code>size_L</code>, <code>size_S</code>, alphabetical); "S" gives [0, 1]. With the default <code>handle_unknown="error"</code> <code>transform</code> raises <code>ValueError: Found unknown categories ['M'] in column 0 during transform</code>. A training-set-only category list is exactly what makes the unseen value detectable.</p>
+  </details>
+
+  <div class="quiz" data-section="s7"></div>
+</section>
+
+<section id="s8">
+  <h2>Scaling and power transforms</h2>
+  <p>Distances and penalties treat every column alike, so a column measured in pounds (thousands) and one in inches (tens) are not comparable: in a distance the pounds win; in a penalty the column with the smaller scale needs the larger coefficient and is punished more. Scaling brings the columns to comparable scales. Each scaler <strong>learns its statistics from the training rows</strong> <a class="sref" data-p="26"></a>.</p>
+  <table class="tbl">
+    <thead><tr><th>Scaler</th><th>Formula</th><th>Result</th><th>Suits</th></tr></thead>
+    <tbody>
+      <tr><td><code>StandardScaler</code></td><td>\( (x-\bar{x})/s \)</td><td>mean 0, SD 1 on the training rows</td><td>Most columns; the default before a penalty or a distance.</td></tr>
+      <tr><td><code>MinMaxScaler</code></td><td>\( (x-x_{\min})/(x_{\max}-x_{\min}) \)</td><td>the training range becomes [0, 1]</td><td>A bounded column without outliers. One extreme value squeezes all others.</td></tr>
+      <tr><td><code>RobustScaler</code></td><td>\( (x-\mathrm{median})/\mathrm{IQR} \)</td><td>median 0, IQR 1</td><td>A column with outliers: the bulk keeps a usable scale.</td></tr>
+    </tbody>
+  </table>
+  <p><code>StandardScaler</code> uses the population SD (<code>ddof=0</code>) and exposes <code>mean_</code> and <code>scale_</code>; <code>MinMaxScaler(feature_range=(0, 1))</code> has <code>data_min_</code>, <code>data_max_</code>; <code>RobustScaler(quantile_range=(25, 75))</code> has <code>center_</code> and <code>scale_</code> <a class="sref" data-p="50"></a>.</p>
+  <pre class="code" data-title="Three scalers on the compression ratio"><code>column = X_train[["compression-ratio"]]
+scaled = {"raw": column.to_numpy(), "standard": StandardScaler().fit_transform(column),
+          "min-max": MinMaxScaler().fit_transform(column), "robust": RobustScaler().fit_transform(column)}
+pd.DataFrame({name: [values.min(), np.median(values), values.max()] for name, values in scaled.items()},
+             index=["min", "median", "max"]).round(2)</code></pre>
+  <pre class="output">         raw  standard  min-max  robust
+min      7.0     -0.79     0.00   -2.86
+median   9.0     -0.33     0.12    0.00
+max     23.0      2.89     1.00   20.00</pre>
+  <div class="callout example"><strong class="callout-title">Reading the table (and recomputing it)</strong>
+    <p>The column holds petrol cars near 9 and diesel cars near 22. Median 9.0, Q1 = 8.7, Q3 = 9.4, mean 10.44, SD 4.35 (ddof 0), min 7, max 23.</p>
+    <ul>
+      <li>Min-max: \((9-7)/(23-7) = 0.125\): all petrol cars are squeezed into the bottom fifth of [0, 1] (the largest petrol value maps to 0.19; 88 % of the cars are below 0.2).</li>
+      <li>Standard: \((9-10.44)/4.35 = -0.33\), and the diesel cars pull the mean up and the SD out, so the typical car sits at -0.33 and the diesels at about 2.7.</li>
+      <li>Robust: \((9-9)/0.7 = 0\) and \((23-9)/0.7 = 20\): the petrol cars are spread around 0 and the diesel cars lie <em>far out</em>, honestly flagged as unusual.</li>
+    </ul></div>
+  <p>Every scaler moves and stretches a column but <strong>keeps its shape</strong> (a histogram looks the same, only the axis labels change).</p>
+
+  <div class="callout warn"><strong class="callout-title">Fitted on train, applied to test</strong>
+    <p>A scaled <em>training</em> column has mean 0 and SD 1 by construction. A scaled <em>test</em> column departs from both, and the departure is how the new cars differ from the training cars: that is information, not an error. Toy check: train [2, 4, 6, 8] gives mean 5 and SD 2.236, so test values 10 and 20 become 2.236 and 6.708. <code>MinMaxScaler</code> on the same train maps 10, 20 and 0 to 1.33, 3.0 and -0.33: test values can lie outside [0, 1]. Re-fitting the scaler on the test rows would silently remove exactly this signal.</p></div>
+
+  <h3>Which models need scaling?</h3>
+  <table class="tbl compact">
+    <thead><tr><th>Needs comparable scales</th><th>Does not care</th></tr></thead>
+    <tbody>
+      <tr><td>k-nearest neighbours, k-means, SVM with RBF kernel (all use distances); ridge, lasso, logistic regression with a penalty (the penalty depends on coefficient size); PCA (variance driven by units); gradient descent, neural networks; the KNN imputer</td><td>Decision trees, random forests, gradient-boosted trees (they split one column at a time and use only the order of values); plain unpenalized linear regression is invariant in its predictions, though coefficients change with units.</td></tr>
+    </tbody>
+  </table>
+
+  <div class="widget" id="w-scale">
+    <div class="widget-title">One outlier against three scalers and a power transform</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Scaler <select name="sc"><option value="standard">StandardScaler</option><option value="minmax">MinMaxScaler</option><option value="robust">RobustScaler</option></select></label>
+        <label>Transform first <select name="tr"><option value="none">none</option><option value="log">logarithm</option><option value="power">power (lambda chosen so skew is about 0)</option></select></label>
+        <label>Value of the extreme car <input type="range" name="ext" min="10" max="60" step="1" value="23"> <output data-for="ext"></output></label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="width"></b><span>spread of the 40 ordinary values after scaling (max - min)</span></div>
+        <div class="stat"><b data-out="ext1"></b><span>scaled value of the extreme car</span></div>
+        <div class="stat"><b data-out="skew"></b><span>skewness of the transformed data</span></div>
+        <div class="stat"><b data-out="lam"></b><span>lambda (power transform)</span></div>
+      </div>
+      <p class="note">Forty ordinary values (about 9) and one extreme car you move. With MinMax the ordinary values are squeezed into a sliver as you push the extreme value up; Robust keeps them wide and sends the extreme car far out; Standard is in between. Now add a transform: the logarithm or the power transform pulls the extreme value back toward the bulk, so the ordinary values stay spread out (and the skew falls). Unlike a scaler, a power transform changes the shape.</p>
+    </div>
+  </div>
+
+  <h3>PowerTransformer: change the shape</h3>
+  <p>A scaler keeps the shape of a column; a <strong>power transform</strong> changes it. It finds the power \( \lambda \) (by maximum likelihood) that makes a column closest to normal <a class="sref" data-p="27"></a>. <strong>Box-Cox</strong> needs strictly positive values; <strong>Yeo-Johnson</strong> also accepts zero and negative values and is the default of <code>PowerTransformer</code>. The price is skewed to the right.</p>
+  <div class="formula">
+    \[ x^{(\lambda)}=\begin{cases}\dfrac{x^{\lambda}-1}{\lambda}, & \lambda\neq 0\\ \ln x, & \lambda=0\end{cases} \]
+    <span class="cap">Box-Cox transform: \(\lambda=1\) leaves the shape (a shift), \(\lambda=0.5\) is a square root, \(\lambda=0\) the logarithm, \(\lambda=-1\) the reciprocal.</span>
+  </div>
+  <pre class="code"><code>box_cox = PowerTransformer(method="box-cox").fit(y_train.to_frame())
+transformed = box_cox.transform(y_train.to_frame()).ravel()
+box_cox.lambdas_.round(2), stats.skew(y_train).round(2), stats.skew(transformed).round(2), stats.skew(np.log(y_train)).round(2)</code></pre>
+  <pre class="output">(array([-0.66]), np.float64(1.84), np.float64(0.08), np.float64(0.71))</pre>
+  <p><strong>Interpretation.</strong> The fitted \( \lambda = -0.66 \) lies between the logarithm (0) and the reciprocal (-1): the price needs a <em>stronger</em> compression of its long right tail than the logarithm gives. The skew falls from 1.84 to 0.08 (the logarithm alone only reaches 0.71). With <code>standardize=True</code> (the default) the result is also scaled to mean 0, SD 1. <code>PowerTransformer</code> expects a 2-D input, hence <code>y_train.to_frame()</code>. <strong>Decision:</strong> the price is the response, so the prepared table keeps it in dollars; whether a model predicts the price or its transform is decided with the model (and a transformed target needs <code>inverse_transform</code> to report predictions in dollars).</p>
+  <table class="tbl compact">
+    <thead><tr><th>Option <a class="sref" data-p="51"></a></th><th>Right choice when</th></tr></thead>
+    <tbody>
+      <tr><td><code>PowerTransformer(method="box-cox")</code></td><td>A strictly positive skewed column, to make it closer to normal.</td></tr>
+      <tr><td><code>PowerTransformer(method="yeo-johnson")</code></td><td>The same, for a column with zero or negative values; it is the default.</td></tr>
+      <tr><td><code>standardize=True</code></td><td>Also standardize the transformed column (default).</td></tr>
+    </tbody>
+  </table>
+
+  <div class="callout exam"><strong class="callout-title">API you must know: scalers and transforms</strong>
+    <table class="tbl compact">
+      <thead><tr><th>Class</th><th>What it does</th><th>Key args</th><th>Learned in <code>fit</code></th></tr></thead>
+      <tbody>
+        <tr><td><code>StandardScaler</code></td><td>mean 0, SD 1</td><td><code>with_mean</code>, <code>with_std</code></td><td><code>mean_</code>, <code>scale_</code></td></tr>
+        <tr><td><code>MinMaxScaler</code></td><td>range to [0, 1]</td><td><code>feature_range=(0, 1)</code></td><td><code>data_min_</code>, <code>data_max_</code></td></tr>
+        <tr><td><code>RobustScaler</code></td><td>median 0, IQR 1</td><td><code>quantile_range=(25, 75)</code></td><td><code>center_</code>, <code>scale_</code></td></tr>
+        <tr><td><code>PowerTransformer</code></td><td>makes a column closer to normal</td><td><code>method</code> ("yeo-johnson" or "box-cox"), <code>standardize</code></td><td><code>lambdas_</code></td></tr>
+      </tbody>
+    </table></div>
+
+  <details class="reveal">
+    <summary>Why does the notebook standardize the one-hot and flag columns of the numeric group but not the one-hot columns of the nominal group?</summary>
+    <p>It scales every <em>numeric</em> column and the ordinal and frequency codes (they live on arbitrary scales: pounds, counts, shares). The nominal one-hot columns are already 0/1 and comparable, so the nominal group passes through <code>OneHotEncoder</code> only. The flags inside the numeric group are scaled too, which is why the means of the last three scaler statistics are the shares of training cars with each flag set (0.15, 0.02, 0.02).</p>
+  </details>
+
+  <div class="quiz" data-section="s8"></div>
+</section>
+
+<section id="s9">
+  <h2>One pipeline, leakage, and the prepared table</h2>
+  <p><code>ColumnTransformer</code> applies one chain of steps to each <em>group of columns</em>, and <code>make_pipeline</code> chains the steps of a group. The whole preparation becomes <strong>one object</strong>: its <code>fit</code> learns every statistic from the rows it is given, and its <code>transform</code> applies them to any rows <a class="sref" data-p="30"></a>.</p>
+  <figure class="fig">
+    <svg viewBox="0 0 640 250" width="640" role="img" aria-label="Raw table with 25 columns goes through four groups into a prepared table with 46 columns">
+      <rect x="10" y="95" width="130" height="60" rx="8" fill="var(--surface-2)" stroke="var(--ink-3)"/>
+      <text x="75" y="120" text-anchor="middle" font-size="13" font-weight="600">Raw table</text>
+      <text x="75" y="140" text-anchor="middle" font-size="11">25 columns, gaps</text>
+      <g font-size="12">
+        <rect x="230" y="10" width="190" height="48" rx="8" fill="var(--good-soft)" stroke="var(--good)"/><text x="242" y="30" font-weight="600">numeric (15)</text><text x="242" y="48">impute + flags, scale</text>
+        <rect x="230" y="68" width="190" height="48" rx="8" fill="var(--good-soft)" stroke="var(--good)"/><text x="242" y="88" font-weight="600">ordinal (2)</text><text x="242" y="106">mode, order, scale</text>
+        <rect x="230" y="126" width="190" height="48" rx="8" fill="var(--good-soft)" stroke="var(--good)"/><text x="242" y="146" font-weight="600">nominal (7)</text><text x="242" y="164">one-hot</text>
+        <rect x="230" y="184" width="190" height="48" rx="8" fill="var(--good-soft)" stroke="var(--good)"/><text x="242" y="204" font-weight="600">make (1)</text><text x="242" y="222">frequency, scale</text>
+      </g>
+      <g stroke="var(--ink-3)" stroke-width="1.5" fill="none">
+        <path d="M140 115 L228 36"/><path d="M140 122 L228 92"/><path d="M140 130 L228 150"/><path d="M140 137 L228 208"/>
+        <path d="M420 36 L508 115"/><path d="M420 92 L508 122"/><path d="M420 150 L508 130"/><path d="M420 208 L508 137"/>
+      </g>
+      <rect x="510" y="95" width="120" height="60" rx="8" fill="var(--surface-2)" stroke="var(--ink-3)"/>
+      <text x="570" y="120" text-anchor="middle" font-size="13" font-weight="600">Prepared table</text>
+      <text x="570" y="140" text-anchor="middle" font-size="11">46 columns, no gaps</text>
+      <text x="325" y="246" text-anchor="middle" font-size="11" fill="var(--ink-2)">ColumnTransformer: 18 + 2 + 25 + 1 = 46</text>
+    </svg>
+    <figcaption>The preparation of the notebook: four column groups, each with its own chain of steps. 15 numeric columns plus 3 flags, 2 ordinal columns, 25 one-hot columns and 1 frequency column give 46.</figcaption>
+  </figure>
+  <pre class="code" data-title="The whole preparation (notebook cell 54)"><code>numeric_steps = make_pipeline(IterativeImputer(max_iter=20, random_state=SEED, add_indicator=True), StandardScaler())
+ordinal_steps = make_pipeline(SimpleImputer(strategy="most_frequent"), OrdinalEncoder(categories=orders), StandardScaler())
+preparation = ColumnTransformer([
+    ("numeric", numeric_steps, numeric),
+    ("ordinal", ordinal_steps, ordinal),
+    ("nominal", OneHotEncoder(drop="if_binary", handle_unknown="ignore", sparse_output=False), nominal),
+    ("make", make_pipeline(FrequencyEncoder(), StandardScaler()), ["make"]),
+]).set_output(transform="pandas")
+prepared_train = preparation.fit_transform(X_train)
+prepared_test = preparation.transform(X_test)
+prepared_train.shape, prepared_test.shape, prepared_train.isna().sum().sum(), prepared_test.isna().sum().sum()</code></pre>
+  <pre class="output">((150, 46), (51, 46), np.int64(0), np.int64(0))</pre>
+  <table class="tbl compact">
+    <thead><tr><th>Piece</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td><code>make_pipeline(step, step, ...)</code></td><td>Chains steps in order; names are generated (<code>iterativeimputer</code>, <code>standardscaler</code>). <code>Pipeline([("name", step), ...])</code> lets you choose names (needed for <code>set_params</code>) <a class="sref" data-p="53"></a>. In a pipeline each step's <code>transform</code> output feeds the next; the last step may be an estimator.</td></tr>
+      <tr><td><code>IterativeImputer(..., add_indicator=True)</code></td><td>Imputes the 15 numeric columns and <em>appends</em> 3 flag columns (those with gaps in training): 18 columns come out. The scaler then scales all 18, flags included.</td></tr>
+      <tr><td><code>OrdinalEncoder(categories=orders)</code></td><td>Imputer comes first (most frequent door count), then codes in the true order, then the scaler.</td></tr>
+      <tr><td><code>("nominal", OneHotEncoder(...), nominal)</code></td><td>A tuple <code>(name, transformer, columns)</code>: the transformer is applied to these columns only.</td></tr>
+      <tr><td>columns not listed</td><td><code>remainder="drop"</code> is the default: unlisted columns are discarded. <code>remainder="passthrough"</code> keeps them unchanged. Here all 25 feature columns are listed, so nothing remains. <code>make_column_selector(dtype_include="number")</code> selects by type instead of by name.</td></tr>
+      <tr><td><code>.set_output(transform="pandas")</code></td><td>The result is a <code>DataFrame</code> with named columns instead of a bare array. It needs every step to provide <code>get_feature_names_out</code> (hence the hand-written method in <code>FrequencyEncoder</code>) and <code>sparse_output=False</code> in the one-hot encoder.</td></tr>
+      <tr><td><code>fit_transform(X_train)</code> then <code>transform(X_test)</code></td><td>Learn on 150 training cars, then apply to 51 test cars. The test table has the same 46 columns and, thanks to the imputers, no gaps (even for <code>horsepower</code> and <code>peak-rpm</code>, which only the test rows lack).</td></tr>
+    </tbody>
+  </table>
+  <p>Output column names start with the group that produced them: <code>numeric__engine-size</code>, <code>numeric__missingindicator_bore</code>, <code>ordinal__num-of-cylinders</code>, <code>nominal__body-style_sedan</code>, <code>make__make_frequency</code>. Counting by prefix: numeric 18, ordinal 2, nominal 25, make 1.</p>
+
+  <h3>The prepared table</h3>
+  <p>The first five training rows, eight selected columns <a class="sref" data-p="31"></a>:</p>
+  <table class="tbl num compact">
+    <thead><tr><th>row</th><th>numeric__ symboling</th><th>numeric__ normalized-losses</th><th>numeric__ engine-size</th><th>numeric__ missingind. losses</th><th>numeric__ missingind. bore</th><th>numeric__ missingind. stroke</th><th>nominal__ fuel-type_gas</th><th>make__ make_frequency</th></tr></thead>
+    <tbody>
+      <tr><td>149</td><td>-0.70</td><td>-1.36</td><td>-0.86</td><td>-0.43</td><td>-0.14</td><td>-0.14</td><td>1.0</td><td>1.93</td></tr>
+      <tr><td>84</td><td>0.10</td><td>0.08</td><td>-0.38</td><td>-0.43</td><td>-0.14</td><td>-0.14</td><td>1.0</td><td>-0.26</td></tr>
+      <tr><td>133</td><td>0.90</td><td>-0.55</td><td>-0.08</td><td>-0.43</td><td>-0.14</td><td>-0.14</td><td>1.0</td><td>-0.90</td></tr>
+      <tr><td>171</td><td>-1.51</td><td>-1.72</td><td>-0.05</td><td>-0.43</td><td>-0.14</td><td>-0.14</td><td>1.0</td><td>1.93</td></tr>
+      <tr><td>190</td><td>-2.31</td><td>-0.58</td><td>0.46</td><td>-0.43</td><td>-0.14</td><td>-0.14</td><td>1.0</td><td>-0.77</td></tr>
+    </tbody>
+  </table>
+  <p>The 25 columns become <strong>46 numbers with no gaps</strong>. A flag is 0 or 1 <em>before</em> it is scaled; after scaling, "not flagged" becomes -0.43 (the flag mean is 0.15). The fitted steps can be read back <a class="sref" data-p="32"></a>:</p>
+  <pre class="code"><code>fitted_numeric = preparation.named_transformers_["numeric"]          # the fitted group
+names = fitted_numeric[0].get_feature_names_out()                    # step 0: the imputer (names incl. flags)
+pd.Series(fitted_numeric[-1].mean_, index=names).round(2).tail(5)    # step -1: the scaler's learned means</code></pre>
+  <pre class="output">city-mpg                              25.61
+highway-mpg                           31.08
+missingindicator_normalized-losses     0.15
+missingindicator_bore                  0.02
+missingindicator_stroke                0.02
+dtype: float64</pre>
+  <p><code>named_transformers_["numeric"]</code> reaches a fitted group of the column transformer; indexing a pipeline (<code>[0]</code>, <code>[-1]</code>, or <code>named_steps</code>) reaches its steps <a class="sref" data-p="54"></a>. The last three means are the <strong>shares of the training cars with each flag set</strong> (23 of 150 = 0.15 for the losses; 3 of 150 = 0.02 for bore and stroke), because a flag is 0 or 1 before scaling.</p>
+  <p>Check on the test rows (<code>prepared_test.agg(["mean", "std"])</code>, excerpt):</p>
+  <table class="tbl num compact">
+    <thead><tr><th>column</th><th>mean</th><th>std</th></tr></thead>
+    <tbody>
+      <tr><td>numeric__normalized-losses</td><td>0.27</td><td>1.04</td></tr>
+      <tr><td>numeric__engine-size</td><td>0.31</td><td>1.40</td></tr>
+      <tr><td>numeric__horsepower</td><td>0.24</td><td>1.25</td></tr>
+      <tr><td>numeric__missingindicator_normalized-losses</td><td>0.34</td><td>1.25</td></tr>
+      <tr><td>numeric__missingindicator_bore</td><td>-0.00</td><td>1.00</td></tr>
+      <tr><td>make__make_frequency</td><td>-0.39</td><td>0.92</td></tr>
+    </tbody>
+  </table>
+  <p>A scaled training column has mean 0 and SD 1 by construction; a scaled <em>test</em> column departs from both, and the departure is how new cars differ from the training cars: the test cars have larger engines (mean 0.31, SD 1.40 training-SDs) and more missing losses (flag mean 0.34 against 0.15) <a class="sref" data-p="33"></a>.</p>
+
+  <h3>Leakage</h3>
+  <div class="callout def"><strong class="callout-title">Leakage</strong><p>Leakage happens when information from the rows a result is <em>judged on</em> enters the fitting. The test rows stand in for cars the preparation has never seen, so nothing about them may shape it. The reported score then describes easier rows than real new data.</p></div>
+  <p>The notebook fits the <em>same</em> preparation twice, once on all rows (leaky) and once on the training rows only (honest), and compares what was learned:</p>
+  <pre class="code"><code>leaky = clone(preparation).fit(X)           # sees the test cars
+honest = clone(preparation).fit(X_train)    # training cars only</code></pre>
+  <table class="tbl num">
+    <thead><tr><th>Learned value</th><th>Fitted on all rows</th><th>Fitted on training rows</th></tr></thead>
+    <tbody>
+      <tr><td>mean of engine-size</td><td>126.876</td><td>123.960</td></tr>
+      <tr><td>standard deviation of engine-size</td><td>41.443</td><td>37.018</td></tr>
+      <tr><td>share of renault</td><td>0.010</td><td>0.000</td></tr>
+      <tr><td>99th percentile of engine-size (capping bound)</td><td>304.0</td><td>246.2</td></tr>
+      <tr><td>test cars above that bound</td><td>1</td><td>3</td></tr>
+    </tbody>
+  </table>
+  <p>Every learned value moves. The preparation fitted on all rows knows the make <code>renault</code> (which only test cars have) and its scale of the engine size is stretched by the large test engines. The capping bound rises from 246 to 304, so three large test cars look like one <a class="sref" data-p="34"></a>. The effect on the prepared test rows (SD of the scaled test columns, which would be 1 for rows just like the training rows):</p>
+  <table class="tbl num">
+    <thead><tr><th>Scaled test column</th><th>Fitted on all rows</th><th>Fitted on training rows</th></tr></thead>
+    <tbody>
+      <tr><td>numeric__engine-size</td><td>1.25</td><td>1.40</td></tr>
+      <tr><td>numeric__curb-weight</td><td>1.12</td><td>1.18</td></tr>
+      <tr><td>numeric__horsepower</td><td>1.17</td><td>1.25</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Interpretation.</strong> Fitted on the training rows, the preparation shows the test cars as they really are: more spread out than the training cars (SD 1.40 for engine-size), with three engines beyond the training 99th percentile and a make it has never seen. Fitted on all rows, the test cars helped set the scale and the bounds, so they look closer to typical (1.25): any result measured on them is judged on <em>easier</em> rows than new cars are. In a model, this optimism hides as a test score that is better than the score on real new data.</p>
+  <p><strong>Why a pipeline prevents it.</strong> A pipeline is one object fitted on whatever rows it is given. You fit it on the training rows and only <code>transform</code> the test rows; any procedure that later splits the training rows again (cross-validation) re-fits the whole preparation on each part, so held-out rows never shape it. If you scale before cross-validation, every fold's held-out rows have already helped compute the mean and SD: leakage inside the validation.</p>
+  <div class="callout exam"><strong class="callout-title">Every form of leakage to recognise</strong>
+    <ul>
+      <li><strong>Scaler, imputer, power transformer fitted on all rows</strong> before the split (mean, SD, median, range, lambda come from test rows as well). Measured: SD of engine-size 41.4 vs 37.0.</li>
+      <li><strong>Category list or frequency table from all rows</strong> (renault gets share 0.010 instead of 0): the encoder "knows" categories that only the test cars have.</li>
+      <li><strong>Capping/outlier bounds from all rows</strong> (99th percentile 304 vs 246).</li>
+      <li><strong>Re-fitting on the test rows</strong> (<code>fit_transform(X_test)</code> or <code>scaler.fit(X_test)</code>): the test rows are scaled by their own statistics, which removes the signal of how they differ.</li>
+      <li><strong>Preparation outside cross-validation</strong>: held-out folds shape the fit.</li>
+      <li><strong>Interpolation or filling across the train/test boundary of a time series</strong>: the past is filled with future values.</li>
+      <li><strong>Hyperparameters chosen on the test set</strong>, and <strong>target leakage</strong> (a feature computed from the response).</li>
+      <li>Not a leak: dropping rows without a price before the split (a rule applied to each row alone, no statistic across rows).</li>
+    </ul></div>
+
+  <div class="widget" id="w-leak">
+    <div class="widget-title">Spot the leak</div>
+    <div class="widget-body">
+      <div class="controls">
+        <button class="btn small" type="button" data-action="prev">Previous</button>
+        <button class="btn small" type="button" data-action="next">Next</button>
+        <button class="btn small" type="button" data-action="none">There is no leak here</button>
+        <button class="btn small" type="button" data-action="reset">Restart</button>
+      </div>
+      <div class="leak-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="score"></b><span>correct so far</span></div>
+        <div class="stat"><b data-out="pos"></b><span>scenario</span></div>
+      </div>
+      <p class="note">Click the line that leaks test information into the preparation, or press "There is no leak here". Two of the seven scenarios are clean, and one of them looks suspicious but is fine.</p>
+    </div>
+  </div>
+
+  <h3>Fitting without leakage: who receives which rows</h3>
+  <table class="tbl compact">
+    <thead><tr><th>Call <a class="sref" data-p="55"></a></th><th>Rows it receives</th></tr></thead>
+    <tbody>
+      <tr><td><code>fit</code>, <code>fit_transform</code></td><td>The training rows only.</td></tr>
+      <tr><td><code>transform</code></td><td>The training rows, the test rows, or any new rows.</td></tr>
+      <tr><td><code>clone(step)</code></td><td>Copies a step <em>unfitted</em> with the same parameters, so the same preparation can be fitted on other rows (the leaky / honest comparison; also what cross-validation does internally).</td></tr>
+    </tbody>
+  </table>
+  <p>Every statistic a step learns (a median, a category list, a scale, a capping bound) comes from the rows passed to <code>fit</code>. Fitted attributes end with an underscore: <code>statistics_</code>, <code>mean_</code>, <code>scale_</code>, <code>categories_</code>, <code>lambdas_</code>, <code>shares_</code>.</p>
+
+  <h3>The decisions, with their reasons</h3>
+  <table class="tbl">
+    <thead><tr><th>Columns</th><th>Decision</th><th>Reason <a class="sref" data-p="35"></a></th></tr></thead>
+    <tbody>
+      <tr><td><code>price</code></td><td>Rows without it are dropped.</td><td>A car without the response can neither train nor test a model of it.</td></tr>
+      <tr><td><code>normalized-losses</code></td><td>Imputed from the other columns and flagged.</td><td>The gaps depend on the make, so they are not MCAR; the flag keeps the absence visible.</td></tr>
+      <tr><td><code>bore</code>, <code>stroke</code></td><td>Imputed and flagged.</td><td>A rotary engine has no bore and no stroke: the flag marks the cars whose value does not exist.</td></tr>
+      <tr><td><code>horsepower</code>, <code>peak-rpm</code></td><td>Imputed from the other columns.</td><td>The iterative imputer misses a hidden horsepower by about a third of what the median misses.</td></tr>
+      <tr><td><code>num-of-doors</code>, <code>num-of-cylinders</code></td><td>Filled with the most frequent value and encoded in their order.</td><td>The counts have an order, which an alphabetical encoding would break.</td></tr>
+      <tr><td>The nominal labels</td><td>One-hot encoded: one column for a binary label, zeros for an unseen category.</td><td>No order, so each category gets its own column; the seven labels need only 25 of them.</td></tr>
+      <tr><td><code>make</code></td><td>Frequency encoded.</td><td>22 makes, several with one or two cars, would add a column for each; an unseen make gets share 0.</td></tr>
+      <tr><td>Diesel compression ratios, large engines</td><td>Kept.</td><td>They are correct values, explained by fuel type and by car size.</td></tr>
+      <tr><td>Every column</td><td>Standardized.</td><td>Columns in pounds, inches and shares become comparable for distances and penalties.</td></tr>
+      <tr><td>Every learned value</td><td>Learned from the training rows inside one pipeline.</td><td>Fitted on all rows, the preparation makes the test cars look more ordinary than new cars.</td></tr>
+    </tbody>
+  </table>
+
+  <div class="quiz" data-section="s9"></div>
+</section>
+
+<section id="s10">
+  <h2>Summary, decision guide and exam-style tasks</h2>
+  <h3>The order of operations</h3>
+  <ol class="steps">
+    <li><strong>Load</strong> with <code>na_values</code> for disguised gaps; check <code>dtypes</code>, <code>describe()</code>, <code>isna().sum()</code>.</li>
+    <li><strong>Understand</strong> each gap: structural, clustered by an observed column (<code>isna().groupby(col).mean()</code>), MCAR / MAR / MNAR.</li>
+    <li><strong>Drop</strong> rows without the response (row-wise rule, no leakage) and <strong>split</strong> (<code>train_test_split</code>, <code>random_state</code>; <code>shuffle=False</code> for time; <code>stratify</code> for classes).</li>
+    <li><strong>Fit on train</strong>: impute (+ flags), handle outliers (keep / cap / transform), encode (ordinal in order, one-hot, frequency), scale or power-transform.</li>
+    <li><strong>Pipeline</strong>: <code>ColumnTransformer</code> + <code>make_pipeline</code>, <code>fit_transform</code> on train, <code>transform</code> on test; read back with <code>named_transformers_</code>.</li>
+    <li><strong>Record</strong> every decision with a reason the data support.</li>
+  </ol>
+
+  <h3>Decision guide</h3>
+  <table class="tbl compact">
+    <thead><tr><th>Problem</th><th>Tool</th><th>Watch out</th></tr></thead>
+    <tbody>
+      <tr><td>"?" or -999 in the file</td><td><code>na_values=[...]</code></td><td>Otherwise a numeric column is text, or a sentinel enters the mean.</td></tr>
+      <tr><td>Response missing</td><td><code>dropna(subset=[...])</code></td><td>Never impute the target.</td></tr>
+      <tr><td>Few MCAR gaps</td><td><code>dropna()</code> or <code>SimpleImputer</code></td><td>Check what is lost (rows, groups).</td></tr>
+      <tr><td>Skewed numeric gap</td><td><code>SimpleImputer(strategy="median")</code></td><td>Variance shrinks, correlations weaken.</td></tr>
+      <tr><td>Related columns, MAR</td><td><code>KNNImputer</code> (scaled), <code>IterativeImputer</code></td><td>KNN needs scaled columns; Iterative needs the experimental import.</td></tr>
+      <tr><td>Absence informative or value non-existent</td><td><code>add_indicator=True</code></td><td>Only columns with gaps in <em>training</em> get a flag.</td></tr>
+      <tr><td>Time series gap</td><td><code>asfreq</code>, <code>interpolate(method="time", limit=)</code>, <code>ffill</code>, <code>fillna(0)</code></td><td>Match the fill to what the gap means; long gaps invent data.</td></tr>
+      <tr><td>Outlier, one column</td><td>IQR fences (skewed) or z (normal)</td><td>z-scores are masked by the outliers themselves.</td></tr>
+      <tr><td>Outlier, many columns</td><td><code>IsolationForest</code>, <code>LocalOutlierFactor</code></td><td><code>contamination</code> is a choice; LOF needs scaled data.</td></tr>
+      <tr><td>Real but extreme value</td><td>keep / <code>clip</code> at training bounds / log or power</td><td>Remove only errors.</td></tr>
+      <tr><td>Ordered labels</td><td><code>OrdinalEncoder(categories=[[...]])</code></td><td>Alphabetical default breaks the order.</td></tr>
+      <tr><td>Unordered labels</td><td><code>OneHotEncoder(handle_unknown="ignore", drop="if_binary", sparse_output=False)</code></td><td>Never integer-code a nominal label.</td></tr>
+      <tr><td>Many rare categories</td><td>frequency encoding, or <code>min_frequency</code></td><td>Unseen category gets 0.</td></tr>
+      <tr><td>Different units</td><td><code>StandardScaler</code> (default), <code>RobustScaler</code> (outliers), <code>MinMaxScaler</code> (bounded)</td><td>Fit on train only; trees do not need it.</td></tr>
+      <tr><td>Skewed column</td><td><code>PowerTransformer</code> (box-cox, yeo-johnson), <code>np.log</code></td><td>Box-Cox needs positive values.</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Exam-style code tasks</h3>
+  <details class="reveal task">
+    <summary>Task 1. Find the bug. The student wants an honest test score.<pre class="code"><code>scaler = StandardScaler()
+X_scaled = scaler.fit_transform(X)
+X_train, X_test, y_train, y_test = train_test_split(X_scaled, y, test_size=0.25, random_state=0)</code></pre></summary>
+    <p>Line 2 fits the scaler (mean and SD) on all rows before the split, so the test rows help set the scale: leakage. Fix: split first, then <code>scaler.fit_transform(X_train)</code> and <code>scaler.transform(X_test)</code>, or better a <code>make_pipeline(StandardScaler(), model)</code> fitted on the training rows.</p>
+  </details>
+  <details class="reveal task">
+    <summary>Task 2. Write a <code>ColumnTransformer</code> that median-imputes and standardizes <code>["a", "b"]</code>, one-hot encodes <code>["c"]</code> with unseen categories as zeros, and drops everything else; then apply it to train and test.</summary>
+    <pre class="code"><code>prep = ColumnTransformer([
+    ("num", make_pipeline(SimpleImputer(strategy="median"), StandardScaler()), ["a", "b"]),
+    ("cat", OneHotEncoder(handle_unknown="ignore", sparse_output=False), ["c"]),
+], remainder="drop").set_output(transform="pandas")
+train_prepared = prep.fit_transform(X_train)
+test_prepared = prep.transform(X_test)</code></pre>
+    <p><code>remainder="drop"</code> is the default. <code>fit_transform</code> only on train; <code>transform</code> on test.</p>
+  </details>
+  <details class="reveal task">
+    <summary>Task 3. Training values of a column are 2, 4, 6, 8 (no gaps). Test values are 10, 20. Compute the standard-scaled and the min-max-scaled test values, with the scalers fitted on the training values.</summary>
+    <p>Standard: mean 5, population SD \(\sqrt{5} = 2.236\): \((10-5)/2.236 = 2.236\) and \((20-5)/2.236 = 6.708\). Min-max: range 2 to 8 (width 6): \((10-2)/6 = 1.333\) and \((20-2)/6 = 3.0\). Values outside [0, 1] are normal for test rows.</p>
+  </details>
+  <details class="reveal task">
+    <summary>Task 4. Which imputation and encoding would you choose for: (a) <code>bore</code> of a rotary engine; (b) the make with 22 values; (c) the number of cylinders; (d) the price?</summary>
+    <p>(a) The value does not exist: impute (iterative or a constant) <em>and</em> add a flag. (b) Frequency encoding (one-hot would add 22 columns, several with one or two cars; unseen make = share 0). (c) <code>OrdinalEncoder(categories=[["two", "three", "four", "five", "six", "eight", "twelve"]])</code>, order stated explicitly. (d) Do not impute: drop rows without a price; keep the response in dollars in the prepared table.</p>
+  </details>
+  <details class="reveal task">
+    <summary>Task 5. The IQR rule flags all diesel cars as outliers in <code>compression-ratio</code>, and z-score flags none. Explain and decide.</summary>
+    <p>Diesels compress air about twice as much as petrol engines (about 22 against 9). Quartiles are robust and the IQR is small (0.7), so the fences (7.65, 10.45) flag all 18 diesels. The 18 diesels inflate the mean and SD (10.44, 4.35), so the z cut-off of 23.5 lies above the maximum 23: masking. The values are correct and <code>fuel-type</code> explains them: keep them. A flag from a detection rule is for inspection, not a verdict.</p>
+  </details>
+
+  <div class="quiz" data-section="s10"></div>
+</section>
+
+</main>
+<script src="../assets/manifest.js"></script>
+<script src="../assets/app.js"></script>
+<script>
+VNP.onReady(function () {
+  const S = VNP.stats;
+  // ---------- w-mech: missingness simulator ----------
+  (function () {
+    const root = document.querySelector('#w-mech');
+    const plot = VNP.plot(root.querySelector('.plot-host'), { w: 640, h: 300, x: [50, 260], y: [30, 230], xlabel: 'engine size', ylabel: 'horsepower', xticks: 6, yticks: 5 });
+    let seed = 11, data = [];
+    function gen() {
+      const r = S.rng(seed), g = function () { return S.randn(r); };
+      data = [];
+      for (let i = 0; i < 200; i++) {
+        const size = Math.min(330, Math.max(65, 118 + 40 * g()));
+        const hp = Math.min(285, Math.max(45, 18 + 0.74 * size + 15 * g()));
+        data.push({ size: size, hp: hp, u: r() });
+      }
+    }
+    gen();
+    VNP.widget('#w-mech', function (v, el, action) {
+      if (action === 'resample') { seed = (seed * 7 + 3) % 9973; gen(); }
+      const n = data.length, k = Math.round(n * v.frac / 100);
+      const idx = data.map(function (_, i) { return i; });
+      let order;
+      if (v.mech === 'mcar') order = idx.slice().sort(function (a, b) { return data[a].u - data[b].u; });
+      else if (v.mech === 'mar') order = idx.slice().sort(function (a, b) { return data[b].size - data[a].size; });
+      else order = idx.slice().sort(function (a, b) { return data[b].hp - data[a].hp; });
+      const hid = {}; for (let j = 0; j < k; j++) hid[order[j]] = true;
+      const obs = [], all = data.map(function (d) { return d.hp; });
+      for (let i = 0; i < n; i++) if (!hid[i]) obs.push(data[i].hp);
+      const om = obs.length ? S.mean(obs) : 0;
+      const filled = data.map(function (d, i) { return hid[i] ? om : d.hp; });
+      plot.clear();
+      if (v.fill) plot.hline(om, { color: 'var(--c2)' });
+      plot.dots(data.filter(function (_, i) { return !hid[i]; }).map(function (d) { return [d.size, d.hp]; }), { r: 3, color: 'var(--c1)', opacity: .8 });
+      const hidden = data.filter(function (_, i) { return hid[i]; });
+      if (v.fill) plot.dots(hidden.map(function (d) { return [d.size, om]; }), { r: 3.5, color: 'var(--c2)', opacity: .8 });
+      else hidden.forEach(function (d) { plot.text(d.size, d.hp, '×', { anchor: 'middle', dy: 4, size: 13, color: 'var(--bad)' }); });
+      VNP.out(el, { tmean: S.mean(all), omean: om, bias: om - S.mean(all), tsd: S.sd(all, 0), osd: v.fill ? S.sd(filled, 0) : (obs.length > 1 ? S.sd(obs, 0) : 0) }, 1);
+    });
+  })();
+
+  // ---------- w-imp: imputers on a scatter ----------
+  (function () {
+    const root = document.querySelector('#w-imp');
+    const plot = VNP.plot(root.querySelector('.plot-host'), { w: 640, h: 300, x: [-3.2, 3.2], y: [-3.6, 3.6], xlabel: 'x (an observed column)', ylabel: 'y (some values hidden)', xticks: 7, yticks: 7 });
+    let seed = 5, base = [];
+    function gen() {
+      const r = S.rng(seed), g = function () { return S.randn(r); }; base = [];
+      for (let i = 0; i < 60; i++) base.push({ x: g(), e: g(), u: r() });
+    }
+    gen();
+    VNP.widget('#w-imp', function (v, el, action) {
+      if (action === 'resample') { seed = (seed * 5 + 7) % 9973; gen(); }
+      const rho = v.rho, s = Math.sqrt(Math.max(0, 1 - rho * rho));
+      const pts = base.map(function (b) { return { x: b.x, y: rho * b.x + s * b.e, hid: b.u < v.frac / 100 }; });
+      const obs = pts.filter(function (p) { return !p.hid; });
+      const hid = pts.filter(function (p) { return p.hid; });
+      let fit = null;
+      if (v.method === 'reg' && obs.length > 2) fit = S.linreg(obs.map(function (p) { return p.x; }), obs.map(function (p) { return p.y; }));
+      const oy = obs.map(function (p) { return p.y; });
+      hid.forEach(function (p) {
+        let f = 0;
+        if (v.method === 'mean') f = oy.length ? S.mean(oy) : 0;
+        else if (v.method === 'median') f = oy.length ? S.median(oy) : 0;
+        else if (v.method === 'knn') {
+          const near = obs.slice().sort(function (a, b) { return Math.abs(a.x - p.x) - Math.abs(b.x - p.x); }).slice(0, 3);
+          f = near.length ? S.mean(near.map(function (q) { return q.y; })) : 0;
+        } else f = fit ? fit.intercept + fit.slope * p.x : 0;
+        p.f = f;
+      });
+      const xs = pts.map(function (p) { return p.x; });
+      const full = pts.map(function (p) { return p.y; });
+      const filled = pts.map(function (p) { return p.hid ? p.f : p.y; });
+      plot.clear();
+      plot.dots(obs.map(function (p) { return [p.x, p.y]; }), { r: 3.2, color: 'var(--c1)', opacity: .75 });
+      plot.dots(hid.map(function (p) { return [p.x, p.y]; }), { r: 5, color: 'transparent', stroke: 'var(--ink-3)', opacity: .7 });
+      plot.dots(hid.map(function (p) { return [p.x, p.f]; }), { r: 3.8, color: 'var(--c2)', opacity: .95 });
+      hid.forEach(function (p) { plot.seg(p.x, p.y, p.x, p.f, { color: 'var(--c2)', width: 1, dash: '2 3' }); });
+      VNP.out(el, {
+        rho0: S.corr(xs, full), rho1: S.sd(filled) > 0 ? S.corr(xs, filled) : 0,
+        sd0: S.sd(full), sd1: S.sd(filled),
+        mae: hid.length ? S.mean(hid.map(function (p) { return Math.abs(p.f - p.y); })) : 0
+      }, 2);
+    });
+  })();
+
+  // ---------- w-interp ----------
+  (function () {
+    const root = document.querySelector('#w-interp');
+    const plot = VNP.plot(root.querySelector('.plot-host'), { w: 640, h: 300, x: [0, 96], y: [-5, 95], xlabel: 'hour', ylabel: 'rentals per hour', xticks: 9, yticks: 5 });
+    const r = S.rng(3), g = function () { return S.randn(r); }, N = 96, base = [];
+    for (let t = 0; t < N; t++) base.push(Math.max(1, 42 + 34 * Math.sin(2 * Math.PI * (t - 9) / 24) + 4 * g()));
+    VNP.widget('#w-interp', function (v, el) {
+      const len = Math.max(2, Math.round(v.len)), start = 56;
+      const gaps = [[18, 19], [40, 42], [start, Math.min(N - 2, start + len - 1)]];
+      const truth = base.slice();
+      if (v.closed) for (let t = gaps[2][0]; t <= gaps[2][1]; t++) truth[t] = 0;
+      const miss = new Array(N).fill(false);
+      gaps.forEach(function (gp) { for (let t = gp[0]; t <= gp[1]; t++) miss[t] = true; });
+      const filled = truth.map(function (x, t) { return miss[t] ? null : x; });
+      gaps.forEach(function (gp) {
+        const a = gp[0], b = gp[1], left = truth[a - 1], right = truth[b + 1];
+        for (let t = a; t <= b; t++) {
+          const pos = t - a + 1;
+          let val = null;
+          if (v.method === 'linear') val = left + (right - left) * pos / (b - a + 2);
+          else if (v.method === 'limit') val = pos <= 3 ? left + (right - left) * pos / (b - a + 2) : null;
+          else if (v.method === 'ffill') val = left;
+          else if (v.method === 'bfill') val = right;
+          else val = 0;
+          filled[t] = val;
+        }
+      });
+      plot.clear();
+      gaps.forEach(function (gp) { plot.rect(gp[0] - 0.5, -5, gp[1] + 0.5, 95, { color: 'var(--warn)', opacity: .13 }); });
+      plot.line(truth.map(function (x, t) { return [t, x]; }), { color: 'var(--ink-3)', width: 1.5, dash: '4 3' });
+      plot.dots(truth.map(function (x, t) { return [t, x]; }).filter(function (_, t) { return !miss[t]; }), { r: 2.6, color: 'var(--c1)' });
+      const fd = [], left = [];
+      let cells = 0, errs = [];
+      for (let t = 0; t < N; t++) if (miss[t]) {
+        cells++;
+        if (filled[t] === null) left.push(t); else { fd.push([t, filled[t]]); errs.push(Math.abs(filled[t] - truth[t])); }
+      }
+      plot.dots(fd, { r: 3.4, color: 'var(--c2)' });
+      left.forEach(function (t) { plot.text(t, 0, '×', { anchor: 'middle', dy: 4, size: 12, color: 'var(--bad)' }); });
+      VNP.out(el, { cells: cells, left: left.length, mae: errs.length ? S.mean(errs) : 0, maxerr: errs.length ? Math.max.apply(null, errs) : 0 }, 1);
+      VNP.out(el, { cells: cells, left: left.length }, 0);
+    });
+  })();
+
+  // ---------- w-out: fences, z-limits, clipping ----------
+  (function () {
+    const root = document.querySelector('#w-out');
+    const plot = VNP.plot(root.querySelector('.plot-host'), { w: 640, h: 220, x: [5, 65], y: [0, 1], xlabel: 'compression ratio', ylabel: '', xticks: 13, yticks: 0, grid: false });
+    const r = S.rng(21), g = function () { return S.randn(r); }, ord = [], dsl = [];
+    for (let i = 0; i < 60; i++) ord.push(Math.min(10.4, Math.max(7, 9 + 0.7 * g())));
+    for (let i = 0; i < 25; i++) dsl.push(Math.min(23, Math.max(21, 22 + 0.8 * g())));
+    VNP.widget('#w-out', function (v, el) {
+      const a = ord.concat(dsl.slice(0, v.k), [v.ext]);
+      const q1 = S.quantile(a, 0.25), q3 = S.quantile(a, 0.75), iqr = q3 - q1;
+      const lo = q1 - 1.5 * iqr, hi = q3 + 1.5 * iqr;
+      const m = S.mean(a), sd = S.sd(a, 0);
+      const flagged = a.map(function (x) { return x < lo || x > hi; });
+      const zf = a.map(function (x) { return sd > 0 && Math.abs((x - m) / sd) > 3; });
+      let shown = a;
+      if (+v.clip > 0) {
+        const cl = S.quantile(a, v.clip / 100), ch = S.quantile(a, 1 - v.clip / 100);
+        shown = a.map(function (x) { return Math.min(ch, Math.max(cl, x)); });
+      }
+      plot.clear();
+      plot.rect(lo, 0, hi, 1, { color: 'var(--good)', opacity: .1 });
+      plot.seg(lo, 0, lo, 1, { color: 'var(--warn)', width: 2 });
+      plot.seg(hi, 0, hi, 1, { color: 'var(--warn)', width: 2 });
+      plot.seg(m + 3 * sd, 0, m + 3 * sd, 1, { color: 'var(--c4)', width: 1.5, dash: '5 4' });
+      plot.seg(m - 3 * sd, 0, m - 3 * sd, 1, { color: 'var(--c4)', width: 1.5, dash: '5 4' });
+      plot.text(hi, 0.96, 'IQR fence', { anchor: 'start', dx: 4, size: 11, color: 'var(--warn)' });
+      plot.text(m + 3 * sd, 0.86, 'mean + 3 SD', { anchor: 'start', dx: 4, size: 11, color: 'var(--c4)' });
+      plot.dots(shown.map(function (x, i) { return [x, 0.12 + 0.7 * ((i * 0.618) % 1)]; }), { r: 3.4, color: function (p, i) { return flagged[i] ? 'var(--bad)' : 'var(--c1)'; }, opacity: .8 });
+      VNP.out(el, { niqr: flagged.filter(Boolean).length, nz: zf.filter(Boolean).length }, 0);
+      VNP.out(el, { zcut: m + 3 * sd, sd: S.sd(shown, 0) }, 2);
+      el.querySelector('[data-out=fences]').textContent = lo.toFixed(2) + ' to ' + hi.toFixed(2);
+    });
+  })();
+
+  // ---------- w-scale ----------
+  (function () {
+    const root = document.querySelector('#w-scale');
+    const plot = VNP.plot(root.querySelector('.plot-host'), { w: 640, h: 210, x: [-1, 1], y: [0, 1], xlabel: 'value after transform and scaling', ylabel: '', xticks: 7, yticks: 0, grid: false });
+    const r = S.rng(8), g = function () { return S.randn(r); }, ord = [];
+    for (let i = 0; i < 40; i++) ord.push(Math.min(10.4, Math.max(7, 9 + 0.7 * g())));
+    function skew(a) { const m = S.mean(a), s = S.sd(a, 0); if (!(s > 0)) return 0; return S.mean(a.map(function (x) { return Math.pow((x - m) / s, 3); })); }
+    function bc(a, l) { return a.map(function (x) { return Math.abs(l) < 1e-9 ? Math.log(x) : (Math.pow(x, l) - 1) / l; }); }
+    VNP.widget('#w-scale', function (v, el) {
+      let a = ord.concat([v.ext]), lam = null;
+      if (v.tr === 'log') a = a.map(Math.log);
+      else if (v.tr === 'power') {
+        let best = 1, bs = 1e9;
+        for (let l = -4; l <= 4.0001; l += 0.02) { const t = Math.abs(skew(bc(a, l))); if (t < bs) { bs = t; best = l; } }
+        lam = best; a = bc(a, best);
+      }
+      let out;
+      if (v.sc === 'standard') { const m = S.mean(a), s = S.sd(a, 0) || 1; out = a.map(function (x) { return (x - m) / s; }); }
+      else if (v.sc === 'minmax') { const lo = Math.min.apply(null, a), hi = Math.max.apply(null, a), w = (hi - lo) || 1; out = a.map(function (x) { return (x - lo) / w; }); }
+      else { const md = S.median(a), iq = (S.quantile(a, .75) - S.quantile(a, .25)) || 1e-9; out = a.map(function (x) { return (x - md) / iq; }); }
+      const lo = Math.min.apply(null, out), hi = Math.max.apply(null, out), pad = (hi - lo) * 0.06 || 0.5;
+      plot.domain({ x: [lo - pad, hi + pad], y: [0, 1] });
+      plot.clear();
+      const ordv = out.slice(0, 40), ext = out[40];
+      plot.dots(ordv.map(function (x, i) { return [x, 0.15 + 0.65 * ((i * 0.618) % 1)]; }), { r: 3.4, color: 'var(--c1)', opacity: .8 });
+      plot.dots([[ext, 0.5]], { r: 6, color: 'var(--bad)' });
+      plot.text(ext, 0.62, 'extreme car', { anchor: 'middle', size: 11, color: 'var(--bad)' });
+      VNP.out(el, { width: Math.max.apply(null, ordv) - Math.min.apply(null, ordv), ext1: ext, skew: skew(a) }, 2);
+      el.querySelector('[data-out=lam]').textContent = lam === null ? 'n/a' : lam.toFixed(2);
+    });
+  })();
+
+  // ---------- w-enc ----------
+  (function () {
+    const root = document.querySelector('#w-enc');
+    const host = root.querySelector('.plot-host');
+    const fuelCats = ['diesel', 'gas'], bodyCats = ['convertible', 'hardtop', 'hatchback', 'sedan', 'wagon'];
+    const explicit = ['two', 'three', 'four', 'five', 'six', 'eight', 'twelve'], alpha = ['eight', 'five', 'four', 'six', 'three', 'two'];
+    VNP.widget('#w-enc', function (v, el) {
+      let cols = [];
+      const fcols = v.drop === 'none' ? fuelCats : fuelCats.slice(1);
+      fcols.forEach(function (c) { cols.push(['fuel-type_' + c, 'fuel-type', c]); });
+      const bcols = v.drop === 'first' ? bodyCats.slice(1) : bodyCats;
+      bcols.forEach(function (c) { cols.push(['body-style_' + c, 'body-style', c]); });
+      const unseen = bodyCats.indexOf(v.body) < 0;
+      let msg = 'ok', vals = [];
+      if (unseen && v.unk === 'error') {
+        msg = 'ValueError: Found unknown categories [\'' + v.body + '\'] in column 1 during transform';
+        vals = cols.map(function () { return '-'; });
+      } else {
+        vals = cols.map(function (c) { return c[1] === 'fuel-type' ? (c[2] === v.fuel ? 1 : 0) : (c[2] === v.body ? 1 : 0); });
+        if (unseen) msg = 'zeros in all body-style columns' + (v.drop === 'first' ? ' (same as the dropped category!)' : '');
+        else if (v.drop === 'first' && v.body === 'convertible') msg = 'convertible is the dropped reference: all zeros';
+      }
+      const cats = v.ord === 'explicit' ? explicit : alpha, idx = cats.indexOf(v.cyl);
+      let code = idx >= 0 ? String(idx) : 'ValueError (unseen)';
+      let h = '<table class="tbl compact"><thead><tr>' + cols.map(function (c) { return '<th>' + c[0] + '</th>'; }).join('') + '</tr></thead><tbody><tr>' + vals.map(function (x) { return '<td class="num' + (x === 1 ? ' hi' : '') + '">' + x + '</td>'; }).join('') + '</tr></tbody></table>';
+      h += '<p class="note">Ordinal categories_ = [' + cats.join(', ') + '] : ' + v.cyl + ' gets code ' + (idx >= 0 ? idx : 'none, an error') + '.</p>';
+      host.innerHTML = h;
+      VNP.out(el, { ncols: cols.length, code: code, msg: msg }, 0);
+    });
+  })();
+
+  // ---------- w-leak: spot the leak ----------
+  (function () {
+    const root = document.querySelector('#w-leak');
+    const host = root.querySelector('.leak-host');
+    const SC = [
+      { lines: ['scaler = StandardScaler()', 'X_scaled = scaler.fit_transform(X)', 'X_train, X_test = train_test_split(X_scaled, test_size=0.25, random_state=0)'], leak: 1,
+        why: 'The scaler learns mean and SD from all rows, test rows included, before the split. Split first, then fit_transform on the training rows and transform the test rows.' },
+      { lines: ['X_train, X_test = train_test_split(X, test_size=0.25, random_state=0)', 'imp = SimpleImputer(strategy="median")', 'train_filled = imp.fit_transform(X_train)', 'test_filled = imp.fit_transform(X_test)'], leak: 3,
+        why: 'fit_transform on the test rows re-fits the imputer: the test gaps are filled with test medians instead of the training medians. Test rows must only be transformed (imp.transform(X_test)).' },
+      { lines: ['X_train, X_test = train_test_split(X, test_size=0.25, random_state=0)', 'low, high = X["engine-size"].quantile([0.01, 0.99])', 'X_test["engine-size"] = X_test["engine-size"].clip(low, high)'], leak: 1,
+        why: 'The capping bounds come from all rows. In the notebook the 99th percentile is 304 on all rows against 246.2 on the training rows. Use X_train["engine-size"].quantile(...).' },
+      { lines: ['X_train, X_test = train_test_split(X, test_size=0.25, random_state=0)', 'prep = make_pipeline(SimpleImputer(strategy="median"), StandardScaler())', 'train_ready = prep.fit_transform(X_train)', 'test_ready = prep.transform(X_test)'], leak: -1,
+        why: 'Clean: split first, fit_transform on the training rows only, transform on the test rows.' },
+      { lines: ['cars = cars.dropna(subset=["price"]).reset_index(drop=True)', 'X, y = cars.drop(columns="price"), cars["price"]', 'X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.25, random_state=0)'], leak: -1,
+        why: 'Clean, although it happens before the split: the rule "drop a row without a price" looks at each row alone and learns no statistic across rows, so nothing flows between train and test.' },
+      { lines: ['rentals = rentals.asfreq("h")', 'filled = rentals.interpolate(method="time")', 'train, test = filled[:"2012-06-30"], filled["2012-07-01":]'], leak: 1,
+        why: 'Interpolation uses the neighbour on both sides. A gap at the end of the training period is filled with values from the test period (the future). Split by time first, and fill each part on its own.' },
+      { lines: ['X_scaled = StandardScaler().fit_transform(X_train)', 'scores = cross_val_score(model, X_scaled, y_train, cv=5)'], leak: 0,
+        why: 'The scaler is fitted on the whole training set before cross-validation, so every validation fold has already shaped the mean and SD. Put the scaler inside make_pipeline(StandardScaler(), model) so each fold re-fits it.' }
+    ];
+    let i = 0, score = 0, done = [], msg = '';
+    function esc(s) { return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+    function draw(el) {
+      const sc = SC[i], d = done[i];
+      let h = '<div style="font-family:var(--mono, monospace);font-size:13px">';
+      sc.lines.forEach(function (ln, k) {
+        let bg = 'var(--surface-2)';
+        if (d !== undefined) { if (k === sc.leak) bg = 'var(--bad-soft)'; else if (k === d.pick) bg = 'var(--warn-soft)'; }
+        h += '<div class="leak-line" data-k="' + k + '" style="cursor:pointer;padding:6px 10px;margin:3px 0;border-radius:6px;background:' + bg + ';white-space:pre-wrap;border:1px solid var(--line)">' + esc(ln) + '</div>';
+      });
+      h += '</div>';
+      if (d !== undefined) h += '<p class="note"><strong>' + (d.ok ? 'Correct. ' : 'Not quite. ') + '</strong>' + esc(sc.why) + '</p>';
+      host.innerHTML = h;
+      VNP.out(el, { score: score + ' / ' + done.filter(function (x) { return x; }).length, pos: (i + 1) + ' of ' + SC.length }, 0);
+    }
+    function answer(pick, el) {
+      if (done[i] !== undefined) return;
+      const ok = pick === SC[i].leak;
+      done[i] = { pick: pick, ok: ok };
+      if (ok) score++;
+      draw(el);
+    }
+    VNP.widget('#w-leak', function (v, el, action) {
+      if (action === 'next') i = Math.min(SC.length - 1, i + 1);
+      else if (action === 'prev') i = Math.max(0, i - 1);
+      else if (action === 'reset') { i = 0; score = 0; done = []; }
+      else if (action === 'none') answer(-1, el);
+      draw(el);
+    });
+    host.addEventListener('click', function (e) {
+      const t = e.target.closest('.leak-line'); if (!t) return;
+      answer(parseInt(t.getAttribute('data-k'), 10), root);
+    });
+  })();
+
+});
+</script>
+</body>
+</html>

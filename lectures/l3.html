@@ -1,0 +1,1075 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>L3 · Exploratory analysis, statistics and inference — I2DS exam prep</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-page="l3">
+<main class="page">
+
+<header class="page-head">
+  <p class="eyebrow">Lecture 3</p>
+  <h1>Exploratory analysis, statistics and inference</h1>
+  <p class="lede">Describe one variable, model it with the normal curve, relate two variables honestly, then move from one sample to the population: standard errors, confidence intervals, the bootstrap and hypothesis tests. This is the calculation-heavy lecture: every formula below is worked through with the lecture's own numbers.</p>
+</header>
+
+<div class="callout key">
+  <strong class="callout-title">What you must know for the exam</strong>
+  <ul>
+    <li>Name a variable's type (nominal, ordinal, discrete, continuous) and pick the right summary and chart; read histograms and box plots.</li>
+    <li>Compute by hand the mean, median, variance and SD (divide by \( n-1 \)), quartiles, IQR and the 1.5·IQR fences.</li>
+    <li>Use \( N(\mu,\sigma^2) \), z-scores and the 68–95–99.7 rule; state the CLT and \( SE=\sigma/\sqrt n \).</li>
+    <li>Interpret r and Spearman's ρ; explain why correlation is not causation; recognise Simpson's paradox; spot misleading charts.</li>
+    <li>Build a bootstrap percentile interval and a t interval, and say <em>correctly</em> what "95 % confidence" means.</li>
+    <li>Run the five steps of a test (t and χ²), compute t, χ² and df, interpret p, and explain type I, type II errors and power.</li>
+    <li>Review an AI-generated exploratory analysis with the six-point checklist.</li>
+  </ul>
+</div>
+
+<section id="s1">
+  <h2>Describing one variable</h2>
+  <p>Before any formula, ask three questions: <strong>what type</strong> of variable is it, <strong>what shape</strong> does its distribution have, and <strong>which numbers</strong> summarise it honestly? The whole lecture is built on one running example, a food-delivery company. <a class="sref" data-p="4-6"></a></p>
+
+  <h3>Key words and notation</h3>
+  <table class="tbl compact">
+    <thead><tr><th>Term</th><th>Meaning</th><th>Food-delivery example</th></tr></thead>
+    <tbody>
+      <tr><th>Observation</th><td>One measured case: a row of the data table</td><td>One delivery</td></tr>
+      <tr><th>Variable</th><td>A property measured on every observation: a column</td><td>Delivery time in minutes</td></tr>
+      <tr><th>Population</th><td>All units we want to know about</td><td>All deliveries in the city this year</td></tr>
+      <tr><th>Sample</th><td>The units we actually observed; their number is \( n \)</td><td>12 timed deliveries, \( n=12 \)</td></tr>
+      <tr><th>Parameter</th><td>A number describing the <em>population</em> (Greek: \( \mu,\sigma \))</td><td>The true mean delivery time \( \mu \)</td></tr>
+      <tr><th>Statistic</th><td>A number computed from the <em>sample</em> (Latin: \( \bar x, s \))</td><td>The sample mean \( \bar x = 22.8 \) min</td></tr>
+      <tr><th>Distribution</th><td>Which values occur and how often</td><td>Most take 15–25 min, a few 40+</td></tr>
+      <tr><th>\( \sum x_i \)</th><td>Add up all values \( x_1+\dots+x_n \)</td><td>\( 12+14+\dots+48 = 274 \)</td></tr>
+    </tbody>
+  </table>
+
+  <div class="callout example">
+    <strong class="callout-title">The running data set</strong>
+    <p>The 12 timed deliveries (minutes, sorted): <strong>12, 14, 15, 17, 18, 19, 21, 22, 25, 29, 34, 48</strong>. Almost every number in this lecture comes from this list.</p>
+  </div>
+
+  <h3>Types of variables</h3>
+  <div class="grid4">
+    <div class="card"><h4>1 Nominal</h4><p>Categories <em>without</em> an order. Payment method (card, cash, voucher).<br><strong>Summary:</strong> counts and %; the mode.</p></div>
+    <div class="card"><h4>2 Ordinal</h4><p>Categories <em>with</em> an order. Customer rating, 1 to 5 stars.<br><strong>Summary:</strong> counts, % and the median.</p></div>
+    <div class="card"><h4>3 Discrete</h4><p>Counts, whole numbers. Items in an order.<br><strong>Summary:</strong> mean or median, SD.</p></div>
+    <div class="card"><h4>4 Continuous</h4><p>Any value on a scale. Delivery time in minutes.<br><strong>Summary:</strong> mean or median, SD, quartiles.</p></div>
+  </div>
+  <p>Nominal and ordinal are <strong>categorical</strong> (values are labels); discrete and continuous are <strong>numerical</strong>. The type decides which arithmetic makes sense.</p>
+  <div class="callout warn"><strong class="callout-title">Common mistake</strong><p>If card = 1, cash = 2, voucher = 3, the "average payment method" 1.8 is meaningless, although software will happily compute it. Numbers used as codes do not make a variable numerical.</p></div>
+
+  <h3>Reading a distribution: the histogram</h3>
+  <p>A <strong>histogram</strong> splits the number line into equal <strong>bins</strong> and draws one bar per bin; the bar height is the <strong>count</strong> of values in the bin. <a class="sref" data-p="7"></a> With 5-minute bins the 12 deliveries give: 10–15: 2, <strong>15–20: 4</strong> (15, 17, 18, 19), 20–25: 2, 25–30: 2, 30–35: 1, 35–45: 0, 45–50: 1 (the 48). Bins that are too wide hide detail; bins that are too narrow show noise. Always read the axis labels and units first.</p>
+
+  <div class="widget" id="w-hist">
+    <div class="widget-title">Histogram, summary numbers and box plot: add an outlier</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Bin width <select name="bw"><option value="2.5">2.5 min</option><option value="5" selected>5 min</option><option value="10">10 min</option><option value="20">20 min</option></select></label>
+        <label><input type="checkbox" name="extra"> add a 13th delivery</label>
+        <label>Its time <input type="range" name="val" min="20" max="120" step="1" value="60"> <output data-for="val"></output> min</label>
+        <label><input type="checkbox" name="lines" checked> show mean and median</label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="n"></b><span>n</span></div>
+        <div class="stat"><b data-out="mean"></b><span>mean</span></div>
+        <div class="stat"><b data-out="median"></b><span>median</span></div>
+        <div class="stat"><b data-out="sd"></b><span>SD (n−1)</span></div>
+        <div class="stat"><b data-out="iqr"></b><span>IQR</span></div>
+        <div class="stat"><b data-out="fence"></b><span>upper fence Q3+1.5·IQR</span></div>
+        <div class="stat"><b data-out="flag"></b><span>flagged outliers</span></div>
+      </div>
+      <p class="note">Start with the 12 deliveries (mean 22.8, median 20, IQR 9.5, fence 40.25, the 48 is flagged). Tick "add a 13th delivery" and drag its time: the mean and SD chase the outlier, the median and the IQR hardly move. Change the bin width to see how the picture changes.</p>
+    </div>
+  </div>
+
+  <h3>The shape of a distribution</h3>
+  <ul>
+    <li><strong>Symmetric</strong>: halves are mirror images; mean ≈ median.</li>
+    <li><strong>Right-skewed</strong>: a long tail of <em>large</em> values pulls the mean above the median (incomes, house prices, delivery times).</li>
+    <li><strong>Left-skewed</strong>: a long tail of <em>small</em> values (scores on an easy exam); mean below the median.</li>
+    <li>An <strong>outlier</strong> is a value far from the rest. First check whether it is an <em>error</em> or a <em>real case</em>; never delete it only because it is inconvenient.</li>
+    <li>The <strong>skewness</strong> \( g_1 \) summarises asymmetry: about 0 when symmetric, positive for a right tail, negative for a left tail (the lecture's figure shows \( g_1=-1.34 \), \( -0.04 \), \( +1.60 \)). <a class="sref" data-p="8"></a></li>
+  </ul>
+
+  <h3>Measures of location: mean, median, mode</h3>
+  <div class="formula">
+    \[ \bar x = \frac{x_1+x_2+\dots+x_n}{n} = \frac1n\sum_{i=1}^n x_i \]
+    <span class="cap">The mean uses every value, so it is pulled by extreme values.</span>
+  </div>
+  <p>The <strong>median</strong> is the middle value after sorting; if \( n \) is even, the average of the two middle values. The <strong>mode</strong> is the most frequent value (for nominal data the only possible centre). <a class="sref" data-p="9"></a></p>
+  <div class="callout example">
+    <strong class="callout-title">Worked example: eight ages</strong>
+    <p>Ages 17, 19, 21, 22, 23, 23, 23, 38. Sum 186, so \( \bar x = 186/8 = 23.25 \). \( n=8 \) is even: the middle values are 22 and 23, median \( =(22+23)/2 = 22.5 \). Mode = 23.</p>
+    <p>Replace 38 by 68: the mean jumps to \( 216/8 = 27.00 \) but the median stays 22.5. <strong>The median resists outliers.</strong></p>
+    <p>Salaries: nine employees earn 700–900 EUR and the owner 20,000 EUR: mean 2,720 EUR, median 810 EUR. Which one describes a "typical" employee?</p>
+    <p>Delivery times: sum 274, \( \bar x = 274/12 = 22.83 \) min; \( n=12 \) is even: the 6th and 7th sorted values are 19 and 21, so the median is 20 min. The mean (22.8) is above the median (20): right skew, caused by 34 and 48.</p>
+  </div>
+
+  <h3>Measures of spread</h3>
+  <p>Two groups can have the same mean and still differ hugely: the lecture's figure shows both with mean 50 but \( \sigma=5 \) and \( \sigma=15 \). <a class="sref" data-p="10"></a></p>
+  <ul>
+    <li><strong>Range</strong> = max − min. Simple, but depends on just two values (eight ages: \( 38-17=21 \) years).</li>
+    <li><strong>Variance</strong> \( s^2 \): the average squared distance from the mean, dividing by \( n-1 \).</li>
+    <li><strong>Standard deviation</strong> \( s=\sqrt{s^2} \): in the units of the data; a typical value lies about \( s \) from the mean.</li>
+  </ul>
+  <div class="formula">
+    \[ s^2 = \frac{1}{n-1}\sum_{i=1}^{n}(x_i-\bar x)^2, \qquad s=\sqrt{s^2} \]
+    <span class="cap">Divide by \( n-1 \), not \( n \): deviations are measured from \( \bar x \), which was estimated from the same data (so they always sum to 0 and only \( n-1 \) of them are free).</span>
+  </div>
+
+  <h4>Worked example: the SD of the eight ages (five steps)</h4>
+  <table class="tbl num compact">
+    <thead><tr><th>Age x</th><th>x − x̄</th><th>(x − x̄)²</th></tr></thead>
+    <tbody>
+      <tr><td>17</td><td>−6.25</td><td>39.06</td></tr>
+      <tr><td>19</td><td>−4.25</td><td>18.06</td></tr>
+      <tr><td>21</td><td>−2.25</td><td>5.06</td></tr>
+      <tr><td>22</td><td>−1.25</td><td>1.56</td></tr>
+      <tr><td>23</td><td>−0.25</td><td>0.06</td></tr>
+      <tr><td>23</td><td>−0.25</td><td>0.06</td></tr>
+      <tr><td>23</td><td>−0.25</td><td>0.06</td></tr>
+      <tr><td class="hi">38</td><td>+14.75</td><td class="hi">217.56</td></tr>
+      <tr><th>Σ = 186</th><th>0.00</th><th>281.50</th></tr>
+    </tbody>
+  </table>
+  <ol class="steps">
+    <li><strong>Mean:</strong> \( \bar x = 186/8 = 23.25 \).</li>
+    <li><strong>Deviations:</strong> subtract \( \bar x \) from every value; they always sum to 0.</li>
+    <li><strong>Square and add:</strong> \( \sum(x-\bar x)^2 = 281.5 \).</li>
+    <li><strong>Divide by \( n-1=7 \):</strong> \( s^2 = 281.5/7 = 40.21 \) years².</li>
+    <li><strong>Square root:</strong> \( s=\sqrt{40.21}=6.34 \) years.</li>
+  </ol>
+  <p>The single value 38 contributes 217.56 of the 281.50: squaring makes large deviations dominate, which is why the SD, like the mean, is sensitive to outliers. For the 12 deliveries: \( s^2=103.06 \), \( s=10.15 \) min.</p>
+
+  <h3>Quartiles, percentiles and the box plot</h3>
+  <p>Sort the data and cut it into four equal parts: the cut points are the <strong>quartiles</strong> \( Q_1 \), \( Q_2 \) (= the median) and \( Q_3 \). The <strong>interquartile range</strong> \( IQR=Q_3-Q_1 \) is the spread of the middle half. <a class="sref" data-p="12"></a></p>
+  <div class="callout example">
+    <strong class="callout-title">Worked example: the 12 deliveries</strong>
+    <p>With linear interpolation (the NumPy / pandas default, position \( (n-1)p \) in 0-based indexing): \( Q_1 \): position \( 11\times0.25=2.75 \), between the values 15 and 17 (positions 2 and 3): \( 15+0.75\cdot2=16.5 \). \( Q_3 \): position \( 8.25 \), the values at positions 8 and 9 are 25 and 29, so \( 25+0.25\cdot4=26 \).</p>
+    <p>Median 20, \( IQR=26-16.5=9.5 \) min. <strong>Fences:</strong> upper \( Q_3+1.5\,IQR = 26+14.25=40.25 \); lower \( Q_1-1.5\,IQR = 16.5-14.25=2.25 \). The 48 lies beyond 40.25 and is <strong>flagged</strong>; the whiskers end at the last values inside the fences (34 above, 12 below). "Flagged" does not mean wrong.</p>
+  </div>
+  <figure class="fig">
+    <svg viewBox="0 0 560 130" width="560" role="img" aria-label="Box plot of the 12 delivery times">
+      <line x1="40" y1="100" x2="530" y2="100" stroke="var(--ink-3)"/>
+      <g font-size="11" fill="var(--ink-2)" text-anchor="middle">
+        <text x="40" y="118">0</text><text x="138" y="118">10</text><text x="236" y="118">20</text><text x="334" y="118">30</text><text x="432" y="118">40</text><text x="530" y="118">50</text>
+      </g>
+      <!-- x(v)=40+9.8v -->
+      <line x1="158" y1="55" x2="201" y2="55" stroke="var(--ink)" stroke-width="1.5"/>
+      <rect x="201" y="35" width="93" height="40" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.5"/>
+      <line x1="236" y1="35" x2="236" y2="75" stroke="var(--warn)" stroke-width="3"/>
+      <line x1="294" y1="55" x2="373" y2="55" stroke="var(--ink)" stroke-width="1.5"/>
+      <line x1="158" y1="45" x2="158" y2="65" stroke="var(--ink)" stroke-width="1.5"/>
+      <line x1="373" y1="45" x2="373" y2="65" stroke="var(--ink)" stroke-width="1.5"/>
+      <line x1="432" y1="20" x2="432" y2="95" stroke="var(--bad)" stroke-dasharray="4 3"/>
+      <text x="432" y="14" text-anchor="middle" font-size="11" fill="var(--bad)">fence 40.25</text>
+      <circle cx="510" cy="55" r="5" fill="var(--bad)"/>
+      <text x="510" y="40" text-anchor="middle" font-size="11">48 flagged</text>
+      <text x="201" y="28" text-anchor="middle" font-size="11">Q1 16.5</text>
+      <text x="236" y="90" text-anchor="middle" font-size="11" fill="var(--warn)">median 20</text>
+      <text x="294" y="28" text-anchor="middle" font-size="11">Q3 26</text>
+    </svg>
+    <figcaption>Tukey's box plot of the 12 delivery times (minutes): box = \( Q_1 \) to \( Q_3 \), line = median, whiskers to the last values within 1.5·IQR, points beyond are flagged.</figcaption>
+  </figure>
+  <p>"90 % of orders arrive within 30 min" is a statement about the <strong>90th percentile</strong> (\( P_{90} \)), not about the mean.</p>
+  <div class="callout warn"><strong class="callout-title">Quartile conventions differ</strong><p>Textbooks that split the sorted list into halves and take the median of each half get \( Q_1=16 \), \( Q_3=27 \) here (halves 12–19 and 21–48: medians 16, 27). The lecture, NumPy and pandas give 16.5 and 26. On the exam use the lecture's numbers unless told otherwise.</p></div>
+
+  <h3>Choosing statistics and graphs by variable type</h3>
+  <table class="tbl compact">
+    <thead><tr><th>Variable</th><th>Statistics</th><th>Graphs</th></tr></thead>
+    <tbody>
+      <tr><th>Categorical</th><td>Counts and percentages (row, column, total)</td><td>Bar chart; clustered bars for two variables</td></tr>
+      <tr><th>Numerical, symmetric</th><td>N, mean, SD, min, max</td><td rowspan="2">Histogram, box plot, dot plot; scatter plot for two variables</td></tr>
+      <tr><th>Numerical, skewed</th><td>N, median, quartiles (IQR), min, max</td></tr>
+    </tbody>
+  </table>
+  <p>The type and the shape decide the summary. When in doubt, report both and show the plot.</p>
+
+  <details class="reveal task">
+    <summary>Exam-style task: for 3, 5, 7, 9, 11, 40 compute the mean, median and sample SD, and say which centre to report.</summary>
+    <p>Sum 75, \( \bar x=12.5 \). \( n=6 \): median \( =(7+9)/2=8 \). Deviations: −9.5, −7.5, −5.5, −3.5, −1.5, +27.5; squares 90.25, 56.25, 30.25, 12.25, 2.25, 756.25, sum 947.5; \( s^2=947.5/5=189.5 \), \( s=13.77 \). The value 40 drags the mean far above the median; report the <strong>median</strong> (8) and the IQR.</p>
+  </details>
+
+  <div class="quiz" data-section="s1"></div>
+</section>
+
+<section id="s2">
+  <h2>Probability and the normal distribution</h2>
+  <p>Probability describes how often values occur in the long run; the normal curve is the most used model and the basis of the inference later in the lecture. <a class="sref" data-p="15-16"></a></p>
+
+  <h3>Probability: bars for counts, areas for measurements</h3>
+  <ul>
+    <li>A <strong>probability</strong> is a number between 0 and 1: the share of times an outcome occurs in the long run.</li>
+    <li><strong>Discrete</strong> variable (items per order): each value has a probability and the bars sum to 1.</li>
+    <li><strong>Continuous</strong> variable (height, time): probability is the <strong>area under a curve</strong>, the <em>density</em>. The whole area is 1. For heights \( N(175,7^2) \), \( P(170\le X\le180)\approx0.52 \) is the shaded area.</li>
+    <li>The <em>height</em> of the curve is not a probability, and one exact value has probability 0.</li>
+    <li>The <strong>cumulative probability</strong> \( F(x)=P(X\le x) \) is the area to the left of \( x \).</li>
+  </ul>
+
+  <h3>The normal distribution and the 68–95–99.7 rule</h3>
+  <p>The normal distribution \( N(\mu,\sigma^2) \) is the symmetric bell curve: \( \mu \) sets the centre, \( \sigma \) the width. About <strong>68 %</strong> of values lie within \( 1\sigma \) of \( \mu \), <strong>95 %</strong> within \( 2\sigma \), <strong>99.7 %</strong> within \( 3\sigma \) (exactly 68.27 %, 95.45 %, 99.73 %). <a class="sref" data-p="16"></a></p>
+  <div class="callout example">
+    <strong class="callout-title">Worked example: adult heights \( \approx N(175,7^2) \) cm</strong>
+    <p>68 % between \( 175\pm7 \): 168 and 182 cm. 95 % between \( 175\pm14 \): 161 and 189 cm. 99.7 % between 154 and 196 cm.</p>
+  </div>
+  <div class="formula">
+    \[ z=\frac{x-\mu}{\sigma} \]
+    <span class="cap">The z-score counts how many standard deviations a value lies from the mean (negative = below).</span>
+  </div>
+  <div class="callout example">
+    <strong class="callout-title">Worked z-scores</strong>
+    <p>\( x=189 \): \( z=(189-175)/7=2 \), so \( F=0.977 \): taller than about 97.5 % of people. \( x=160 \): \( z=(160-175)/7=-2.14 \), \( F=0.016 \). \( P(X>182)=1-F(1)=1-0.841=0.159 \).</p>
+  </div>
+  <div class="callout warn"><strong class="callout-title">Exam trap</strong><p>The rule holds for <strong>normal</strong> data only: check the histogram first. Delivery times are right-skewed, so "95 % lie within 2 SD" is not safe for them. Also useful: a one-sided 95 % cut-off is \( z=1.645 \), a two-sided 95 % cut-off is \( z=1.96 \).</p></div>
+
+  <div class="widget" id="w-normal">
+    <div class="widget-title">Normal explorer: area under the curve</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Mean μ <input type="range" name="mu" min="150" max="200" step="1" value="175"> <output data-for="mu"></output></label>
+        <label>SD σ <input type="range" name="sd" min="2" max="15" step="0.5" value="7"> <output data-for="sd"></output></label>
+        <label>Lower a <input type="range" name="a" min="120" max="230" step="0.5" value="168"> <output data-for="a"></output></label>
+        <label>Upper b <input type="range" name="b" min="120" max="230" step="0.5" value="182"> <output data-for="b"></output></label>
+        <button class="btn small" type="button" data-action="p1">μ ± 1σ</button>
+        <button class="btn small" type="button" data-action="p2">μ ± 2σ</button>
+        <button class="btn small" type="button" data-action="p3">μ ± 3σ</button>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="area"></b><span>P(a ≤ X ≤ b)</span></div>
+        <div class="stat"><b data-out="za"></b><span>z of a</span></div>
+        <div class="stat"><b data-out="zb"></b><span>z of b</span></div>
+      </div>
+      <p class="note">Press μ ± 1σ, 2σ, 3σ to see 68.3 %, 95.4 %, 99.7 %. Then move μ and σ: the area between the same two numbers changes, but between μ ± 2σ it never does.</p>
+    </div>
+  </div>
+
+  <details class="reveal">
+    <summary>Self-check: delivery times have mean 22.8 and SD 10.2. A courier says "95 % of deliveries take between 2.4 and 43.2 min". What is wrong?</summary>
+    <p>That is \( \bar x\pm2s \) and assumes a normal shape. The data are right-skewed (mean above median, an outlier at 48), so the rule is unreliable; the real 95 % range should be read from percentiles or the bootstrap, not from the normal rule.</p>
+  </details>
+
+  <div class="quiz" data-section="s2"></div>
+</section>
+
+<section id="s3">
+  <h2>Relationships and honest charts</h2>
+  <p>Two variables at a time: how to see and measure a relationship, why totals can mislead, and how to draw charts that do not. <a class="sref" data-p="18-24"></a></p>
+
+  <h3>Scatter plots and the correlation coefficient r</h3>
+  <p>A <strong>scatter plot</strong> draws one point per observation, one variable on each axis. <strong>Pearson's correlation</strong> measures how close the points lie to a straight line; it ranges from −1 to +1.</p>
+  <div class="formula">
+    \[ r=\frac{s_{xy}}{s_x\,s_y},\qquad s_{xy}=\frac{1}{n-1}\sum_{i=1}^n(x_i-\bar x)(y_i-\bar y) \]
+    <span class="cap">Covariance scaled by both SDs, so r is unit-free and lies in [−1, 1].</span>
+  </div>
+  <ul>
+    <li>\( r>0 \): both rise together. \( r<0 \): one falls as the other rises. \( r\approx0 \): <em>no linear</em> trend.</li>
+    <li>\( |r| \) near 1: a tight line. \( |r|\approx0.3 \): a weak trend, hard to see by eye.</li>
+    <li><strong>Spearman's \( \rho \)</strong> is r computed on the <em>ranks</em>: it captures any monotone (always rising or always falling) relationship and is less affected by extreme values.</li>
+  </ul>
+  <div class="callout example">
+    <strong class="callout-title">Worked example by hand</strong>
+    <p>Take \( x=1,2,3,4,5 \) and \( y=2,4,5,4,5 \). \( \bar x=3,\ \bar y=4 \). Products \( (x-\bar x)(y-\bar y) \): \( (-2)(-2)=4,\ (-1)(0)=0,\ 0,\ (1)(0)=0,\ (2)(1)=2 \), sum 6. \( \sum(x-\bar x)^2=10,\ \sum(y-\bar y)^2=6 \). So \( r=6/\sqrt{10\cdot6}=0.775 \).</p>
+  </div>
+  <div class="callout warn">
+    <strong class="callout-title">What r cannot do</strong>
+    <p>In the lecture's figure a curved but rising pattern gives \( r=0.87 \) and \( \rho=0.94 \), while a <strong>parabola</strong> gives \( r=0.06 \) although \( y \) depends strongly on \( x \). r sees only linear relationships. And <strong>correlation is not causation</strong>: ice-cream sales and drownings rise together because both rise in summer (a confounder). <a class="sref" data-p="19"></a></p>
+  </div>
+
+  <div class="widget" id="w-corr">
+    <div class="widget-title">Correlation: r slider, a parabola, and Simpson's paradox</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Pattern <select name="mode"><option value="lin">linear, set r</option><option value="par">parabola</option><option value="simp">two groups (Simpson)</option></select></label>
+        <label>Target r <input type="range" name="r" min="-1" max="1" step="0.05" value="0.6"> <output data-for="r"></output></label>
+        <label><input type="checkbox" name="groups" checked> colour the groups (Simpson mode)</label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="pr"></b><span>Pearson r (all points)</span></div>
+        <div class="stat"><b data-out="sp"></b><span>Spearman ρ (all)</span></div>
+        <div class="stat"><b data-out="r1"></b><span>r within group A</span></div>
+        <div class="stat"><b data-out="r2"></b><span>r within group B</span></div>
+      </div>
+      <p class="note">Linear mode: slide r and compare the cloud with the number. Parabola: y depends strongly on x yet r ≈ 0. Simpson mode: inside each group the trend is positive, but pooled it is negative; the group is the hidden variable.</p>
+    </div>
+  </div>
+
+  <h3>Simpson's paradox: a comparison that reverses in total</h3>
+  <p>Two kidney-stone treatments, A and B, 350 patients each (Charig et al., 1986). <a class="sref" data-p="21"></a></p>
+  <table class="tbl num">
+    <thead><tr><th></th><th>Treatment A</th><th>Treatment B</th><th>Better</th></tr></thead>
+    <tbody>
+      <tr><th>Small stones</th><td>81/87 = 93 %</td><td>234/270 = 87 %</td><td class="good">A</td></tr>
+      <tr><th>Large stones</th><td>192/263 = 73 %</td><td>55/80 = 69 %</td><td class="good">A</td></tr>
+      <tr><th>All patients</th><td>273/350 = 78 %</td><td>289/350 = 83 %</td><td class="bad">B (!)</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Why:</strong> A was given mostly to the harder large-stone cases (263 of its 350, against 80 of 350 for B). Large stones have lower success whatever the treatment, so the <em>mix of cases</em>, not the treatment, drives the total. Total rates are weighted averages with different weights: A's 78 % \( = (87\cdot0.93+263\cdot0.73)/350 \), B's 83 % \( = (270\cdot0.87+80\cdot0.69)/350 \).</p>
+  <div class="callout key"><strong class="callout-title">Lesson</strong><p>Before comparing totals, ask what else differs between the groups. Splitting by that variable (<strong>stratification</strong>) reveals the mix effect.</p></div>
+
+  <h4>Berkeley admissions, 1973</h4>
+  <p>Overall, 45 % of 2,691 men but only 30 % of 1,835 women were admitted to the six largest departments. Department by department, women were admitted at a higher rate in 4 of 6. The reason: 51 % of the men but only 7 % of the women applied to departments A and B, which admit most applicants. Whether the comparison is "fair" is a <em>causal</em> question, not only a statistical one. <a class="sref" data-p="22"></a></p>
+
+  <h3>Bar charts versus pie charts for composition</h3>
+  <p>A pie chart encodes shares as <em>angles and areas</em>, which the eye compares poorly; a bar chart uses <em>lengths on a common scale</em>, which the eye compares accurately (Cleveland and McGill, 1984). The shares 23, 21, 20, 19 and 17 % are hard to rank in a pie and easy in bars. Use a pie only for two or three parts of a whole; use a table when exact values matter. <a class="sref" data-p="23"></a></p>
+
+  <h3>Misleading charts: a catalogue</h3>
+  <ul>
+    <li><strong>Truncated axis on a bar chart.</strong> A bar shows its value by its <em>length</em>, so the axis must start at zero. With the axis starting at 12, cultivar 1 looks 6.3 times taller than cultivar 2; the true ratio is 1.12.</li>
+    <li><strong>Two y-axes</strong> with unrelated scales (any two curves can be made to "match").</li>
+    <li><strong>A hand-picked time window</strong> (start just after a dip, end on a peak).</li>
+    <li><strong>3-D effects</strong> that distort lengths and areas.</li>
+    <li><strong>Exception:</strong> dot plots and line charts may start above zero, because <em>position</em>, not length, carries the value.</li>
+  </ul>
+
+  <div class="widget" id="w-axis">
+    <div class="widget-title">Truncated versus zero-based axis (mean alcohol by cultivar)</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Axis starts at <input type="range" name="base" min="0" max="12" step="0.5" value="12"> <output data-for="base"></output></label>
+        <button class="btn small" type="button" data-action="zero">Zero-based</button>
+        <button class="btn small" type="button" data-action="trunc">Truncated at 12</button>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="visual"></b><span>visual ratio (bar 1 / bar 2)</span></div>
+        <div class="stat"><b data-out="true"></b><span>true ratio 13.74 / 12.28</span></div>
+      </div>
+      <p class="note">Cultivar 1 averages 13.74 % alcohol, cultivar 2 12.28 %, cultivar 3 13.15 %. Start the axis at 12 and cultivar 1 looks about six times taller; start it at 0 and the bars show the honest 1.12.</p>
+    </div>
+  </div>
+
+  <details class="reveal task">
+    <summary>Exam-style task: in the kidney-stone data, compute the overall success rate of each treatment and explain why it contradicts the stratified rates.</summary>
+    <p>A: \( 81+192=273 \) successes out of \( 87+263=350 \): 78 %. B: \( 234+55=289 \) of \( 270+80=350 \): 82.6 % ≈ 83 %. A wins in both strata (93 vs 87, 73 vs 69) but loses overall because 75 % of A's patients (263/350) had the harder large stones against only 23 % of B's (80/350). Stone size is a confounder that is unevenly distributed between the groups.</p>
+  </details>
+
+  <div class="quiz" data-section="s3"></div>
+</section>
+
+<section id="s4">
+  <h2>From a sample to the population</h2>
+  <p>We see one sample but want to learn about everyone. How much would our numbers change with a different sample? <a class="sref" data-p="26-35"></a></p>
+
+  <h3>Population, sample and selection bias</h3>
+  <p><strong>Selection bias</strong>: the way the sample is chosen makes it systematically different from the population. In 1936 the <em>Literary Digest</em> collected 2.4 million answers from telephone and car-owner lists (wealthier voters) and predicted a defeat for Roosevelt; he won in a landslide. Gallup, with about 50,000 more representative people, predicted the right winner. <strong>A bigger sample does not fix a biased one</strong>: in the lecture's figure the biased sample gives 25.7 against the true 35.3. <a class="sref" data-p="26"></a></p>
+
+  <h3>The key idea: a statistic changes from sample to sample</h3>
+  <p>Take many samples of 25 deliveries from the city's deliveries (true median 20.1 min) and compute the median of each: 22.8, 17.0, 21.9, and thousands more. The histogram of all those medians is the <strong>sampling distribution</strong> of the median; its standard deviation is the <strong>standard error (SE)</strong>, here about 2.3 min, the typical error of one sample median. <a class="sref" data-p="27-28"></a></p>
+  <div class="callout def"><strong class="callout-title">Standard deviation vs standard error</strong><p>The <strong>SD</strong> describes how individual <em>values</em> vary. The <strong>SE</strong> describes how a <em>statistic</em> (such as the mean) varies from sample to sample. SE shrinks with \( n \); SD does not.</p></div>
+  <p>In practice we have only <em>one</em> sample. Two ways to learn the sampling distribution anyway: <strong>mathematics</strong> (the central limit theorem) and <strong>computation</strong> (the bootstrap).</p>
+
+  <h3>The central limit theorem</h3>
+  <p>In words: the mean of many independent values is approximately <strong>normally distributed</strong>, whatever the shape of the data. The lecture starts from very skewed data (\( n=1 \)); means of 2, 5 and 30 values look more and more like the normal curve. <a class="sref" data-p="29"></a></p>
+  <div class="formula">
+    \[ \bar X\ \approx\ N\!\left(\mu,\ \frac{\sigma^2}{n}\right),\qquad SE(\bar x)=\frac{\sigma}{\sqrt n}\ \ (\text{estimated by } s/\sqrt n) \]
+    <span class="cap">Four times more data halves the error. This is why the normal curve appears in tests and intervals for means.</span>
+  </div>
+  <div class="callout warn"><strong class="callout-title">Caution</strong><p>For very skewed data, \( n=30 \) may still not be enough. The CLT is about <em>means</em> (and sums), not about the raw data, which stay as skewed as before.</p></div>
+
+  <div class="widget" id="w-clt">
+    <div class="widget-title">CLT simulator: histogram of sample means</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Population <select name="pop"><option value="skew">very skewed (exponential)</option><option value="unif">uniform</option><option value="bimodal">two humps</option><option value="norm">normal</option></select></label>
+        <label>Sample size n <input type="range" name="n" min="1" max="100" step="1" value="1"> <output data-for="n"></output></label>
+        <label><input type="checkbox" name="curve" checked> normal curve with SE = σ/√n</label>
+        <button class="btn small" type="button" data-action="resample">New simulation</button>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="mu"></b><span>population mean μ</span></div>
+        <div class="stat"><b data-out="sigma"></b><span>population SD σ</span></div>
+        <div class="stat"><b data-out="se"></b><span>theory SE = σ/√n</span></div>
+        <div class="stat"><b data-out="simsd"></b><span>SD of the 2,000 sample means</span></div>
+      </div>
+      <p class="note">Start with n = 1 on the skewed population: the histogram is the population itself. Raise n to 2, 5, 30: the histogram becomes a narrower bell. Go from n = 25 to n = 100: the SE halves.</p>
+    </div>
+  </div>
+
+  <h3>The bootstrap: resampling with replacement</h3>
+  <ol class="steps">
+    <li><strong>Sample.</strong> The \( n \) observed values stand in for the population.</li>
+    <li><strong>Resample.</strong> Draw \( n \) values <em>with replacement</em>, \( B=10{,}000 \) times.</li>
+    <li><strong>Recompute</strong> the statistic on every resample.</li>
+    <li><strong>Interval.</strong> The 2.5 % and 97.5 % quantiles of the \( B \) values give a <strong>percentile interval</strong> with nominal 95 % confidence.</li>
+  </ol>
+  <p>The bootstrap (Efron, 1979) treats the sample as a stand-in for the population. Each resample repeats some values and leaves out others: the chance a given value is never drawn is \( (1-1/n)^n \approx 0.35 \) (for \( n=12 \): \( (11/12)^{12}=0.352 \)), so about 35 % are left out on average. It works only if the sample represents the population well. <a class="sref" data-p="30"></a></p>
+  <div class="callout example">
+    <strong class="callout-title">Three resamples of the 12 delivery times (median of the sample: 20)</strong>
+    <table class="tbl num compact">
+      <thead><tr><th></th><th colspan="12">sorted values</th><th>median</th></tr></thead>
+      <tbody>
+        <tr><th>Observed</th><td>12</td><td>14</td><td>15</td><td>17</td><td>18</td><td>19</td><td>21</td><td>22</td><td>25</td><td>29</td><td>34</td><td>48</td><td>20</td></tr>
+        <tr><th>Resample 1</th><td>12</td><td>15</td><td>17</td><td>17</td><td>21</td><td>22</td><td>25</td><td>29</td><td>34</td><td>34</td><td>34</td><td>48</td><td>23.5</td></tr>
+        <tr><th>Resample 2</th><td>12</td><td>14</td><td>14</td><td>17</td><td>17</td><td>18</td><td>19</td><td>19</td><td>29</td><td>29</td><td>29</td><td>34</td><td>18.5</td></tr>
+        <tr><th>Resample 3</th><td>17</td><td>19</td><td>19</td><td>21</td><td>21</td><td>21</td><td>21</td><td>25</td><td>29</td><td>29</td><td>48</td><td>48</td><td>21</td></tr>
+      </tbody>
+    </table>
+    <p>Each median is the average of the 6th and 7th sorted values (Resample 1: \( (22+25)/2=23.5 \); Resample 2: \( (18+19)/2=18.5 \); Resample 3: 21). Repeat 10,000 times: the middle 95 % of the bootstrap medians is <strong>[16.0, 27.0] min</strong>. More resamples smooth the histogram but add no information: the sample still has 12 values. <a class="sref" data-p="31-32"></a></p>
+  </div>
+
+  <div class="widget" id="w-boot">
+    <div class="widget-title">Bootstrap resampler with percentile interval</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Statistic <select name="stat"><option value="median">median</option><option value="mean">mean</option><option value="sd">SD</option></select></label>
+        <label>Resamples B <input type="range" name="B" min="100" max="5000" step="100" value="2000"> <output data-for="B"></output></label>
+        <label>Confidence <select name="lvl"><option value="0.90">90 %</option><option value="0.95" selected>95 %</option><option value="0.99">99 %</option></select></label>
+        <button class="btn small" type="button" data-action="one">Show one resample</button>
+        <button class="btn small" type="button" data-action="again">New seed</button>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="obs"></b><span>observed statistic</span></div>
+        <div class="stat"><b data-out="lo"></b><span>lower limit</span></div>
+        <div class="stat"><b data-out="hi"></b><span>upper limit</span></div>
+        <div class="stat"><b data-out="last"></b><span>last single resample</span></div>
+      </div>
+      <p class="note">The 12 delivery times are resampled with replacement. For the median with 95 % you should land near [16, 27]; for the mean near [17.9, 28.9] (shorter below, longer above: it follows the skew). Raise the confidence level: the interval widens.</p>
+    </div>
+  </div>
+
+  <h3>What a 95 % confidence interval means</h3>
+  <p>Instead of one number ("the mean is 50.5") we give a range ("between 47.5 and 53.5"). "<strong>95 %</strong>" describes the <strong>method</strong>: used on many samples, it captures the true value about 95 times in 100. In the lecture's figure 38 of 40 intervals contain the true \( \mu=50 \); the 2 red ones miss. One computed interval either contains \( \mu \) or it does not; we cannot know which. <a class="sref" data-p="33"></a></p>
+  <div class="grid2">
+    <div class="card"><h4>Correct readings</h4><ul>
+      <li>If we repeated the whole study many times, about 95 % of the intervals so built would contain the true value.</li>
+      <li>The data are compatible with true values in this range; the method is right 95 % of the time.</li></ul></div>
+    <div class="card"><h4>Wrong readings</h4><ul>
+      <li>"There is a 95 % probability that \( \mu \) lies in <em>this</em> interval" (μ is fixed; the interval is the random one).</li>
+      <li>"95 % of the <em>data</em> lie in the interval" (that is a range for individual values, far wider).</li>
+      <li>"A new sample mean falls in the interval with 95 % probability."</li></ul></div>
+  </div>
+
+  <div class="widget" id="w-cover">
+    <div class="widget-title">Confidence-interval coverage: 100 intervals</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Confidence level <input type="range" name="lvl" min="50" max="99" step="1" value="95"> <output data-for="lvl"></output> %</label>
+        <label>Sample size n <input type="range" name="n" min="5" max="100" step="1" value="25"> <output data-for="n"></output></label>
+        <button class="btn small" type="button" data-action="again">Draw 100 new samples</button>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="hit"></b><span>intervals containing μ</span></div>
+        <div class="stat"><b data-out="miss"></b><span>missing μ (red)</span></div>
+        <div class="stat"><b data-out="width"></b><span>average width</span></div>
+      </div>
+      <p class="note">Samples come from N(50, 10²) and each interval is x̄ ± t·s/√n. About level % of 100 intervals contain μ = 50 (the vertical line); the number varies from run to run. Raise the level: wider intervals, fewer misses. Raise n: narrower intervals, same coverage.</p>
+    </div>
+  </div>
+
+  <h3>Reading and reporting a confidence interval</h3>
+  <div class="grid3">
+    <div class="card"><h4>1 Report the interval</h4><p>Write "20 min (95 % CI 16–27)", not just "20 min". A single number hides how uncertain it is.</p></div>
+    <div class="card"><h4>2 More confidence, wider</h4><p>A 99 % interval is wider than a 95 % interval from the same data. More certainty costs precision.</p></div>
+    <div class="card"><h4>3 More data, narrower</h4><p>The width shrinks like \( 1/\sqrt n \): four times more data gives an interval about half as wide.</p></div>
+  </div>
+  <p>A wide interval says "be careful: the data fit very different values"; a narrow one says the estimate is precise, <em>but only if the sample is not biased</em>.</p>
+
+  <h3>Two routes to an interval: formula versus bootstrap</h3>
+  <p>Same 12 delivery times: 12, 14, 15, 17, 18, 19, 21, 22, 25, 29, 34, 48. <a class="sref" data-p="35"></a></p>
+  <div class="formula">
+    \[ \bar x\ \pm\ t^{*}_{n-1}\cdot\frac{s}{\sqrt n} \]
+    <span class="cap">t interval for the mean: estimate ± critical value × standard error. With a large n (or known σ) the critical value for 95 % is 1.96.</span>
+  </div>
+  <div class="callout example">
+    <strong class="callout-title">Worked t interval</strong>
+    <p>\( \bar x=22.83 \), \( s=10.15\approx10.2 \), \( n=12 \): \( SE=10.15/\sqrt{12}=2.93 \). Critical value \( t^*_{11}=2.20 \) (95 %, df = \( n-1=11 \)). Margin \( =2.20\times2.93=6.45 \). The interval is \( 22.8\pm6.4 \) = <strong>[16.4, 29.3]</strong> min. It is always symmetric and assumes roughly normal data or a large \( n \).</p>
+  </div>
+  <table class="tbl compact num">
+    <thead><tr><th>Interval (95 %, same 12 values)</th><th>Result</th><th>Remark</th></tr></thead>
+    <tbody>
+      <tr><td>Mean, t formula</td><td>[16.4, 29.3]</td><td>symmetric around 22.8</td></tr>
+      <tr><td>Mean, bootstrap</td><td>[17.9, 28.9]</td><td>shorter below, longer above (follows the skew)</td></tr>
+      <tr><td>Median, bootstrap</td><td>[16.0, 27.0]</td><td>the median has no simple formula</td></tr>
+    </tbody>
+  </table>
+  <p>With only 12 values, neither "95 %" is guaranteed.</p>
+
+  <details class="reveal task">
+    <summary>Exam-style task: a sample of n = 100 gives x̄ = 50.5 and s = 10. Compute a 95 % CI for the mean (use 1.96), then say how the width changes for n = 400.</summary>
+    <p>\( SE=10/\sqrt{100}=1 \). Margin \( =1.96\times1=1.96 \). CI: \( 50.5\pm1.96 \) = <strong>[48.54, 52.46]</strong>. For \( n=400 \): \( SE=10/20=0.5 \), margin 0.98, the interval is half as wide (4 times the data, half the width).</p>
+  </details>
+
+  <div class="quiz" data-section="s4"></div>
+</section>
+
+<section id="s5">
+  <h2>Hypothesis testing</h2>
+  <p>Is the pattern in our sample real, or could chance alone have produced it? A test answers with a clear, repeatable procedure. <a class="sref" data-p="37-43"></a></p>
+
+  <h3>The logic of a test: a courtroom analogy</h3>
+  <table class="tbl compact">
+    <thead><tr><th>In court</th><th>In a hypothesis test (does the new routing app save time?)</th></tr></thead>
+    <tbody>
+      <tr><td>The defendant is presumed innocent</td><td>Null hypothesis \( H_0 \): the app has no effect</td></tr>
+      <tr><td>The prosecutor claims guilt</td><td>Alternative \( H_1 \): the app changes delivery times</td></tr>
+      <tr><td>Evidence is presented</td><td>Data are collected and a test statistic is computed</td></tr>
+      <tr><td>Guilty only beyond reasonable doubt</td><td>Reject \( H_0 \) only if the p-value is below \( \alpha \) (often 0.05)</td></tr>
+      <tr><td>"Not guilty" does not mean innocent</td><td>"\( H_0 \) not rejected" does not mean \( H_0 \) is true</td></tr>
+      <tr><td>Convicting an innocent person</td><td><strong>Type I error</strong>: a false alarm</td></tr>
+      <tr><td>Acquitting a guilty person</td><td><strong>Type II error</strong>: a missed effect</td></tr>
+    </tbody>
+  </table>
+  <p>The test never <em>proves</em> \( H_0 \). It only asks whether the data are surprising enough to abandon it.</p>
+
+  <h3>Every test follows the same five steps</h3>
+  <ol class="steps">
+    <li><strong>Hypotheses.</strong> \( H_0 \): the app saves no time. \( H_1 \): the app changes the time.</li>
+    <li><strong>Choose \( \alpha \).</strong> Fix the risk of a false alarm <em>before</em> seeing the data: \( \alpha=0.05 \).</li>
+    <li><strong>Statistic.</strong> Measure the signal against the noise: \( t=2.30 \).</li>
+    <li><strong>p-value.</strong> If \( H_0 \) were true, how often would \( t \) be this extreme? \( p=0.033 \).</li>
+    <li><strong>Decide.</strong> \( p<\alpha \Rightarrow \) reject \( H_0 \). Report the size of the effect and its interval too.</li>
+  </ol>
+  <p>Steps 1 and 2 happen before looking at the data; changing them afterwards invalidates the test.</p>
+
+  <h3>The p-value: how surprising are the data if \( H_0 \) is true?</h3>
+  <p>20 couriers each drive with and without the app; we record the time saved by each courier. The statistic is the signal divided by the noise: <a class="sref" data-p="39"></a></p>
+  <div class="formula">
+    \[ t=\frac{\bar d-0}{s_d/\sqrt n}=\frac{\text{mean saving}-0}{\text{SE of the mean saving}}=2.30 \]
+    <span class="cap">The saving is 2.3 standard errors away from zero. Degrees of freedom: \( n-1=19 \).</span>
+  </div>
+  <p><strong>p-value:</strong> if the app had no effect, the chance of a \( t \) at least this far from zero (in either direction) is \( 2\,P(T_{19}>2.30)=0.033 \). Since \( 0.033<0.05 \), reject \( H_0 \): chance alone is a poor explanation.</p>
+  <div class="grid2">
+    <div class="card"><h4>What p IS</h4><p>The probability, <em>assuming \( H_0 \) is true</em>, of getting a statistic at least as extreme as the one observed: \( P(\text{data this extreme}\mid H_0) \).</p></div>
+    <div class="card"><h4>What p is NOT</h4><ul>
+      <li>Not \( P(H_0 \text{ is true}) \).</li>
+      <li>Not the probability that the finding is a false alarm.</li>
+      <li>A large p does not prove there is no effect (only: not enough evidence).</li>
+      <li>p = 0.033 says nothing about the <em>size</em> of the effect.</li></ul></div>
+  </div>
+
+  <div class="widget" id="w-ttest">
+    <div class="widget-title">t-test visual: observed t, tails and decision</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Observed t <input type="range" name="t" min="-4" max="4" step="0.05" value="2.3"> <output data-for="t"></output></label>
+        <label>Degrees of freedom <input type="range" name="df" min="2" max="60" step="1" value="19"> <output data-for="df"></output></label>
+        <label>Level α <input type="range" name="alpha" min="0.01" max="0.20" step="0.01" value="0.05"> <output data-for="alpha"></output></label>
+        <label>Alternative <select name="tails"><option value="2">two-sided</option><option value="1">one-sided (greater)</option></select></label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="p"></b><span>p-value</span></div>
+        <div class="stat"><b data-out="crit"></b><span>critical value</span></div>
+        <div class="stat"><b data-out="decision"></b><span>decision</span></div>
+      </div>
+      <p class="note">Defaults are the lecture's numbers: t = 2.30, df = 19, two-sided gives p = 0.033 &lt; 0.05, reject H₀. The red tails are the p-value; the dashed lines are the critical values. Slide α down to 0.01 and the same t is no longer enough.</p>
+    </div>
+  </div>
+
+  <h3>Two ways a test can be wrong</h3>
+  <table class="tbl">
+    <thead><tr><th></th><th>Reality: \( H_0 \) true (no effect)</th><th>Reality: \( H_0 \) false (real effect)</th></tr></thead>
+    <tbody>
+      <tr><th>Decision: reject \( H_0 \)</th><td class="bad"><strong>Type I error</strong>, false alarm, probability \( \alpha \) (a fire alarm without a fire)</td><td class="good">Correct: effect detected, probability \( 1-\beta \) = <strong>power</strong></td></tr>
+      <tr><th>Decision: do not reject \( H_0 \)</th><td class="good">Correct: no false alarm, probability \( 1-\alpha \)</td><td class="bad"><strong>Type II error</strong>, missed effect, probability \( \beta \) (a sick patient sent home)</td></tr>
+    </tbody>
+  </table>
+  <p>We control \( \alpha \) directly by choosing it. \( \beta \) depends on the sample size and on how large the real effect is. <a class="sref" data-p="40"></a></p>
+
+  <h3>The critical value, \( \alpha \), \( \beta \) and the power</h3>
+  <p>The <strong>critical value</strong> is the cut-off for the test statistic: for \( \alpha=0.05 \) (one-sided) under the normal curve it is <strong>1.65</strong>. A statistic above 1.65 means reject \( H_0 \); below it, "not enough evidence". The red area under the \( H_0 \) curve is \( \alpha \); the area of the \( H_1 \) curve left of the cut-off is \( \beta \); the <strong>power</strong> \( 1-\beta \) is 0.80 in the lecture's figure. Power grows with <strong>larger samples</strong> and <strong>larger effects</strong>; a <strong>stricter \( \alpha \)</strong> makes \( \beta \) larger. <a class="sref" data-p="41"></a></p>
+
+  <div class="widget" id="w-power">
+    <div class="widget-title">Type I error, type II error and power</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>True effect d (in SDs) <input type="range" name="d" min="0" max="1.5" step="0.05" value="0.5"> <output data-for="d"></output></label>
+        <label>Sample size n <input type="range" name="n" min="2" max="100" step="1" value="25"> <output data-for="n"></output></label>
+        <label>α (one-sided) <input type="range" name="alpha" min="0.005" max="0.2" step="0.005" value="0.05"> <output data-for="alpha"></output></label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="crit"></b><span>critical value</span></div>
+        <div class="stat"><b data-out="shift"></b><span>shift of H₁ = d·√n</span></div>
+        <div class="stat"><b data-out="beta"></b><span>β (missed effect)</span></div>
+        <div class="stat"><b data-out="power"></b><span>power 1 − β</span></div>
+      </div>
+      <p class="note">One-sided z-test: H₀ is N(0,1), H₁ is N(d·√n, 1). With d = 0.5, n = 25 and α = 0.05 the critical value is 1.65 and the power is about 0.80, as in the lecture. Try: bigger n or d raises power; smaller α lowers it. At d = 0 the "power" equals α.</p>
+    </div>
+  </div>
+
+  <h3>Worked example: the one-sample t-test (delivery times)</h3>
+  <div class="callout example">
+    <strong class="callout-title">Is the true mean different from the promised 30 min?</strong>
+    <ol class="steps">
+      <li>\( H_0:\mu=30 \), \( H_1:\mu\ne30 \); \( \alpha=0.05 \).</li>
+      <li>\( \bar x=22.83 \), \( s=10.15 \), \( n=12 \), \( SE=2.93 \).</li>
+      <li>\( t=(22.83-30)/2.93=-2.45 \), df = 11.</li>
+      <li>\( p=0.033 \) (two-sided); critical value \( \pm2.20 \).</li>
+      <li>\( |t|=2.45>2.20 \), \( p<\alpha \): reject \( H_0 \). The mean is below 30 min; the 95 % CI [16.4, 29.3] excludes 30, consistent with the test.</li>
+    </ol>
+  </div>
+  <div class="callout tip"><strong class="callout-title">Test and interval agree</strong><p>A two-sided test at \( \alpha=0.05 \) rejects \( H_0:\mu=\mu_0 \) exactly when \( \mu_0 \) lies outside the 95 % confidence interval.</p></div>
+
+  <h3>Worked example: the two-sample t-test</h3>
+  <p>The two-sample t-test asks whether two groups have different means. Example: task completion times of 25 users per design; means 52.0 s and 45.3 s. <a class="sref" data-p="42"></a></p>
+  <div class="formula">
+    \[ t=\frac{\bar x_1-\bar x_2}{SE_{\text{diff}}},\qquad SE_{\text{diff}}=\sqrt{\frac{s_1^2}{n_1}+\frac{s_2^2}{n_2}} \]
+    <span class="cap">Welch's version: does not assume equal spreads; it needs independent observations.</span>
+  </div>
+  <p>Difference \( 52.0-45.3=6.7 \) s; \( SE=2.29 \); \( t=6.7/2.29=2.93 \): the difference is about 3 times the wobble expected from chance. \( p=0.005<0.05 \): reject \( H_0 \). Report the effect too: the difference is 6.7 s, 95 % CI <strong>[2.1, 11.3] s</strong> (\( 6.7\pm2.01\times2.29 \)).</p>
+
+  <h3>Worked example: the chi-squared test for counts</h3>
+  <p>Claim: "70 % of our deliveries arrive on time." We check 60 deliveries. Under \( H_0 \) we expect \( 0.7\times60=42 \) on time and \( 18 \) late; we observe 50 and 10. <a class="sref" data-p="43"></a></p>
+  <div class="formula">
+    \[ \chi^2=\sum\frac{(O-E)^2}{E}=\frac{(50-42)^2}{42}+\frac{(10-18)^2}{18}=\frac{64}{42}+\frac{64}{18}=1.52+3.56=5.08 \]
+    <span class="cap">Degrees of freedom \( =\) (number of categories) \( -1=1 \); p = 0.024.</span>
+  </div>
+  <p>\( p<0.05 \) → the 70 % claim does not fit: deliveries are on time <em>more</em> often (\( 50/60=83\% \)). Needs independent observations and at least about 5 expected per category (here 18 and 42). The critical value for df = 1 at \( \alpha=0.05 \) is 3.84; \( 5.08>3.84 \).</p>
+  <div class="callout key">
+    <strong class="callout-title">χ² for a table (independence)</strong>
+    <p>Expected count of a cell \( =\dfrac{\text{row total}\times\text{column total}}{\text{grand total}} \); \( df=(\text{rows}-1)(\text{columns}-1) \). Critical values at \( \alpha=0.05 \): df 1: 3.84, df 2: 5.99, df 3: 7.81, df 4: 9.49. The statistic is never negative and only tests <em>whether</em> there is an association, not how strong it is.</p>
+  </div>
+
+  <div class="widget" id="w-chi2">
+    <div class="widget-title">χ² calculator for an editable table</div>
+    <div class="widget-body">
+      <div class="controls">
+        <table class="tbl num compact" style="width:auto">
+          <thead><tr><th></th><th>Col 1</th><th>Col 2</th><th>Col 3 (optional)</th></tr></thead>
+          <tbody>
+            <tr><th>Row 1</th><td><input type="number" name="c00" min="0" step="1" value="45" style="width:5em"></td><td><input type="number" name="c01" min="0" step="1" value="15" style="width:5em"></td><td><input type="number" name="c02" min="0" step="1" value="0" style="width:5em"></td></tr>
+            <tr><th>Row 2</th><td><input type="number" name="c10" min="0" step="1" value="35" style="width:5em"></td><td><input type="number" name="c11" min="0" step="1" value="25" style="width:5em"></td><td><input type="number" name="c12" min="0" step="1" value="0" style="width:5em"></td></tr>
+          </tbody>
+        </table>
+        <button class="btn small" type="button" data-action="ex1">Example 2×2</button>
+        <button class="btn small" type="button" data-action="ex2">Example 2×3</button>
+      </div>
+      <div class="readout">
+        <div class="stat"><b data-out="chi2"></b><span>χ²</span></div>
+        <div class="stat"><b data-out="df"></b><span>degrees of freedom</span></div>
+        <div class="stat"><b data-out="p"></b><span>p-value</span></div>
+        <div class="stat"><b data-out="verdict"></b><span>at α = 0.05</span></div>
+      </div>
+      <div class="expected"></div>
+      <p class="note">Rows are groups, columns are outcomes (a column of zeros is ignored). The first example, [[45,15],[35,25]], gives χ² = 3.75, df = 1, p = 0.053: not significant even though 75 % against 58 % looks large. The second gives χ² = 16.7 with df = 2.</p>
+    </div>
+  </div>
+
+  <div class="callout exam">
+    <strong class="callout-title">Choosing the test</strong>
+    <ul>
+      <li>Compare one mean with a value, or paired differences with 0 → one-sample / paired <strong>t-test</strong>.</li>
+      <li>Compare the means of two independent groups → two-sample (Welch) <strong>t-test</strong>.</li>
+      <li>Counts in categories against a claimed split, or association of two categorical variables → <strong>χ² test</strong>.</li>
+    </ul>
+  </div>
+
+  <details class="reveal task">
+    <summary>Exam-style task: 120 deliveries, observed on time/late = 90/30; H₀: 80 % on time. Carry out the χ² test at α = 0.05.</summary>
+    <p>Expected: on time \( 0.8\times120=96 \), late 24. \( \chi^2=(90-96)^2/96+(30-24)^2/24=36/96+36/24=0.375+1.5=1.875 \), df = 1. The critical value is 3.84, so \( \chi^2<3.84 \) (\( p=0.171 \)): do <strong>not</strong> reject \( H_0 \). That is not proof that 80 % is right, only that 75 % on time is compatible with it.</p>
+  </details>
+
+  <div class="quiz" data-section="s5"></div>
+</section>
+
+<section id="s6">
+  <h2>AI-assisted exploratory analysis</h2>
+  <p>Automated profiling and notebook agents support exploratory workflows; analysts remain responsible for data provenance, statistical validity and verification. <a class="sref" data-p="45-46"></a></p>
+
+  <h3>Automated profiling: per-column summaries and alert rules</h3>
+  <p>A profile report summarises every column, the correlations, missing values and duplicates in one step. The lecture's example is the UCI Wine data: <strong>178 rows, 13 columns, 0 missing values, 0 duplicated rows</strong>.</p>
+  <table class="tbl num compact">
+    <thead><tr><th>Column</th><th>Missing</th><th>Distinct</th><th>Mean</th><th>SD</th><th>Median</th><th>Skewness</th><th>Alert</th></tr></thead>
+    <tbody>
+      <tr><td>alcohol</td><td>0</td><td>126</td><td>13.00</td><td>0.81</td><td>13.05</td><td>−0.05</td><td>—</td></tr>
+      <tr><td>malic acid</td><td>0</td><td>133</td><td>2.34</td><td>1.12</td><td>1.87</td><td>+1.03</td><td class="warn">skewed</td></tr>
+      <tr><td>magnesium</td><td>0</td><td>53</td><td>99.74</td><td>14.28</td><td>98.00</td><td>+1.09</td><td class="warn">skewed</td></tr>
+      <tr><td>total phenols</td><td>0</td><td>97</td><td>2.30</td><td>0.63</td><td>2.35</td><td>+0.09</td><td class="warn">correlated, r = 0.86 with flavanoids</td></tr>
+      <tr><td>flavanoids</td><td>0</td><td>132</td><td>2.03</td><td>1.00</td><td>2.13</td><td>+0.03</td><td class="warn">correlated, r = 0.86 with total phenols</td></tr>
+      <tr><td>proline</td><td>0</td><td>121</td><td>746.89</td><td>314.91</td><td>673.50</td><td>+0.76</td><td>—</td></tr>
+    </tbody>
+  </table>
+  <table class="tbl compact">
+    <thead><tr><th>Alert</th><th>Rule of this example</th></tr></thead>
+    <tbody>
+      <tr><th>Skewed</th><td>\( |\text{skewness}|>1 \)</td></tr>
+      <tr><th>Correlated</th><td>\( |r|>0.8 \) with another column</td></tr>
+      <tr><th>Missing</th><td>fraction of missing values \( >0.10 \)</td></tr>
+      <tr><th>Constant</th><td>a single distinct value</td></tr>
+      <tr><th>Duplicates</th><td>identical rows present</td></tr>
+    </tbody>
+  </table>
+  <div class="callout tip"><strong class="callout-title">Read the table</strong><p>Malic acid (mean 2.34 &gt; median 1.87, skewness +1.03) and magnesium (+1.09) are right-skewed, so report median and IQR for them; alcohol (mean 13.00 ≈ median 13.05, skewness −0.05) is symmetric, so mean and SD are fine. The alert thresholds are rules of thumb: <strong>a profile shows what to check, not what to conclude.</strong></p></div>
+
+  <h3>A review checklist for an AI-generated exploratory analysis</h3>
+  <div class="grid3">
+    <div class="card"><h4>1 Data</h4><p>The right file, all rows loaded, types parsed correctly.</p></div>
+    <div class="card"><h4>2 Preparation</h4><p>Missing values, filters, joins, duplicates and sorting are stated and justified.</p></div>
+    <div class="card"><h4>3 Statistics</h4><p>Each statistic suits the variable type and the shape of its distribution.</p></div>
+    <div class="card"><h4>4 Charts</h4><p>Bars start at zero; bins, axes and units are stated.</p></div>
+    <div class="card"><h4>5 Claims</h4><p>Every sentence is traced to an output; the number of tests run is reported.</p></div>
+    <div class="card"><h4>6 Repetition</h4><p>Several independent runs; the spread of the estimates is reported.</p></div>
+  </div>
+  <p>The checklist follows the order of the analysis; most disagreements between AI analyses arise in <strong>data preparation</strong> (Cui and Alexander, 2026). Passing it makes an analysis <em>auditable</em>, not automatically correct: a biased sample stays biased. An AI-generated analysis is a <strong>draft to review</strong>. <a class="sref" data-p="46"></a></p>
+  <div class="callout warn"><strong class="callout-title">Typical failures the checklist catches</strong><ul>
+    <li>A mean reported for a heavily skewed column, or averaging coded categories (step 3).</li>
+    <li>A bar chart with a truncated axis (step 4).</li>
+    <li>"Significant" findings after running dozens of tests without saying so (step 5): with 20 tests at \( \alpha=0.05 \), about one false alarm is expected.</li>
+    <li>Rows silently dropped by a join or by <code>dropna()</code> (step 2).</li></ul></div>
+  <details class="reveal">
+    <summary>Self-check: an AI summary says "Delivery time is 22.8 min on average, so most orders arrive near 23 min". Which checklist items does this violate?</summary>
+    <p>Statistics: with right-skewed data the median (20) and the IQR (16.5–26) are the honest summary, and "most orders near 23" is a claim about the distribution that needs a histogram. Claims: it must be traceable to an output. The spread (SD 10.2) and the uncertainty (95 % CI 16.4–29.3) are missing.</p>
+  </details>
+
+  <div class="quiz" data-section="s6"></div>
+</section>
+
+<section id="s7">
+  <h2>Summary and exam checklist</h2>
+  <h3>Key takeaways</h3>
+  <ul>
+    <li>Know the variable type first, and plot the distribution before computing.</li>
+    <li>The mean and SD suit symmetric data; the median and IQR resist skew and outliers.</li>
+    <li>Correlation measures a linear link, not causation; groups can reverse a trend (Simpson).</li>
+    <li>A statistic varies from sample to sample; the CLT and the bootstrap measure that variation.</li>
+    <li>Report a confidence interval, not just a number: "20 min (95 % CI 16–27)".</li>
+    <li>A p-value: how surprising the data are if \( H_0 \) were true, not the probability that \( H_0 \) is true.</li>
+    <li>An AI-generated analysis is a draft to review with a checklist.</li>
+  </ul>
+
+  <h3>Formula sheet</h3>
+  <table class="tbl compact">
+    <thead><tr><th>Quantity</th><th>Formula</th><th>Lecture value</th></tr></thead>
+    <tbody>
+      <tr><th>Mean</th><td>\( \bar x=\frac1n\sum x_i \)</td><td>274/12 = 22.8</td></tr>
+      <tr><th>Variance, SD</th><td>\( s^2=\frac{\sum(x_i-\bar x)^2}{n-1} \)</td><td>ages: 281.5/7 = 40.21, s = 6.34</td></tr>
+      <tr><th>IQR, fences</th><td>\( Q_3-Q_1 \); \( Q_1-1.5IQR \), \( Q_3+1.5IQR \)</td><td>9.5; 2.25 and 40.25</td></tr>
+      <tr><th>z-score</th><td>\( z=(x-\mu)/\sigma \)</td><td>189 cm: z = 2</td></tr>
+      <tr><th>Correlation</th><td>\( r=s_{xy}/(s_xs_y) \)</td><td>range −1 to +1</td></tr>
+      <tr><th>Standard error</th><td>\( SE=s/\sqrt n \)</td><td>10.15/√12 = 2.93</td></tr>
+      <tr><th>t interval</th><td>\( \bar x\pm t^*s/\sqrt n \)</td><td>[16.4, 29.3]</td></tr>
+      <tr><th>t statistic</th><td>\( (\bar x-\mu_0)/(s/\sqrt n) \)</td><td>2.30 (df 19), p = 0.033</td></tr>
+      <tr><th>Two-sample t</th><td>\( (\bar x_1-\bar x_2)/\sqrt{s_1^2/n_1+s_2^2/n_2} \)</td><td>6.7/2.29 = 2.93, p = 0.005</td></tr>
+      <tr><th>χ²</th><td>\( \sum(O-E)^2/E \), \( df=(r-1)(c-1) \) or categories − 1</td><td>5.08, df 1, p = 0.024</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Choose the right summary or test</h3>
+  <table class="tbl compact">
+    <thead><tr><th>Situation</th><th>Choice</th></tr></thead>
+    <tbody>
+      <tr><td>Payment method of 500 orders</td><td>Counts and %, bar chart (mode as centre)</td></tr>
+      <tr><td>Star ratings 1–5</td><td>Counts, %, median; bar chart</td></tr>
+      <tr><td>Symmetric numeric (heights)</td><td>Mean, SD; histogram</td></tr>
+      <tr><td>Skewed numeric (incomes, delivery times)</td><td>Median, IQR (and P90); histogram, box plot</td></tr>
+      <tr><td>Interval for a median</td><td>Bootstrap percentile interval</td></tr>
+      <tr><td>Interval for a mean, roughly normal or large n</td><td>t interval</td></tr>
+      <tr><td>Does the app change the mean time (same couriers with / without)?</td><td>Paired (one-sample on differences) t-test</td></tr>
+      <tr><td>Two designs, different users, compare mean time</td><td>Welch two-sample t-test</td></tr>
+      <tr><td>Is the share on time 70 %? Is outcome related to group?</td><td>χ² test</td></tr>
+      <tr><td>Rising but curved relationship</td><td>Spearman ρ, not only Pearson r</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Mixed exam-style tasks</h3>
+  <details class="reveal task">
+    <summary>Task 1: a full t test and confidence interval. A sample of n = 25 users has mean 48 s and SD 10 s. Test H₀: μ = 45 at α = 0.05 and give a 95 % CI (t critical value 2.064 for df 24).</summary>
+    <ol class="steps">
+      <li>\( H_0:\mu=45 \), \( H_1:\mu\ne45 \), \( \alpha=0.05 \).</li>
+      <li>\( SE=10/\sqrt{25}=2 \).</li>
+      <li>\( t=(48-45)/2=1.5 \), df = 24.</li>
+      <li>\( p=0.147 \) (two-sided), \( |t|=1.5<2.064 \).</li>
+      <li>Do not reject \( H_0 \). CI: \( 48\pm2.064\times2 \) = [43.87, 52.13], which contains 45, consistent with the test. This is "not enough evidence", not proof that \( \mu=45 \).</li>
+    </ol>
+  </details>
+  <details class="reveal task">
+    <summary>Task 2: which summary? A column of house prices has mean 310,000, median 240,000 and one value of 4 million. What do you report, and what do you plot?</summary>
+    <p>Right-skewed with an outlier: report the <strong>median and IQR</strong> (possibly P90), plot a histogram and box plot, and check whether the 4 million is an error or a real mansion before deciding anything.</p>
+  </details>
+  <details class="reveal task">
+    <summary>Task 3: interpret. "The 95 % CI for the mean delivery time is [16.4, 29.3]." Is "95 % of deliveries take between 16.4 and 29.3 min" correct?</summary>
+    <p>No. The CI is about the <em>mean</em>, not about individual deliveries. Individual times range from 12 to 48. The correct reading: the method captures the true mean in about 95 of 100 repeated samples.</p>
+  </details>
+  <details class="reveal task">
+    <summary>Task 4: Simpson. Treatment A beats B among small stones (93 % vs 87 %) and large stones (73 % vs 69 %) but loses overall (78 % vs 83 %). Which rates do you trust, and what do you ask?</summary>
+    <p>The totals are averages weighted by how many easy and hard cases each treatment received: A got 263 large stones out of 350, B only 80. Hard cases succeed less often for everyone, which drags A's total down. Compare <strong>within strata</strong> (or adjust for stone size) and ask the causal question of who was assigned which treatment and why.</p>
+  </details>
+
+  <div class="quiz" data-section="s7"></div>
+</section>
+
+</main>
+<script src="../assets/manifest.js"></script>
+<script src="../assets/app.js"></script>
+<script>
+VNP.onReady(function () {
+  const S = VNP.stats;
+  const D12 = [12, 14, 15, 17, 18, 19, 21, 22, 25, 29, 34, 48];
+  function setVal(el, name, val) {
+    const inp = el.querySelector('[name=' + name + ']'); inp.value = val;
+    const o = el.querySelector('output[data-for=' + name + ']'); if (o) o.textContent = inp.value;
+    return +inp.value;
+  }
+  /* ---------- histogram explorer ---------- */
+  (function () {
+    const host = document.querySelector('#w-hist .plot-host');
+    const plot = VNP.plot(host, { w: 640, h: 300, x: [0, 125], y: [-2.6, 6], xlabel: 'delivery time (min)', ylabel: 'count', xticks: 13, yfmt: v => (v < 0 || v % 1 !== 0) ? '' : v });
+    VNP.widget('#w-hist', function (v, el) {
+      const data = D12.slice(); if (v.extra) data.push(v.val);
+      const bw = v.bw, top = Math.ceil(125 / bw) * bw, nb = Math.round(top / bw);
+      const hist = S.histogram(data, nb, [0, top]);
+      const cmax = Math.max.apply(null, hist.map(b => b[2]));
+      plot.domain({ x: [0, 125], y: [-2.6, Math.max(5, cmax + 1)] });
+      plot.clear();
+      plot.bars(hist, { color: 'var(--c1)', gap: 1 });
+      const m = S.mean(data), md = S.median(data), q1 = S.quantile(data, .25), q3 = S.quantile(data, .75), iqr = q3 - q1;
+      const hiF = q3 + 1.5 * iqr, loF = q1 - 1.5 * iqr;
+      const inside = data.filter(x => x >= loF && x <= hiF), out = data.filter(x => x < loF || x > hiF);
+      const wl = S.min(inside), wh = S.max(inside);
+      plot.rect(q1, -1.9, q3, -0.7, { color: 'var(--accent)', opacity: .25, stroke: 'var(--accent)' });
+      plot.seg(md, -1.9, md, -0.7, { color: 'var(--warn)', width: 3 });
+      plot.seg(wl, -1.3, q1, -1.3, { color: 'var(--ink)' }); plot.seg(q3, -1.3, wh, -1.3, { color: 'var(--ink)' });
+      plot.seg(wl, -1.6, wl, -1.0, { color: 'var(--ink)' }); plot.seg(wh, -1.6, wh, -1.0, { color: 'var(--ink)' });
+      plot.dots(out.map(x => [x, -1.3]), { r: 4, color: 'var(--bad)' });
+      if (v.lines) { const yt = Math.max(5, cmax + 1) - 0.4; plot.vline(m, { color: 'var(--c2)' }); plot.vline(md, { color: 'var(--warn)' }); plot.text(m, yt, 'mean', { anchor: 'start', dx: 4, color: 'var(--c2)' }); plot.text(md, yt, 'median', { anchor: 'end', dx: -4, color: 'var(--warn)' }); }
+      VNP.out(el, { n: data.length, mean: m, median: md, sd: S.sd(data), iqr: iqr, fence: hiF, flag: out.length ? out.sort((a, b) => a - b).join(', ') : 'none' }, 2);
+      el.querySelector('[data-out=n]').textContent = data.length;
+    });
+  })();
+
+  /* ---------- normal explorer ---------- */
+  (function () {
+    const host = document.querySelector('#w-normal .plot-host');
+    const plot = VNP.plot(host, { w: 640, h: 280, x: [140, 210], y: [0, 0.2], xlabel: 'x', ylabel: 'density', yfmt: v => VNP.fmt(v, 2) });
+    VNP.widget('#w-normal', function (v, el, action) {
+      const mu = v.mu, sd = v.sd; let a = v.a, b = v.b;
+      const k = { p1: 1, p2: 2, p3: 3 }[action];
+      if (k) { a = setVal(el, 'a', mu - k * sd); b = setVal(el, 'b', mu + k * sd); }
+      if (a > b) { const t = a; a = b; b = t; }
+      const lo = mu - 4 * sd, hi = mu + 4 * sd;
+      plot.domain({ x: [lo, hi], y: [0, S.normalPdf(mu, mu, sd) * 1.15] });
+      plot.clear();
+      const pts = S.linspace(Math.max(a, lo), Math.min(b, hi), 80).map(x => [x, S.normalPdf(x, mu, sd)]);
+      if (b > lo && a < hi) plot.area(pts, { color: 'var(--c1)', opacity: .35 });
+      plot.fn(x => S.normalPdf(x, mu, sd), { from: lo, to: hi, color: 'var(--c1)', width: 2 });
+      plot.vline(mu, { color: 'var(--ink-3)', label: 'μ' });
+      VNP.out(el, { area: S.normalCdf(b, mu, sd) - S.normalCdf(a, mu, sd), za: (a - mu) / sd, zb: (b - mu) / sd }, 4);
+      el.querySelector('[data-out=za]').textContent = VNP.fmt((a - mu) / sd, 2);
+      el.querySelector('[data-out=zb]').textContent = VNP.fmt((b - mu) / sd, 2);
+    });
+  })();
+
+  /* ---------- correlation and Simpson ---------- */
+  (function () {
+    const rng = S.rng(11);
+    const z1 = [], z2 = [], u = [];
+    for (let i = 0; i < 80; i++) { z1.push(S.randn(rng)); z2.push(S.randn(rng)); u.push(S.randn(rng)); }
+    function ranks(a) {
+      const idx = a.map((x, i) => i).sort((i, j) => a[i] - a[j]), r = new Array(a.length);
+      let i = 0; while (i < idx.length) { let j = i; while (j + 1 < idx.length && a[idx[j + 1]] === a[idx[i]]) j++; const avg = (i + j) / 2 + 1; for (let k = i; k <= j; k++) r[idx[k]] = avg; i = j + 1; }
+      return r;
+    }
+    const safe = (x, y) => { const c = S.corr(x, y); return isFinite(c) ? c : 0; };
+    const host = document.querySelector('#w-corr .plot-host');
+    const plot = VNP.plot(host, { w: 640, h: 320, x: [-3.5, 3.5], y: [-4, 4], xlabel: 'x', ylabel: 'y' });
+    VNP.widget('#w-corr', function (v, el) {
+      let X = [], Y = [], G = [];
+      if (v.mode === 'lin') {
+        const r = v.r, s = Math.sqrt(Math.max(0, 1 - r * r));
+        for (let i = 0; i < 80; i++) { X.push(z1[i]); Y.push(r * z1[i] + s * z2[i]); G.push(0); }
+        plot.domain({ x: [-3.5, 3.5], y: [-4.5, 4.5] });
+      } else if (v.mode === 'par') {
+        for (let i = 0; i < 80; i++) { const x = z1[i] * 0.9; X.push(x); Y.push(x * x + 0.3 * z2[i]); G.push(0); }
+        plot.domain({ x: [-3, 3], y: [-1, 8] });
+      } else {
+        for (let i = 0; i < 80; i++) {
+          const g = i < 40 ? 0 : 1, x = (g ? 5 : 2) + 0.9 * z1[i];
+          X.push(x); Y.push((g ? 3 : 7) + 0.7 * (x - (g ? 5 : 2)) + 0.4 * z2[i]); G.push(g);
+        }
+        plot.domain({ x: [0, 8], y: [0, 10] });
+      }
+      plot.clear();
+      const simp = v.mode === 'simp';
+      plot.dots(X.map((x, i) => [x, Y[i]]), { r: 3.8, opacity: .85, color: (p, i) => (simp && v.groups) ? (G[i] ? 'var(--c2)' : 'var(--c1)') : 'var(--c1)' });
+      const lr = S.linreg(X, Y); const xs = S.min(X), xe = S.max(X);
+      if (isFinite(lr.slope)) plot.seg(xs, lr.intercept + lr.slope * xs, xe, lr.intercept + lr.slope * xe, { color: 'var(--ink-3)', dash: '5 4' });
+      let r1 = '—', r2 = '—';
+      if (simp) { r1 = safe(X.slice(0, 40), Y.slice(0, 40)).toFixed(2); r2 = safe(X.slice(40), Y.slice(40)).toFixed(2); }
+      VNP.out(el, { pr: safe(X, Y), sp: safe(ranks(X), ranks(Y)) }, 2);
+      el.querySelector('[data-out=r1]').textContent = r1; el.querySelector('[data-out=r2]').textContent = r2;
+    });
+  })();
+
+  /* ---------- truncated axis ---------- */
+  (function () {
+    const vals = [13.74, 12.28, 13.15];
+    const host = document.querySelector('#w-axis .plot-host');
+    const plot = VNP.plot(host, { w: 640, h: 280, x: [0.4, 3.6], y: [0, 15], xticks: [1, 2, 3], xfmt: t => 'Cultivar ' + t, ylabel: 'mean alcohol (%)', yfmt: v => VNP.fmt(v, 1) });
+    VNP.widget('#w-axis', function (v, el, action) {
+      let base = v.base;
+      if (action === 'zero') base = setVal(el, 'base', 0);
+      if (action === 'trunc') base = setVal(el, 'base', 12);
+      plot.domain({ x: [0.4, 3.6], y: [base, 14.5] });
+      plot.clear();
+      plot.bars(vals.map((h, i) => [i + 0.6, i + 1.4, h]), { color: (b, i) => ['var(--c1)', 'var(--c2)', 'var(--c3)'][i], base: base });
+      vals.forEach((h, i) => plot.text(i + 1, h, VNP.fmt(h, 2), { anchor: 'middle', dy: -6 }));
+      const d = vals[1] - base;
+      el.querySelector('[data-out=visual]').textContent = d > 0.001 ? VNP.fmt((vals[0] - base) / d, 2) + ' ×' : '—';
+      el.querySelector('[data-out=true]').textContent = VNP.fmt(vals[0] / vals[1], 2) + ' ×';
+    });
+  })();
+  /* ---------- CLT simulator ---------- */
+  (function () {
+    const pops = {
+      skew:    { mu: 1, sd: 1, dom: [0, 4], draw: r => -Math.log(1 - r()) },
+      unif:    { mu: 0.5, sd: Math.sqrt(1 / 12), dom: [0, 1], draw: r => r() },
+      bimodal: { mu: 0.5, sd: Math.sqrt(0.0025 + 0.09), dom: [0, 1], draw: r => 0.5 + (r() < .5 ? -0.3 : 0.3) + 0.05 * S.randn(r) },
+      norm:    { mu: 0.5, sd: 0.15, dom: [0, 1], draw: r => 0.5 + 0.15 * S.randn(r) }
+    };
+    let seed = 5;
+    const host = document.querySelector('#w-clt .plot-host');
+    const plot = VNP.plot(host, { w: 640, h: 300, x: [0, 4], y: [0, 3], xlabel: 'sample mean', ylabel: 'density', yfmt: v => VNP.fmt(v, 1) });
+    VNP.widget('#w-clt', function (v, el, action) {
+      if (action === 'resample') seed += 1;
+      const P = pops[v.pop], n = v.n, N = 2000, rng = S.rng(seed * 1000 + v.pop.length);
+      const means = [];
+      for (let i = 0; i < N; i++) { let s = 0; for (let j = 0; j < n; j++) s += P.draw(rng); means.push(s / n); }
+      const bins = 80, hist = S.histogram(means, bins, P.dom), bw = (P.dom[1] - P.dom[0]) / bins;
+      const dens = hist.map(b => [b[0], b[1], b[2] / (N * bw)]);
+      const se = P.sd / Math.sqrt(n);
+      const ymax = Math.max(S.max(dens.map(b => b[2])), S.normalPdf(P.mu, P.mu, se)) * 1.1;
+      plot.domain({ x: P.dom, y: [0, ymax] });
+      plot.clear();
+      plot.bars(dens, { color: 'var(--c1)', gap: 0 });
+      if (v.curve) plot.fn(x => S.normalPdf(x, P.mu, se), { from: P.dom[0], to: P.dom[1], n: 300, color: 'var(--bad)', width: 2.5 });
+      plot.vline(P.mu, { color: 'var(--ink-3)', dash: '4 3' });
+      VNP.out(el, { mu: P.mu, sigma: P.sd, se: se, simsd: S.sd(means) }, 3);
+    });
+  })();
+
+  /* ---------- bootstrap ---------- */
+  (function () {
+    let seed = 3, lastOne = null;
+    const fns = { median: S.median, mean: S.mean, sd: a => S.sd(a) };
+    const host = document.querySelector('#w-boot .plot-host');
+    const plot = VNP.plot(host, { w: 640, h: 300, x: [10, 40], y: [0, 1], xlabel: 'bootstrap statistic (min)', ylabel: 'resamples' });
+    VNP.widget('#w-boot', function (v, el, action) {
+      if (action === 'again') seed += 1;
+      const f = fns[v.stat], B = v.B, lvl = +v.lvl, rng = S.rng(seed * 7919);
+      const obs = f(D12), vals = [];
+      for (let i = 0; i < B; i++) vals.push(f(S.sample(D12, 12, rng, true)));
+      if (action === 'one') lastOne = f(S.sample(D12, 12, rng, true));
+      const lo = S.quantile(vals, (1 - lvl) / 2), hi = S.quantile(vals, 1 - (1 - lvl) / 2);
+      const a = S.min(vals) - 1, b = S.max(vals) + 1;
+      const hist = S.histogram(vals, 36, [a, b]);
+      plot.domain({ x: [a, b], y: [0, Math.max(5, S.max(hist.map(h => h[2])) * 1.1)] });
+      plot.clear();
+      plot.bars(hist, { color: (bar) => (bar[1] > lo && bar[0] < hi) ? 'var(--c1)' : 'var(--c4)', gap: 1 });
+      plot.vline(obs, { color: 'var(--warn)', label: 'observed' });
+      plot.vline(lo, { color: 'var(--bad)', dash: '5 4' }); plot.vline(hi, { color: 'var(--bad)', dash: '5 4' });
+      if (lastOne !== null) plot.vline(lastOne, { color: 'var(--ink-3)', dash: '2 3' });
+      VNP.out(el, { obs: obs, lo: lo, hi: hi }, 1);
+      el.querySelector('[data-out=last]').textContent = lastOne === null ? '—' : VNP.fmt(lastOne, 1);
+    });
+  })();
+
+  /* ---------- CI coverage ---------- */
+  (function () {
+    let seed = 21, Z = null;
+    function gen() { const r = S.rng(seed * 104729); Z = []; for (let i = 0; i < 100; i++) { const row = []; for (let j = 0; j < 100; j++) row.push(S.randn(r)); Z.push(row); } }
+    gen();
+    const host = document.querySelector('#w-cover .plot-host');
+    const plot = VNP.plot(host, { w: 640, h: 380, x: [30, 70], y: [0, 101], xlabel: 'mean delivery time (min)', ylabel: 'sample number', yticks: 5 });
+    VNP.widget('#w-cover', function (v, el, action) {
+      if (action === 'again') { seed += 1; gen(); }
+      const n = v.n, lvl = v.lvl / 100, tc = S.tInv(1 - (1 - lvl) / 2, n - 1);
+      plot.clear();
+      plot.vline(50, { color: 'var(--ink-3)', dash: '5 4', label: 'μ = 50' });
+      let hit = 0, wsum = 0;
+      for (let i = 0; i < 100; i++) {
+        const x = Z[i].slice(0, n).map(z => 50 + 10 * z), m = S.mean(x), se = S.sd(x) / Math.sqrt(n), h = tc * se;
+        const ok = (m - h <= 50 && 50 <= m + h); if (ok) hit++; wsum += 2 * h;
+        plot.seg(m - h, i + 1, m + h, i + 1, { color: ok ? 'var(--c1)' : 'var(--bad)', width: ok ? 1.5 : 2.5 });
+        plot.dots([[m, i + 1]], { r: 1.8, color: ok ? 'var(--c1)' : 'var(--bad)' });
+      }
+      VNP.out(el, { hit: hit, miss: 100 - hit, width: wsum / 100 }, 1);
+      el.querySelector('[data-out=hit]').textContent = hit; el.querySelector('[data-out=miss]').textContent = 100 - hit;
+    });
+  })();
+
+  /* ---------- t-test visual ---------- */
+  (function () {
+    const host = document.querySelector('#w-ttest .plot-host');
+    const plot = VNP.plot(host, { w: 640, h: 280, x: [-5, 5], y: [0, 0.45], xlabel: 't', ylabel: 'density', yfmt: v => VNP.fmt(v, 2) });
+    VNP.widget('#w-ttest', function (v, el) {
+      const df = v.df, t = v.t, al = v.alpha, two = v.tails === '2';
+      const crit = two ? S.tInv(1 - al / 2, df) : S.tInv(1 - al, df);
+      const p = two ? 2 * (1 - S.tCdf(Math.abs(t), df)) : 1 - S.tCdf(t, df);
+      plot.clear();
+      const tail = (a, b) => plot.area(S.linspace(a, b, 60).map(x => [x, S.tPdf(x, df)]), { color: 'var(--bad)', opacity: .4 });
+      if (two) { if (Math.abs(t) < 5) { tail(Math.abs(t), 5); tail(-5, -Math.abs(t)); } } else if (t < 5) tail(Math.max(t, -5), 5);
+      plot.fn(x => S.tPdf(x, df), { from: -5, to: 5, n: 240, color: 'var(--c1)', width: 2 });
+      plot.vline(crit, { color: 'var(--warn)', dash: '5 4', label: 'critical' });
+      if (two) plot.vline(-crit, { color: 'var(--warn)', dash: '5 4' });
+      plot.vline(t, { color: 'var(--ink)', label: 't = ' + VNP.fmt(t, 2) });
+      VNP.out(el, { p: p, crit: crit }, 3);
+      el.querySelector('[data-out=crit]').textContent = (two ? '±' : '') + VNP.fmt(crit, 3);
+      el.querySelector('[data-out=decision]').textContent = p < al ? 'reject H₀' : 'do not reject H₀';
+    });
+  })();
+
+  /* ---------- type I / type II / power ---------- */
+  (function () {
+    const host = document.querySelector('#w-power .plot-host');
+    const plot = VNP.plot(host, { w: 640, h: 290, x: [-4, 8], y: [0, 0.45], xlabel: 'test statistic z', ylabel: 'density', yfmt: v => VNP.fmt(v, 2) });
+    VNP.widget('#w-power', function (v, el) {
+      const shift = v.d * Math.sqrt(v.n), crit = S.normalInv(1 - v.alpha);
+      const hi = Math.max(6, shift + 4);
+      plot.domain({ x: [-4, hi], y: [0, 0.45] });
+      plot.clear();
+      plot.area(S.linspace(Math.min(crit, hi), hi, 60).map(x => [x, S.normalPdf(x, 0, 1)]), { color: 'var(--bad)', opacity: .45 });
+      plot.area(S.linspace(-4, Math.min(crit, hi), 80).map(x => [x, S.normalPdf(x, shift, 1)]), { color: 'var(--warn)', opacity: .35 });
+      plot.fn(x => S.normalPdf(x, 0, 1), { from: -4, to: hi, color: 'var(--c1)', width: 2 });
+      plot.fn(x => S.normalPdf(x, shift, 1), { from: -4, to: hi, color: 'var(--c2)', width: 2 });
+      plot.vline(crit, { color: 'var(--ink)', dash: '5 4', label: 'critical' });
+      plot.text(0, 0.42, 'H₀', { anchor: 'middle', color: 'var(--c1)' }); plot.text(shift, 0.42, 'H₁', { anchor: 'middle', color: 'var(--c2)' });
+      const beta = S.normalCdf(crit - shift, 0, 1);
+      VNP.out(el, { crit: crit, shift: shift, beta: beta, power: 1 - beta }, 3);
+    });
+  })();
+
+  /* ---------- chi-squared calculator ---------- */
+  (function () {
+    const ex = { ex1: [45, 15, 0, 35, 25, 0], ex2: [30, 20, 10, 20, 30, 40] };
+    const names = ['c00', 'c01', 'c02', 'c10', 'c11', 'c12'];
+    VNP.widget('#w-chi2', function (v, el, action) {
+      if (ex[action]) names.forEach((nm, i) => { v[nm] = setVal(el, nm, ex[action][i]); });
+      const T = [[v.c00, v.c01, v.c02], [v.c10, v.c11, v.c12]].map(r => r.map(x => Math.max(0, +x || 0)));
+      const cols = [0, 1, 2].filter(j => T[0][j] + T[1][j] > 0);
+      const rowT = T.map(r => cols.reduce((s, j) => s + r[j], 0)), N = rowT[0] + rowT[1];
+      const box = el.querySelector('.expected');
+      if (cols.length < 2 || rowT[0] === 0 || rowT[1] === 0) {
+        VNP.out(el, { chi2: '—', df: '—', p: '—', verdict: 'need at least a 2×2 table' });
+        box.textContent = ''; return;
+      }
+      let chi = 0, small = false, rowsHtml = '';
+      T.forEach((r, i) => {
+        rowsHtml += '<tr><th>Row ' + (i + 1) + '</th>';
+        cols.forEach(j => {
+          const colT = T[0][j] + T[1][j], e = rowT[i] * colT / N; chi += (r[j] - e) * (r[j] - e) / e; if (e < 5) small = true;
+          rowsHtml += '<td>' + VNP.fmt(e, 2) + '</td>';
+        });
+        rowsHtml += '</tr>';
+      });
+      const df = (2 - 1) * (cols.length - 1), p = 1 - S.chi2Cdf(chi, df);
+      box.innerHTML = '<p><strong>Expected counts</strong> = row total × column total / grand total (N = ' + N + ')' + (small ? ' — <span class="chip bad">some expected counts &lt; 5: χ² is unreliable</span>' : '') + '</p><table class="tbl num compact" style="width:auto"><tbody>' + rowsHtml + '</tbody></table>';
+      VNP.out(el, { chi2: chi, df: df, p: p, verdict: p < 0.05 ? 'reject H₀ (association)' : 'do not reject H₀' }, 3);
+      el.querySelector('[data-out=df]').textContent = df;
+    });
+  })();
+});
+</script>
+</body>
+</html>

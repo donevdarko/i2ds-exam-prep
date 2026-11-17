@@ -1,0 +1,1382 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A2 · Statistical inference — I2DS exam prep</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-page="a2">
+<main class="page">
+
+<header class="page-head">
+  <p class="eyebrow">Auditory exercise 2</p>
+  <h1>Statistical inference</h1>
+  <p class="lede">A code walkthrough of the second auditory exercise: draw samples with NumPy, measure how an estimate varies, build confidence intervals by formula and by bootstrap, test claims about means and counts with SciPy, and control the false findings that come from running many tests. For every part you get the question, the real code with its real output, the math behind each call, and the sentence you would write in an answer.</p>
+</header>
+
+<div class="callout key">
+  <strong class="callout-title">What you must know for the exam</strong>
+  <ul>
+    <li>Create a reproducible generator with <code>np.random.default_rng(seed)</code>, draw with <code>rng.choice</code>, and read <code>axis=1</code>, <code>ddof=1</code> and the mean of a boolean array.</li>
+    <li>Explain population against sample, the sampling distribution, and \( SE = s/\sqrt{n} \) (<code>stats.sem</code>); know that SE is not the standard deviation of the data.</li>
+    <li>State the CLT, say when \( n=30 \) is not enough, and build a t-interval with <code>stats.t.interval</code> or by hand with <code>stats.t.ppf</code>; interpret "95 %" correctly.</li>
+    <li>Explain why the students who left before the final (G3 = 0) are removed, and what the bootstrap does and cannot do.</li>
+    <li>Read a p-value (and its three misreadings), the Type I/II errors and power; run <code>ttest_1samp</code> and Welch's <code>ttest_ind(equal_var=False)</code>, and read the result object.</li>
+    <li>Build a table with <code>pd.crosstab</code>, run <code>chi2_contingency</code> and <code>chisquare</code>, and compute expected counts and df by hand.</li>
+    <li>Compute \( 1-(1-\alpha)^m \), the Bonferroni threshold \( \alpha/m \) and the Benjamini-Hochberg rule; choose the right test and check its assumptions.</li>
+  </ul>
+</div>
+
+<section id="s1">
+  <h2>The toolkit: random generators, arrays, DataFrames and result objects</h2>
+  <p>The exercise is about statistics, but every result comes from a handful of Python tools. If you can read these lines you can read the whole notebook. <a class="sref" data-p="2-3"></a></p>
+
+  <pre class="code" data-title="Setup of the notebook"><code>from itertools import combinations
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from scipy import stats
+from statsmodels.stats.multitest import multipletests
+
+DATA = Path("data")
+rng = np.random.default_rng(2026)
+population = pd.read_csv(DATA / "bike-hours.csv")["rentals"].to_numpy()
+students = pd.read_csv(DATA / "student-por.csv", sep=";")</code></pre>
+
+  <table class="tbl compact">
+    <thead><tr><th>Import</th><th>What it gives you here</th></tr></thead>
+    <tbody>
+      <tr><th><code>combinations</code></th><td><code>combinations(items, 2)</code> yields every unordered pair: the 10 pairs of mothers' jobs in section 8.</td></tr>
+      <tr><th><code>numpy as np</code></th><td>Arrays, whole-array arithmetic, <code>default_rng</code> for random sampling.</td></tr>
+      <tr><th><code>pandas as pd</code></th><td><code>read_csv</code>, DataFrames, filtering, <code>crosstab</code>, <code>.sample</code>.</td></tr>
+      <tr><th><code>scipy.stats</code></th><td>Distributions (<code>norm</code>, <code>t</code>, <code>chi2</code>) and tests (<code>ttest_*</code>, <code>chi2_contingency</code>, <code>chisquare</code>, <code>bootstrap</code>).</td></tr>
+      <tr><th><code>multipletests</code></th><td>From statsmodels: corrects a whole list of p-values (Bonferroni, Benjamini-Hochberg).</td></tr>
+    </tbody>
+  </table>
+  <p>The student file separates fields with semicolons, so <code>read_csv</code> needs <code>sep=";"</code>; without it you get one giant column.</p>
+
+  <h3>The random generator: <code>default_rng</code></h3>
+  <p><code>np.random.default_rng(2026)</code> creates a <strong>generator object</strong>. A computer's "random" numbers are a long fixed sequence; the <em>seed</em> chooses where it starts. The same seed gives the same numbers on every run, which is what makes the notebook, the slides and your own run agree. Two consequences matter for the exam:</p>
+  <ul>
+    <li>Each call consumes the next numbers of the sequence, so the <strong>order of calls matters</strong>. Draw one extra sample and every later number changes. This is why the slides (which draw <code>first, same</code> in one call) show a Type I rate of 0.0446 while the notebook shows 0.0482: both are correct simulations with different draws.</li>
+    <li>Two generators with the same seed produce identical streams; a generator without a seed (<code>default_rng()</code>) is not reproducible.</li>
+  </ul>
+
+  <pre class="code" data-title="The methods of a generator (seed 7)"><code>rng = np.random.default_rng(7)
+x = np.array([2, 4, 4, 5, 9])
+
+rng.choice(x, size=3)                  # with replacement (the default)
+rng.choice(x, size=3, replace=False)   # without replacement: no element twice
+rng.random(2)                          # uniform on [0, 1)
+rng.integers(1, 7, size=5)             # whole numbers 1..6 (upper bound excluded)
+rng.normal(loc=100, scale=15, size=3)  # normal: loc = mean, scale = SD
+rng.permutation(x)                     # a shuffled copy; rng.shuffle(x) shuffles in place</code></pre>
+  <pre class="output">[9 5 5]
+[5 4 9]
+[0.3   0.874]
+[6 1 3 5 1]
+[ 90.7 107.3 105.4]
+[5 9 4 2 4]</pre>
+
+  <table class="tbl compact">
+    <thead><tr><th>Call</th><th>Returns</th><th>Watch out</th></tr></thead>
+    <tbody>
+      <tr><th><code>rng.choice(a, size, replace=True)</code></th><td>random elements of <code>a</code>; <code>size</code> may be a number or a shape such as <code>(5000, 30)</code></td><td>Default is <strong>with</strong> replacement: the bootstrap needs this, a survey sample usually does not.</td></tr>
+      <tr><th><code>rng.random(size)</code></th><td>uniform numbers in [0, 1)</td><td></td></tr>
+      <tr><th><code>rng.integers(low, high, size)</code></th><td>integers in [low, high)</td><td><code>high</code> is excluded.</td></tr>
+      <tr><th><code>rng.normal(loc, scale, size)</code></th><td>normal draws</td><td><code>scale</code> is the SD, not the variance.</td></tr>
+      <tr><th><code>rng.permutation(a)</code> / <code>rng.shuffle(a)</code></th><td>shuffled copy / in-place shuffle</td><td><code>shuffle</code> returns <code>None</code>.</td></tr>
+    </tbody>
+  </table>
+
+  <div class="callout warn"><strong class="callout-title">Common mistake</strong><p>Believing that two runs "should" differ because the data are random. With <code>default_rng(2026)</code> they do not: the same code in the same order gives the same numbers. Conversely, adding a cell that draws from <code>rng</code> in the middle shifts every later simulated number (the explained notebook therefore uses a second generator, <code>demo_rng</code>, for its extra demonstrations).</p></div>
+
+  <h3><code>DataFrame.sample</code>: a random sample of rows</h3>
+  <p><code>rng.choice</code> samples <em>values</em>. To sample <em>rows</em> of a table (keeping all columns together) use <code>DataFrame.sample</code>.</p>
+  <pre class="code" data-title="pandas: sampling rows"><code>toy = pd.DataFrame({"school": ["GP", "GP", "MS", "MS", "GP"], "G3": [12, 0, 15, 9, 14]})
+toy.sample(n=3, random_state=1)                 # 3 distinct rows
+toy.sample(frac=0.4, random_state=1)            # 40 % of the rows
+toy.sample(n=5, replace=True, random_state=2)   # with replacement (a bootstrap resample of the rows)
+toy.sample(frac=1, random_state=3)              # all rows in random order (a shuffle)</code></pre>
+  <pre class="output">  school  G3
+2     MS  15
+1     GP   0
+4     GP  14
+[2, 1]            # index of the frac=0.4 sample
+  school  G3
+0     GP  12
+0     GP  12
+3     MS   9
+2     MS  15
+3     MS   9
+  school  G3
+0     MS   9
+1     GP  14
+2     GP   0
+3     GP  12
+4     MS  15</pre>
+  <p>Key facts: <code>n=</code> is a count and <code>frac=</code> a fraction (give one of them); the default is <strong>without</strong> replacement (the opposite of <code>rng.choice</code>); <code>random_state=</code> takes a seed or a generator and makes the sample reproducible; the original row labels are kept (note the repeated label 0 and 3 with <code>replace=True</code>), so call <code>.reset_index(drop=True)</code> if you want clean labels. The notebook samples values with <code>rng.choice</code> because it needs a 5000 &times; 30 table in one call.</p>
+
+  <h3>NumPy: <code>ddof</code>, <code>axis</code> and the mean of booleans</h3>
+  <pre class="code" data-title="NumPy in one cell"><code>x = np.array([2, 4, 4, 5, 9])
+print(x.mean())            # 4.8
+print(x.std().round(3))    # 2.315  divides by n      (ddof=0)
+print(x.std(ddof=1).round(3))  # 2.588  divides by n - 1  (ddof=1)
+print(x > 4)               # [False False False  True  True]
+print((x > 4).mean())      # 0.4  the share of True values
+
+m = np.array([[1, 2, 3], [4, 5, 6]])
+print(m.mean(axis=0))      # [2.5 3.5 4.5]  down the columns: one value per column
+print(m.mean(axis=1))      # [2. 5.]        along the rows:  one value per row</code></pre>
+  <pre class="output">4.8
+2.315
+2.588
+[False False False  True  True]
+0.4
+[2.5 3.5 4.5]
+[2. 5.]</pre>
+  <div class="grid2">
+    <div class="card"><h4><code>ddof</code>: which standard deviation?</h4>
+      <p>The divisor is \( n-\text{ddof} \). <code>ddof=0</code> gives the population \( \sigma=\sqrt{\tfrac1N\sum(x_i-\mu)^2} \); <code>ddof=1</code> gives the sample \( s=\sqrt{\tfrac1{n-1}\sum(x_i-\bar x)^2} \) (Bessel's correction: \( s^2 \) is then an unbiased estimate of \( \sigma^2 \)).</p>
+      <p><strong>Defaults:</strong> NumPy <code>.std()</code> is <code>ddof=0</code>; pandas <code>.std()</code> and <code>.var()</code> are <code>ddof=1</code>; <code>stats.sem</code> uses <code>ddof=1</code>.</p></div>
+    <div class="card"><h4><code>axis</code>: which direction?</h4>
+      <p>In the notebook every <em>row</em> of <code>samples</code> is one sample, so <code>axis=1</code> means "one statistic per sample" and returns 5,000 numbers. <code>axis=0</code> would average down the columns, which is almost never what you want here.</p>
+      <p>Booleans count as 0 and 1, so <code>(p &lt; 0.05).mean()</code> is the share of rejections and <code>covered.mean()</code> is a coverage rate.</p></div>
+  </div>
+
+  <h3>pandas: filtering, <code>.loc</code> and <code>reset_index</code></h3>
+  <pre class="code" data-title="pandas moves used in the notebook"><code>toy = pd.DataFrame({"school": ["GP", "GP", "MS"], "G3": [12, 0, 15]})
+toy["G3"] &gt; 0                    # boolean Series: True, False, True
+toy[toy["G3"] &gt; 0]               # keeps rows 0 and 2 (the labels stay 0 and 2)
+toy.loc[toy["G3"] &gt; 0, "school"] # .loc[which rows, which columns]
+toy[toy["G3"] &gt; 0].reset_index(drop=True)   # renumber 0, 1; drop=True discards the old labels</code></pre>
+  <p><code>df[condition]</code> filters rows; <code>df["col"]</code> is a Series, <code>df[["a","b"]]</code> a DataFrame; <code>.to_numpy()</code> turns a column into an array. After a filter the surviving rows keep their old labels, which matters later: <code>g3[grades["school"] == "GP"]</code> only works because <code>g3</code> and <code>grades</code> share labels.</p>
+
+  <h3>SciPy result objects</h3>
+  <p>Tests do not return a bare number. They return a <strong>result object</strong> whose parts you read as attributes.</p>
+  <pre class="code" data-title="A result object"><code>res = stats.ttest_1samp([11, 12, 14, 9, 13], popmean=10)
+print(res)
+print(res.statistic, res.pvalue, res.df)
+print(res.confidence_interval())               # a method: needs parentheses
+print(res.confidence_interval(confidence_level=0.99))</code></pre>
+  <pre class="output">TtestResult(statistic=np.float64(2.092457497388748), pvalue=np.float64(0.10453999977837532), df=np.int64(4))
+2.092457497388748 0.10453999977837532 4
+ConfidenceInterval(low=np.float64(9.411611611900021), high=np.float64(14.18838838809998))
+ConfidenceInterval(low=np.float64(7.839407835632461), high=np.float64(15.76059216436754))</code></pre>
+  <p><code>np.float64(0.10)</code> is just NumPy's float type: read it as 0.10. <code>8.07e-72</code> means \( 8.07\times10^{-72} \).  <code>df</code> is present on the t-test results (for Welch it is not a whole number); for <code>chi2_contingency</code> the parts are <code>statistic</code>, <code>pvalue</code>, <code>dof</code>, <code>expected_freq</code>.</p>
+
+  <div class="callout exam"><strong class="callout-title">Exam trap</strong><p>The last line of a cell is displayed without <code>print</code>. A cell ending in <code>a, b</code> shows a tuple; a cell ending in <code>x = 3</code> shows nothing. Know which one you are reading.</p></div>
+
+  <div class="quiz" data-section="s1"></div>
+</section>
+<section id="s2">
+  <h2>Sampling, the sampling distribution and the standard error</h2>
+  <p><strong>Question:</strong> if I take 30 random hours of bike rentals, how close is their mean to the true mean, and how much would it change with another sample? The bike file is unusual: it holds <em>every</em> hour of 2011 and 2012, so the population is fully known and we can check each method against the truth. <a class="sref" data-p="5-7"></a></p>
+
+  <table class="tbl compact">
+    <thead><tr><th></th><th>Population</th><th>Sample</th></tr></thead>
+    <tbody>
+      <tr><th>What it is</th><td>every unit under study (17,379 hours)</td><td>the \( n \) units actually observed (30 hours)</td></tr>
+      <tr><th>Numbers describing it</th><td><strong>parameters</strong>: \( \mu,\ \sigma \) &mdash; fixed, usually unknown</td><td><strong>statistics</strong>: \( \bar x,\ s \), median &mdash; random, change with every sample</td></tr>
+      <tr><th>Notation</th><td>Greek letters, size \( N \)</td><td>Latin letters, size \( n \)</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Statistical inference</strong> uses a statistic to say something about a parameter and says how uncertain that statement is.</p>
+
+  <h3>One sample</h3>
+  <pre class="code" data-title="Population and one sample"><code>mu, sigma = population.mean(), population.std()   # ddof=0: this IS the whole population
+sample = rng.choice(population, size=30)
+print(len(population), round(mu, 1), round(sigma, 1))
+print(round(sample.mean(), 1), np.median(sample))</code></pre>
+  <pre class="output">17379 189.5 181.4
+171.2 148.5</pre>
+  <p><strong>Line by line.</strong> <code>population.std()</code> uses <code>ddof=0</code>, which is the right formula for a <em>population</em> \( \sigma \) because we hold every unit. <code>rng.choice(population, size=30)</code> draws 30 hours with replacement: one sample, \( n=30 \). The sample mean 171.2 misses \( \mu=189.5 \) by about 18. Is that a lot? One sample cannot tell us, because we do not know how much a mean of 30 hours <em>usually</em> varies. So we repeat the experiment.</p>
+
+  <h3>The sampling distribution</h3>
+  <div class="callout def"><strong class="callout-title">Definition</strong><p>The <strong>sampling distribution</strong> of a statistic is its distribution over all possible samples of size \( n \): if I could repeat the sampling many times, which values would the statistic take and how often?</p></div>
+  <pre class="code" data-title="5,000 samples of 30 hours"><code>DRAWS, N = 5000, 30
+samples = rng.choice(population, size=(DRAWS, N))      # 5000 rows (samples) x 30 columns (hours)
+means, medians = samples.mean(axis=1), np.median(samples, axis=1)
+print(samples.shape, means.shape)
+print(means[:5].round(1))</code></pre>
+  <pre class="output">(5000, 30)  (5000,)
+[174.2 206.1 126.5 226.3 192.7]</pre>
+  <p>Two numbers do different jobs: <code>N = 30</code> is the <strong>sample size</strong> (a bigger \( n \) makes the means cluster more tightly), while <code>DRAWS = 5000</code> is only <strong>how many repetitions</strong> we use to see the shape (more draws do not make the estimate more precise, they only make the picture smoother). Careful: the code calls the sample size <code>N</code> while the math writes \( n \), and in the population math \( N \) is the population size.</p>
+  <p>Plotting the 5,000 means shows what the slides call the key picture: the population is strongly right-skewed (many quiet hours, few very busy ones), but the sample means gather around \( \mu \) in a <em>much narrower and nearly symmetric</em> shape, because averaging 30 hours cancels out the extremes. The 5,000 sample <em>medians</em> centre on the population median (142, below \( \mu \) for a right-skewed population); the median is not a more precise estimate of \( \mu \) here, it estimates a different parameter.</p>
+
+  <h3>The standard error</h3>
+  <div class="callout def"><strong class="callout-title">Definition</strong><p>The <strong>standard error</strong> (SE) of a statistic is the standard deviation of its sampling distribution: how far the statistic typically lies from its centre across repeated samples.</p></div>
+  <div class="formula">
+    \[ E[\bar X]=\mu,\qquad \operatorname{Var}(\bar X)=\frac{\sigma^2}{n}\ \Rightarrow\ \operatorname{SE}(\bar X)=\frac{\sigma}{\sqrt n}\quad\text{estimated by}\quad \frac{s}{\sqrt n} \]
+    <span class="cap">The mean is unbiased (right on average). Variances of independent draws add (\( n\sigma^2 \) for the sum), dividing the sum by \( n \) divides the variance by \( n^2 \).</span>
+  </div>
+  <pre class="code" data-title="Simulation against formula"><code>print(round(means.std(), 2))              # SD of the 5,000 simulated means
+print(round(sigma / np.sqrt(N), 2))       # the formula sigma / sqrt(n)
+print(round(means.mean(), 1), round(mu, 1))</code></pre>
+  <pre class="output">32.95
+33.12
+189.1 189.5</pre>
+  <p>The simulation (32.95) agrees with the formula (33.12), and the mean of the 5,000 means (189.1) is essentially \( \mu \) (189.5). In real life you get <em>one</em> sample and cannot simulate, yet \( \sigma/\sqrt n \) (estimated by \( s/\sqrt n \), i.e. <code>stats.sem(x)</code>) still tells you how far its mean typically lies from \( \mu \).</p>
+
+  <div class="callout exam"><strong class="callout-title">Exam trap: SD against SE</strong><p>The <strong>SD</strong> (181 rentals) describes how much individual <em>hours</em> vary. The <strong>SE</strong> (33) describes how much the sample <em>mean</em> varies between samples. A bigger sample does not shrink the SD (it just estimates it better); it shrinks the SE, by the factor \( \sqrt n \): to halve the SE you need <strong>four times</strong> the observations. The SE does not depend on the population size as long as the population is much larger than the sample.</p></div>
+
+  <div class="widget" id="w-sampling">
+    <div class="widget-title">Sampling distribution of a statistic: change n, population and statistic</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Population <select name="pop"><option value="bike">bike rentals (skewed, skew 1.3)</option><option value="logn">very skewed (lognormal)</option><option value="unif">uniform (symmetric)</option></select></label>
+        <label>Sample size n <input type="range" name="n" min="1" max="200" step="1" value="30"> <output data-for="n"></output></label>
+        <label>Statistic <select name="stat"><option value="mean">sample mean</option><option value="median">sample median</option></select></label>
+        <label>Samples drawn <input type="range" name="draws" min="200" max="4000" step="200" value="2000"> <output data-for="draws"></output></label>
+        <label><input type="checkbox" name="overlay" checked> normal curve \( N(\mu,\sigma^2/n) \)</label>
+        <button class="btn small" type="button" data-action="resample">Draw new samples</button>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="mu"></b><span>population mean \( \mu \)</span></div>
+        <div class="stat"><b data-out="sigma"></b><span>population SD \( \sigma \)</span></div>
+        <div class="stat"><b data-out="simse"></b><span>SD of the simulated statistic</span></div>
+        <div class="stat"><b data-out="se"></b><span>formula \( \sigma/\sqrt n \)</span></div>
+        <div class="stat"><b data-out="skew"></b><span>skewness of the statistic</span></div>
+        <div class="stat"><b data-out="pskew"></b><span>predicted \( \gamma/\sqrt n \)</span></div>
+      </div>
+      <p class="note">Start with the mean at n = 30: the simulated SD matches \( \sigma/\sqrt n \). Raise n to 120 and the spread falls by half (\( \sqrt{4}=2 \)). Set n = 1: the "means" are the population itself. Switch to the very skewed population and see how much larger n must be before the normal curve fits; switch to the median and the formula \( \sigma/\sqrt n \) no longer describes it.</p>
+    </div>
+  </div>
+
+  <details class="reveal">
+    <summary>Why does the SD of the data stay near 181 as n grows while the SE keeps falling?</summary>
+    <p>\( s \) estimates \( \sigma \), a property of the population, and a larger sample only estimates it better. \( s/\sqrt n \) divides that fixed spread by \( \sqrt n \): more data average out more noise, so the mean becomes more stable even though single observations stay as variable as ever.</p>
+  </details>
+  <details class="reveal task">
+    <summary>Exam-style task: with \( \sigma=181.4 \), what is the SE of the mean of n = 30 and of n = 120 hours? How large must n be for an SE of 10?</summary>
+    <p>\( 181.4/\sqrt{30}=33.12 \). \( 181.4/\sqrt{120}=16.56 \): quadrupling n halves the SE. For SE = 10: \( \sqrt n=181.4/10=18.14 \), so \( n=18.14^2\approx 329 \) hours.</p>
+  </details>
+
+  <div class="quiz" data-section="s2"></div>
+</section>
+
+<section id="s3">
+  <h2>The central limit theorem</h2>
+  <p><strong>Question:</strong> the bike population is skewed, yet the means look symmetric. Why, and when can I trust that? <a class="sref" data-p="8"></a></p>
+  <div class="callout key"><strong class="callout-title">Central limit theorem</strong><p>Let \( X_1,\dots,X_n \) be independent, identically distributed with mean \( \mu \) and <strong>finite</strong> variance \( \sigma^2 \). Then for large \( n \)</p>
+  <div class="formula">\[ \frac{\bar X-\mu}{\sigma/\sqrt n}\ \xrightarrow{d}\ N(0,1),\qquad\text{i.e.}\qquad \bar X\approx N\!\left(\mu,\frac{\sigma^2}{n}\right) \]<span class="cap">The population does <em>not</em> need to be normal. The theorem is about the distribution of the <em>mean</em>, not of the data: the data stay skewed however large n is.</span></div></div>
+
+  <pre class="code" data-title="CLT by simulation: four sample sizes"><code>for ax, n in zip(axes, [2, 5, 30, 100]):
+    sample_means = rng.choice(population, size=(DRAWS, n)).mean(axis=1)
+    ax.hist(sample_means, bins=40, density=True)                   # area 1: a density
+    grid = np.linspace(sample_means.min(), sample_means.max(), 200)
+    ax.plot(grid, stats.norm.pdf(grid, mu, sigma / np.sqrt(n)))    # the normal the CLT predicts
+    ax.set(title=f"n = {n}, skew {stats.skew(sample_means):.2f}")</code></pre>
+  <p><strong>Line by line.</strong> <code>size=(DRAWS, n)</code> draws a 5000 &times; n table, <code>.mean(axis=1)</code> gives one mean per sample. <code>density=True</code> rescales the histogram so its area is 1, which puts it on the scale of a probability density so the curve can be laid over it. <code>np.linspace(a, b, 200)</code> gives 200 evenly spaced x-positions. <code>stats.norm.pdf(x, loc, scale)</code> is the normal density; in SciPy <strong><code>loc</code> is the mean and <code>scale</code> is the standard deviation</strong>, for every distribution. <code>stats.skew</code> is the sample skewness \( E[((X-\mu)/\sigma)^3] \), which is 0 for a symmetric distribution and positive for a long right tail.</p>
+
+  <p>A useful fact: the skewness of \( \bar X \) is \( \gamma/\sqrt n \), so it fades as n grows. Compare the prediction with the simulated skews in the plot titles:</p>
+  <pre class="code" data-title="Predicted skew of the mean"><code>gamma = stats.skew(population)
+print(f"population skew = {gamma:.2f}")
+for n in [2, 5, 30, 100]:
+    print(f"n = {n:&gt;3}: predicted skew of the mean = {gamma / np.sqrt(n):.2f}")</code></pre>
+  <pre class="output">population skew = 1.28
+n =   2: predicted skew of the mean = 0.90
+n =   5: predicted skew of the mean = 0.57
+n =  30: predicted skew of the mean = 0.23
+n = 100: predicted skew of the mean = 0.13</pre>
+  <table class="tbl compact num">
+    <thead><tr><th>n</th><th>2</th><th>5</th><th>30</th><th>100</th></tr></thead>
+    <tbody>
+      <tr><th>skew of the simulated means in the notebook</th><td>0.89</td><td>0.59</td><td>0.23</td><td>0.15</td></tr>
+      <tr><th>predicted \( \gamma/\sqrt n \)</th><td>0.90</td><td>0.57</td><td>0.23</td><td>0.13</td></tr>
+    </tbody>
+  </table>
+  <p>At \( n=2 \) the means keep much of the population's skew. By \( n=30 \) they are close to the normal curve, and by \( n=100 \) the skew is nearly gone.</p>
+
+  <div class="callout warn"><strong class="callout-title">When n = 30 is not enough</strong><p>"\( n\ge30 \)" is a <em>rule of thumb</em>, not a law. The more skewed the population (or the heavier its tails or the more outliers), the larger the n needed: with skew \( \gamma \) the mean still has skew \( \gamma/\sqrt n \), so a population with \( \gamma=10 \) needs about 100 times more observations than one with \( \gamma=1 \) to reach the same residual skew. The CLT also needs independent observations and a finite variance (the Cauchy distribution has none, and its sample mean never settles). Check the effect directly in the widget of the previous section: choose <em>very skewed</em> and look at n = 30.</p></div>
+
+  <div class="callout example"><strong class="callout-title">Why this matters later</strong><p>The CLT is the reason a t-interval and a t-test work on the skewed bike rentals, on the whole-number grades and on the long-tailed absences: they need the <em>mean</em> to be approximately normal, not the data. With 634 students the mean of the absences is close to normal even though the absences are not. For a statistic that is not a mean (a median, a ratio) there is no such theorem, and the bootstrap of section 5 is the tool.</p></div>
+
+  <details class="reveal">
+    <summary>Does a larger sample make the histogram of the <em>data</em> more normal?</summary>
+    <p>No. A larger sample gives a more detailed picture of the same skewed population. What becomes more normal is the histogram of the <em>sample means</em> (or the sampling distribution of any mean-like statistic).</p>
+  </details>
+  <details class="reveal task">
+    <summary>Exam-style task: the population skew is 1.28. Predict the skew of the sample mean for n = 64 and say whether the normal approximation is better or worse than at n = 30.</summary>
+    <p>\( 1.28/\sqrt{64}=1.28/8=0.16 \). It is smaller than \( 1.28/\sqrt{30}=0.23 \), so the normal approximation is better at n = 64.</p>
+  </details>
+
+  <div class="quiz" data-section="s3"></div>
+</section>
+
+<section id="s4">
+  <h2>Confidence intervals and the students</h2>
+  <p><strong>Question:</strong> a sample mean is one estimate; what range of population means is consistent with it? And later: what is the mean final grade of the Portuguese-course students once we have cleaned the data? <a class="sref" data-p="9-15"></a></p>
+
+  <h3>From the CLT to the t-interval</h3>
+  <p>If \( \sigma \) were known, the CLT gives \( Z=(\bar X-\mu)/(\sigma/\sqrt n)\approx N(0,1) \) and \( P(-1.96\le Z\le1.96)=0.95 \). Solving for \( \mu \) gives \( \bar X\pm1.96\,\sigma/\sqrt n \). But \( \sigma \) is unknown: we replace it with \( s \), and the ratio \( T=(\bar X-\mu)/(s/\sqrt n) \) follows <strong>Student's t distribution with \( n-1 \) degrees of freedom</strong> (exactly for a normal population, approximately otherwise). The t distribution has heavier tails than the normal, because \( s \) itself varies from sample to sample, and it approaches the normal as df grows.</p>
+  <div class="formula">
+    \[ \bar x\ \pm\ t_{1-\alpha/2,\;n-1}\;\frac{s}{\sqrt n} \qquad\text{(95\,\%: } t_{0.975,\,n-1}\text{)} \]
+    <span class="cap">estimate &plusmn; critical value &times; estimated standard error. The product \( t\cdot s/\sqrt n \) is the margin of error (half-width).</span>
+  </div>
+
+  <h4>The four SciPy distribution methods</h4>
+  <table class="tbl compact">
+    <thead><tr><th>Method</th><th>Meaning</th><th>Example</th></tr></thead>
+    <tbody>
+      <tr><th><code>dist.pdf(x)</code></th><td>density \( f(x) \)</td><td><code>stats.norm.pdf(0)</code></td></tr>
+      <tr><th><code>dist.cdf(x)</code></th><td>\( P(X\le x) \)</td><td><code>stats.norm.cdf(1.96)</code> = 0.975</td></tr>
+      <tr><th><code>dist.ppf(q)</code></th><td>the <strong>quantile</strong>: inverse of <code>cdf</code></td><td><code>stats.t.ppf(0.975, df=29)</code> = 2.045</td></tr>
+      <tr><th><code>dist.sf(x)</code></th><td>survival function \( P(X>x)=1-\text{cdf} \) (the upper tail, used for p-values)</td><td><code>stats.t.sf(2.0, 29)</code></td></tr>
+    </tbody>
+  </table>
+  <pre class="code" data-title="Critical values"><code>print(stats.norm.ppf(0.975))        # 1.960
+print(stats.t.ppf(0.975, df=29))    # 2.045   wider: heavier tails
+print(stats.t.ppf(0.975, df=633))   # 1.964   almost normal</code></pre>
+  <pre class="output">1.959963984540054
+2.045229642132703
+1.9637186952330282</pre>
+  <p>(The notebook prints these with <code>:.3f</code>: 1.960, 2.045, 1.964.) Why 0.975 for a 95 % interval? A two-sided interval leaves 2.5 % in each tail, so the critical value is the 97.5 % quantile.</p>
+
+  <h3>The interval for one sample, by hand and with SciPy</h3>
+  <pre class="code" data-title="95 % confidence interval for the mean rentals"><code>x_bar = sample.mean()
+s = sample.std(ddof=1)               # SAMPLE SD: ddof=1
+se = s / np.sqrt(N)
+t_crit = stats.t.ppf(0.975, df=N - 1)
+print(f"x_bar = {x_bar:.1f}, s = {s:.1f}, SE = {se:.2f}, t = {t_crit:.3f}")
+print(f"by hand : [{x_bar - t_crit * se:.1f}, {x_bar + t_crit * se:.1f}]")
+
+stats.t.interval(0.95, df=N - 1, loc=sample.mean(), scale=stats.sem(sample))</code></pre>
+  <pre class="output">x_bar = 171.2, s = 140.2, SE = 25.59, t = 2.045
+by hand : [118.9, 223.5]
+(np.float64(118.8627134151317), np.float64(223.5372865848683))</pre>
+  <ul>
+    <li><code>stats.sem(x)</code> is the <strong>s</strong>tandard <strong>e</strong>rror of the <strong>m</strong>ean \( s/\sqrt n \) with <code>ddof=1</code>.</li>
+    <li><code>stats.t.interval(confidence, df, loc, scale)</code> returns the central interval holding that probability of a t distribution shifted by <code>loc</code> and stretched by <code>scale</code>, i.e. exactly \( \text{loc}\pm t_{0.975,df}\cdot\text{scale} \). Note the arguments: <code>loc</code> is the sample mean, <code>scale</code> is the <em>SE</em> (not the SD), <code>df</code> is \( n-1 \).</li>
+    <li>The interval is [118.9, 223.5]: \( 171.2\pm2.045\times25.59 \). It happens to contain the true \( \mu=189.5 \).</li>
+  </ul>
+  <p><strong>What makes the interval narrower?</strong> A larger n (divide by \( \sqrt n \), and a smaller t), a smaller spread \( s \), or a lower confidence level. More confidence costs width: for the same sample, 90 % gives [127.7, 214.7], 95 % gives [118.9, 223.5] and 99 % gives [100.7, 241.7] (critical values 1.699, 2.045, 2.756).</p>
+
+  <h3>What "95 %" means, and measuring it</h3>
+  <div class="callout warn"><strong class="callout-title">Correct and incorrect readings</strong>
+    <p><span class="chip good">correct</span> If we repeated the sampling many times, about 95 % of the intervals built this way would contain \( \mu \). ("We are 95 % confident that \( \mu \) lies in [118.9, 223.5]" is accepted shorthand for exactly that.)</p>
+    <p><span class="chip bad">wrong</span> "There is a 95 % probability that \( \mu \) is in [118.9, 223.5]": \( \mu \) is a fixed number and this particular interval either contains it or not; the <em>interval</em> is the random thing.</p>
+    <p><span class="chip bad">wrong</span> "95 % of the hours have between 119 and 224 rentals": the interval is about the <em>mean</em>, not about individual observations.</p></div>
+  <p>Because we know \( \mu \), we can measure the claim: build one interval from each of the 5,000 samples and count how many contain \( \mu \).</p>
+  <pre class="code" data-title="Coverage of the t-interval"><code>half_width = stats.t.ppf(0.975, N - 1) * samples.std(axis=1, ddof=1) / np.sqrt(N)   # one margin per sample
+covered = np.abs(means - mu) &lt;= half_width
+print(half_width.shape, covered[:8])
+print(covered.mean(), covered.sum())</code></pre>
+  <pre class="output">(5000,) [ True  True  True  True  True  True  True  True]
+0.9346 4673</pre>
+  <p><strong>Line by line.</strong> <code>samples.std(axis=1, ddof=1)</code> is one \( s \) per row, so <code>half_width</code> holds 5,000 margins \( t\cdot s/\sqrt n \). \( \mu \) lies in \( [\bar x-h,\ \bar x+h] \) exactly when \( |\bar x-\mu|\le h \), which is what <code>np.abs(means - mu) &lt;= half_width</code> tests for all samples at once. The mean of the booleans is the coverage, <strong>0.9346</strong>, slightly <em>short</em> of 95 %, because the population is skewed and 30 hours do not make the mean fully normal. <strong>The confidence level is exact only when the assumptions of the procedure hold.</strong></p>
+
+  <div class="widget" id="w-ci">
+    <div class="widget-title">Confidence-interval coverage: 100 intervals and the long-run rate</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Population <select name="pop"><option value="bike">bike rentals (skewed)</option><option value="logn">very skewed (lognormal)</option><option value="unif">uniform (symmetric)</option></select></label>
+        <label>Sample size n <input type="range" name="n" min="3" max="200" step="1" value="30"> <output data-for="n"></output></label>
+        <label>Confidence level <select name="level"><option value="0.8">80 %</option><option value="0.9">90 %</option><option value="0.95" selected>95 %</option><option value="0.99">99 %</option></select></label>
+        <button class="btn small" type="button" data-action="resample">New samples</button>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="miss"></b><span>of the 100 drawn intervals miss \( \mu \)</span></div>
+        <div class="stat"><b data-out="cov"></b><span>coverage over 2,000 samples</span></div>
+        <div class="stat"><b data-out="nom"></b><span>nominal level</span></div>
+        <div class="stat"><b data-out="tcrit"></b><span>critical value \( t \)</span></div>
+        <div class="stat"><b data-out="hw"></b><span>average half-width</span></div>
+      </div>
+      <p class="note">Blue intervals contain \( \mu \) (the horizontal line), orange ones miss it. Each button press gives different samples, so the number of misses among the 100 wobbles around \( 100\,(1-\text{level}) \). Try the very skewed population at n = 10: the real coverage falls clearly below the nominal level. Raise the level to 99 % and the intervals widen. Raise n and they shrink.</p>
+    </div>
+  </div>
+
+  <h3>The students data</h3>
+  <p>From here on there is no known population: each row of <code>student-por.csv</code> is one of 649 students of the Portuguese language course at two Portuguese secondary schools. Columns used: <code>school</code> (<code>GP</code> Gabriel Pereira, <code>MS</code> Mousinho da Silveira), <code>sex</code>, <code>address</code> (<code>U</code> urban, <code>R</code> rural), <code>Mjob</code> (mother's job: <code>at_home, health, other, services, teacher</code>), <code>higher</code> (wants higher education, yes/no), <code>absences</code>, and the grades <code>G1</code>, <code>G2</code> (periods) and <code>G3</code> (final), each 0 to 20 with 10 as the pass mark.</p>
+  <pre class="code" data-title="Loading the students"><code>students = pd.read_csv(DATA / "student-por.csv", sep=";")
+columns = ["school", "sex", "address", "Mjob", "absences", "G1", "G2", "G3"]
+students.shape, students[columns].head()</code></pre>
+  <pre class="output">((649, 33),
+   school sex address     Mjob  absences  G1  G2  G3
+ 0     GP   F       U  at_home         4   0  11  11
+ 1     GP   F       U  at_home         2   9  11  11
+ 2     GP   F       U  at_home         6  12  13  12
+ 3     GP   F       U   health         0  14  14  14
+ 4     GP   F       U    other         0  11  13  13)</pre>
+
+  <h4>The selection problem: students who left before the final</h4>
+  <pre class="code" data-title="Who has G3 = 0?"><code>left = students[students["G3"] == 0]
+print(len(left))
+print((left["absences"] == 0).mean())               # share with 0 absences among them
+print((students["absences"] == 0).mean().round(2))  # share with 0 absences among everyone
+
+grades = students[students["G3"] &gt; 0].reset_index(drop=True)
+g3 = grades["G3"]
+print(len(grades))</code></pre>
+  <pre class="output">15
+1.0
+0.38
+634</pre>
+  <p>Fifteen students have a final grade of 0, <strong>all 15 have zero recorded absences</strong> (against 38 % of all students), and seven of them also have \( G2=0 \). Recorded absences stopped when they stopped attending. These rows describe students who <strong>left the course before the final</strong>, not students who sat the final and scored 0: the 0 is a code for "no exam", not a measurement on the 0&ndash;20 scale. A test of the final grade asks about the students <em>who sat the final</em>, so these rows are removed: <code>students["G3"] &gt; 0</code> filters, and <code>.reset_index(drop=True)</code> renumbers the 634 survivors 0&hellip;633 (<code>drop=True</code> throws the old labels away instead of keeping them as a new column).</p>
+  <div class="callout exam"><strong class="callout-title">Why this is a modelling decision</strong><p>Leaving the 15 rows in would pull the mean down and inflate the variance: the mean of all 649 grades is 11.91 (s = 3.23) instead of 12.19 (s = 2.69), and the interval [11.66, 12.16] would answer a different question and miss the right one [11.98, 12.40]. The general lesson: ask what each value <em>means</em> before testing, and state any cleaning you did. Dropping them also means the conclusion is only about students who took the final, a <em>selection</em> of the original 649.</p></div>
+
+  <h4>An interval for the mean final grade</h4>
+  <pre class="code" data-title="95 % interval of the mean final grade"><code>g3 = grades["G3"]
+print(f"n = {len(g3)}, mean = {g3.mean():.2f}, s = {g3.std():.2f}, SE = {stats.sem(g3):.3f}")
+stats.t.interval(0.95, df=len(g3) - 1, loc=g3.mean(), scale=stats.sem(g3))</code></pre>
+  <pre class="output">n = 634, mean = 12.19, s = 2.69, SE = 0.107
+(np.float64(11.977763897157772), np.float64(12.397630424608789))</pre>
+  <p><code>g3</code> is a pandas Series, which SciPy accepts like an array; its <code>.std()</code> already uses <code>ddof=1</code>. The grades are whole numbers from 1 to 19, clearly not normal, but with n = 634 the CLT makes the mean approximately normal. <strong>Interpretation for the exam:</strong> "the mean final grade of students who sat the final is estimated at 12.19, with a 95 % confidence interval [11.98, 12.40]; the interval is narrow because n is large, so the SE (0.107) is small." The slide checks the same with <code>np.round(..., 2)</code>: <code>array([11.98, 12.4 ])</code>.</p>
+
+  <details class="reveal">
+    <summary>Two students ask: "Is 12.19 the probability that a student passes?" and "Do 95 % of students score between 11.98 and 12.40?"</summary>
+    <p>Neither. 12.19 is an estimated <em>mean grade</em>, not a probability, and the interval is about the population <em>mean</em>. Individual grades range over 1&ndash;19 (SD 2.69), so far more than 95 % of students lie outside [11.98, 12.40].</p>
+  </details>
+  <details class="reveal task">
+    <summary>Exam-style task: a sample of n = 25 has \( \bar x=50 \), \( s=10 \). Give the 95 % interval (\( t_{0.975,24}=2.064 \)) and say what happens with n = 100 and the same \( \bar x,s \) (\( t_{0.975,99}=1.984 \)).</summary>
+    <p>\( SE=10/\sqrt{25}=2 \); margin \( 2.064\times2=4.13 \); interval [45.87, 54.13]. With n = 100: \( SE=1 \), margin 1.98, interval [48.02, 51.98]: four times the data, half the width.</p>
+  </details>
+
+  <div class="quiz" data-section="s4"></div>
+</section>
+
+<section id="s5">
+  <h2>The bootstrap</h2>
+  <p><strong>Question:</strong> how do I get an interval for a statistic (a median, a ratio) that has no simple standard-error formula, using only the one sample I have? <a class="sref" data-p="16-18"></a><a class="sref" data-p="39"></a></p>
+  <p>In section 2 we drew many samples <em>from the population</em>. In practice we only have one sample. The bootstrap uses the <strong>plug-in principle</strong>: the sample is the best picture of the population we have, so draw new samples <em>from the sample</em>.</p>
+  <ol class="steps">
+    <li><strong>Take</strong> the observed sample of size \( n \).</li>
+    <li><strong>Resample:</strong> draw \( n \) values from it <em>with replacement</em>. (Without replacement every resample would be the same set of values in another order, so the statistic would never change.)</li>
+    <li><strong>Compute</strong> the statistic on the resample.</li>
+    <li><strong>Repeat</strong> many times (9,999 here). The values form the <em>bootstrap distribution</em>, a stand-in for the sampling distribution.</li>
+    <li><strong>Percentile interval:</strong> the 2.5 % and 97.5 % quantiles of the bootstrap distribution. The <strong>bootstrap SE</strong> is its standard deviation.</li>
+  </ol>
+  <p>On average about 63 % of the original values appear in a given resample (\( 1-(1-1/n)^n\to1-1/e \)); the rest are missing and some values appear several times.</p>
+
+  <h3>By hand: the bootstrap of the mean number of absences</h3>
+  <pre class="code" data-title="A bootstrap loop in one NumPy call"><code>absences = grades["absences"].to_numpy()
+n = len(absences)
+
+resamples = demo_rng.choice(absences, size=(9999, n))   # each row is one resample of n students
+boot_means = resamples.mean(axis=1)                     # the statistic on every resample
+low, high = np.percentile(boot_means, [2.5, 97.5])      # the percentile interval
+
+print(f"by hand: [{low:.2f}, {high:.2f}]")
+print(f"bootstrap SE = {boot_means.std(ddof=1):.3f}, formula s/sqrt(n) = {stats.sem(absences):.3f}")</code></pre>
+  <pre class="output">by hand: [3.39, 4.12]
+bootstrap SE = 0.185, formula s/sqrt(n) = 0.185</pre>
+  <p>It is the same trick as section 2: a table of 9,999 rows by 634 columns, one mean per row. <code>np.percentile(a, [2.5, 97.5])</code> takes percentages from 0 to 100 (not 0 to 1). The bootstrap SE (0.185) agrees with the formula \( s/\sqrt n \) (0.185): for a mean, the bootstrap reproduces what theory says.</p>
+
+  <h3><code>stats.bootstrap</code></h3>
+  <pre class="code" data-title="SciPy's bootstrap against the t-interval"><code>percentile = stats.bootstrap((absences,), np.mean, n_resamples=9999, method="percentile", rng=rng)
+t_interval = stats.t.interval(0.95, df=len(absences) - 1, loc=absences.mean(), scale=stats.sem(absences))
+pd.DataFrame({"low": [percentile.confidence_interval.low, t_interval[0]],
+              "high": [percentile.confidence_interval.high, t_interval[1]]},
+             index=["percentile", "t"]).round(2)</code></pre>
+  <pre class="output">             low  high
+percentile  3.39  4.11
+t           3.38  4.11</pre>
+  <table class="tbl compact">
+    <thead><tr><th>Part of the call</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><th><code>(absences,)</code></th><td>a <strong>tuple holding one array</strong>: <code>bootstrap</code> accepts several samples (two groups for a difference), so the data always go in a tuple; the trailing comma makes a one-element tuple.</td></tr>
+      <tr><th><code>np.mean</code></th><td>the statistic, passed <strong>as a function without parentheses</strong>; SciPy calls it on every resample.</td></tr>
+      <tr><th><code>n_resamples=9999</code></th><td>the number of resamples (the default). More only reduces the simulation noise; it adds no information about the population.</td></tr>
+      <tr><th><code>method="percentile"</code></th><td>pass it explicitly: the <strong>default is <code>"BCa"</code></strong> (bias-corrected and accelerated), a refined interval.</td></tr>
+      <tr><th><code>confidence_level=0.95</code></th><td>the level of the interval (default 0.95).</td></tr>
+      <tr><th><code>rng=rng</code></th><td>fixes the generator, so a rerun gives the same interval.</td></tr>
+      <tr><th>result</th><td><code>.confidence_interval</code> (with <code>.low</code>, <code>.high</code>), <code>.bootstrap_distribution</code> (the 9,999 values), <code>.standard_error</code>.</td></tr>
+    </tbody>
+  </table>
+  <p>The absences have a long right tail (mean 3.75, SD 4.66), but the mean of 634 students is close to normal (the CLT again), so the bootstrap interval, the by-hand interval and the t-interval [3.38, 4.11] all agree. The bootstrap's advantage appears for statistics without a simple SE formula: the median, a ratio, a correlation, the 90th percentile.</p>
+
+  <div class="widget" id="w-boot">
+    <div class="widget-title">Bootstrap step by step on a sample of 12 students' absences</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Statistic <select name="stat"><option value="mean">mean</option><option value="median">median</option></select></label>
+        <button class="btn small" type="button" data-action="one">Draw 1 resample</button>
+        <button class="btn small" type="button" data-action="hundred">+100</button>
+        <button class="btn small" type="button" data-action="thousand">+1,000</button>
+        <button class="btn small ghost" type="button" data-action="reset">Reset</button>
+      </div>
+      <p style="margin:0 0 6px;font-size:13px;color:var(--ink-3)">Original sample (the absences of the first 12 students of the cleaned data):</p>
+      <div class="boot-orig" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px"></div>
+      <p style="margin:0 0 6px;font-size:13px;color:var(--ink-3)">Latest resample (drawn with replacement; a badge shows how often the value came up):</p>
+      <div class="boot-last" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;min-height:34px"></div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="count"></b><span>resamples drawn</span></div>
+        <div class="stat"><b data-out="obs"></b><span>statistic on the sample</span></div>
+        <div class="stat"><b data-out="last"></b><span>statistic on the last resample</span></div>
+        <div class="stat"><b data-out="bse"></b><span>bootstrap SE</span></div>
+        <div class="stat"><b data-out="ci"></b><span>percentile 95 % interval</span></div>
+        <div class="stat"><b data-out="tci"></b><span>t-interval (mean only)</span></div>
+      </div>
+      <p class="note">Draw single resamples and watch values repeat and others vanish. After about 1,000 resamples the histogram settles. For the <em>mean</em> the bootstrap interval is close to the t-interval (with n = 12 the skewed data make the t-interval a bit off). For the <em>median</em> the histogram is a few spikes on the values that occur in the sample, and the interval can only contain those values: the bootstrap cannot invent values the sample does not have.</p>
+    </div>
+  </div>
+
+  <h3>What the bootstrap cannot do</h3>
+  <pre class="code" data-title="The median of a discrete column"><code>print(pd.Series(absences).value_counts().sort_index().head(8).to_string())
+print(f"sample median = {np.median(absences)}")
+boot_medians = np.median(resamples, axis=1)
+print((boot_medians == 2).mean())
+
+stats.bootstrap((absences,), np.median, n_resamples=9999, method="percentile", rng=rng).confidence_interval</code></pre>
+  <pre class="output">0    229
+1     12
+2    110
+3      7
+4     93
+5     12
+6     49
+7      3
+sample median = 2.0
+0.9957
+ConfidenceInterval(low=np.float64(2.0), high=np.float64(2.0))</pre>
+  <p>Many students have exactly 0 or 2 (or 4, 6, &hellip;) absences, and the median falls on 2 in 99.57 % of the by-hand resamples, so the bootstrap distribution is almost a single spike and the percentile interval collapses to <strong>[2, 2]</strong>. That does <em>not</em> mean the population median is certainly 2. It means:</p>
+  <ul>
+    <li>The bootstrap <strong>only reflects the sample</strong>: it reuses the values the sample contains and cannot see values it lacks.</li>
+    <li>A sample that misrepresents its population (selection bias, a biased survey, the G3 = 0 rows) gives an interval that misrepresents it in the same way. The bootstrap cannot repair a bad sample; it only measures sampling noise <em>around that sample</em>.</li>
+    <li>It does not add information: more resamples (<code>n_resamples</code>) reduce simulation noise only; a tiny \( n \) gives a poor stand-in for the population.</li>
+    <li>It struggles for very discrete or extreme-value statistics (a median of whole numbers, the maximum).</li>
+  </ul>
+
+  <div class="callout exam"><strong class="callout-title">Exam answer in one sentence</strong><p>"The percentile bootstrap resamples the observed data with replacement, recomputes the statistic on each resample and reports the 2.5 % and 97.5 % quantiles; it needs no formula, but it only reproduces the variation of the sample at hand."</p></div>
+
+  <details class="reveal">
+    <summary>Why must the resample have the same size n as the original sample?</summary>
+    <p>The spread of a statistic depends on n (SE \( \propto 1/\sqrt n \)). The bootstrap distribution imitates the sampling distribution <em>of samples of size n</em>, so each resample must also have size n. Smaller resamples would give a wider, wrong distribution.</p>
+  </details>
+  <details class="reveal task">
+    <summary>Exam-style task: complete the call so that it builds a 90 % percentile bootstrap interval for the <em>median</em> of an array <code>x</code> with a reproducible result.</summary>
+    <p><code>stats.bootstrap((x,), np.median, confidence_level=0.90, method="percentile", rng=rng).confidence_interval</code>. Three details are tested: the data in a tuple <code>(x,)</code>, the function without parentheses, and <code>method="percentile"</code> because the default is BCa.</p>
+  </details>
+
+  <div class="quiz" data-section="s5"></div>
+</section>
+
+<section id="s6">
+  <h2>P-values, errors and the t-tests</h2>
+  <p><strong>Question:</strong> do two samples differ because the populations differ, or only because samples vary? And does the mean final grade differ from the pass mark, or the grade of one school from the other? <a class="sref" data-p="21-26"></a><a class="sref" data-p="40"></a></p>
+
+  <h3>The five steps of every test</h3>
+  <ol class="steps">
+    <li><strong>State</strong> \( H_0 \) (the claim tested, always containing "equal"/"no effect"/"independent") and \( H_1 \) <em>before</em> looking at the result.</li>
+    <li><strong>Choose</strong> the significance level \( \alpha \), here 0.05.</li>
+    <li><strong>Compute</strong> a test statistic that measures how far the data lie from what \( H_0 \) predicts.</li>
+    <li><strong>Compute the p-value:</strong> the probability <em>under \( H_0 \)</em> of a statistic at least as extreme as the observed one. Two-sided: \( p=P_{H_0}(|T|\ge|t_{\text{obs}}|) \).</li>
+    <li><strong>Decide:</strong> reject \( H_0 \) if \( p<\alpha \); otherwise report that the data do not contradict it (never "\( H_0 \) is proven").</li>
+  </ol>
+
+  <h3>Reading a p-value: the right reading and three misreadings</h3>
+  <table class="tbl">
+    <thead><tr><th>Statement</th><th>Verdict</th></tr></thead>
+    <tbody>
+      <tr><th>The probability under \( H_0 \) of a statistic at least as extreme as the observed one.</th><td class="good">The definition.</td></tr>
+      <tr><th>The probability that \( H_0 \) is true.</th><td class="bad">False: the p-value is computed <em>assuming</em> \( H_0 \); it is \( P(\text{data}\mid H_0) \), not \( P(H_0\mid\text{data}) \).</td></tr>
+      <tr><th>A large p-value shows that \( H_0 \) is true.</th><td class="bad">False: a small sample also gives a large p-value. Say "the data do not contradict \( H_0 \)".</td></tr>
+      <tr><th>A p-value below \( \alpha \) after many tries is evidence.</th><td class="bad">False unless the tries are corrected for (section 8).</td></tr>
+    </tbody>
+  </table>
+  <p>Think of a trial: \( H_0 \) is "innocent until proven guilty". A small p says "if the null were true, these data would be very surprising", so we reject it. A large p is "not guilty", not "innocent". Choosing the hypothesis after seeing the data (p-hacking, HARKing) makes p-values meaningless.</p>
+
+  <h3>Type I and Type II errors, power</h3>
+  <table class="tbl">
+    <thead><tr><th></th><th>\( H_0 \) true</th><th>\( H_0 \) false</th></tr></thead>
+    <tbody>
+      <tr><th>Reject \( H_0 \)</th><td class="bad"><strong>Type I error</strong> (false positive), probability \( \alpha \)</td><td class="good">correct; probability = <strong>power</strong> \( 1-\beta \)</td></tr>
+      <tr><th>Keep \( H_0 \)</th><td class="good">correct</td><td class="bad"><strong>Type II error</strong> (false negative), probability \( \beta \)</td></tr>
+    </tbody>
+  </table>
+  <p>Power grows with the true effect size and with \( n \), and shrinks as the spread \( \sigma \) grows. Lowering \( \alpha \) reduces Type I errors but raises Type II errors.</p>
+
+  <pre class="code" data-title="Measuring both error rates by simulation"><code>first = rng.choice(population, size=(DRAWS, N))
+same = rng.choice(population, size=(DRAWS, N))
+shifted = rng.choice(population, size=(DRAWS, N)) + 150      # H0 false by construction
+p_null = stats.ttest_ind(first, same, axis=1, equal_var=False).pvalue
+p_shift = stats.ttest_ind(first, shifted, axis=1, equal_var=False).pvalue
+{"Type I error rate": (p_null &lt; 0.05).mean(), "Type II error rate": (p_shift &gt;= 0.05).mean()}</code></pre>
+  <pre class="output">{'Type I error rate': np.float64(0.0482), 'Type II error rate': np.float64(0.1252)}</pre>
+  <ul>
+    <li><code>+ 150</code> adds 150 to every element of the 5000 &times; 30 table (<em>broadcasting</em>): same shape, mean 150 higher.</li>
+    <li><code>ttest_ind(a, b, axis=1, ...)</code> runs <strong>one test per row</strong>: row i of <code>first</code> against row i of <code>same</code>, so 5,000 tests at once; <code>.pvalue</code> is an array of 5,000 p-values.</li>
+    <li><code>(p_null &lt; 0.05).mean()</code> = share of true nulls rejected = Type I rate, <strong>0.0482 &asymp; \( \alpha=0.05 \)</strong>. <code>(p_shift &gt;= 0.05).mean()</code> = share of false nulls kept = Type II rate \( \beta=0.1252 \), so the <strong>power is about 87.5 %</strong>. (The slides, drawing in another order, show 0.0446 and 0.119; both are fine.)</li>
+  </ul>
+  <p><strong>Why p-values are uniform under \( H_0 \).</strong> If \( T \) is continuous with CDF \( F \), then \( F(T) \) is uniform on [0, 1]. So under \( H_0 \) the p-value is uniform and \( P(p<0.05)=0.05 \): that is exactly why \( \alpha \) is a controllable error rate. When \( H_0 \) is false the p-values pile up near 0, and the share that does not reach 0.05 is \( \beta \).</p>
+
+  <h3>The one-sample t-test</h3>
+  <p><strong>Question:</strong> does the mean final grade differ from the pass mark of 10? \( H_0:\mu=10 \), \( H_1:\mu\ne10 \).</p>
+  <div class="formula">
+    \[ t=\frac{\bar x-\mu_0}{s/\sqrt n}\ \sim\ t_{n-1}\ \text{under }H_0,\qquad p=2\,P(T_{n-1}\ge|t|)=2\cdot\texttt{stats.t.sf(abs(t), df)} \]
+    <span class="cap">t counts how many standard errors the sample mean lies from \( \mu_0 \). Assumptions: independent observations, approximately normal \( \bar x \) (CLT for large n).</span>
+  </div>
+  <pre class="code" data-title="By hand and with SciPy"><code>t_stat = (g3.mean() - 10) / stats.sem(g3)
+p_val = 2 * stats.t.sf(abs(t_stat), df=len(g3) - 1)
+print(f"by hand: t = {t_stat:.2f}, p = {p_val:.2e}")
+
+stats.ttest_1samp(g3, popmean=10)</code></pre>
+  <pre class="output">by hand: t = 20.46, p = 8.07e-72
+TtestResult(statistic=np.float64(20.463750023398518), pvalue=np.float64(8.072455305526178e-72), df=np.int64(633))</pre>
+  <p>The mean 12.19 lies more than 20 standard errors above 10; the chance of that under \( H_0 \) is about \( 10^{-72} \). <strong>Conclusion:</strong> reject \( H_0 \): the mean final grade differs from (is above) the pass mark. <strong>Significance is not size:</strong> the p-value says the difference is real; the difference of about 2.2 points (with the interval [11.98, 12.40]) says how big it is. Duality: the 95 % interval does not contain 10 exactly when the two-sided test at \( \alpha=0.05 \) rejects \( \mu=10 \).</p>
+
+  <h4>The <code>alternative</code> argument</h4>
+  <p>Every SciPy t-test takes <code>alternative="two-sided"</code> (default), <code>"greater"</code> or <code>"less"</code>. It must be chosen <em>before</em> seeing the data, and it halves or complements the p-value.</p>
+  <table class="tbl compact">
+    <thead><tr><th>Call</th><th>\( H_1 \)</th><th>p-value for the grades</th></tr></thead>
+    <tbody>
+      <tr><td><code>ttest_1samp(g3, 10)</code></td><td>\( \mu\ne10 \)</td><td class="num">8.07e-72</td></tr>
+      <tr><td><code>ttest_1samp(g3, 10, alternative="greater")</code></td><td>\( \mu>10 \)</td><td class="num">4.04e-72 (half, because t &gt; 0)</td></tr>
+      <tr><td><code>ttest_1samp(g3, 10, alternative="less")</code></td><td>\( \mu<10 \)</td><td class="num">1.0 (t is positive, so no evidence at all)</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Welch's two-sample t-test</h3>
+  <p><strong>Question:</strong> do the two schools have the same mean final grade? \( H_0:\mu_{GP}=\mu_{MS} \).</p>
+  <div class="formula">
+    \[ t=\frac{\bar x_1-\bar x_2}{\sqrt{\dfrac{s_1^2}{n_1}+\dfrac{s_2^2}{n_2}}},\qquad \nu=\frac{\left(\frac{s_1^2}{n_1}+\frac{s_2^2}{n_2}\right)^2}{\frac{(s_1^2/n_1)^2}{n_1-1}+\frac{(s_2^2/n_2)^2}{n_2-1}} \]
+    <span class="cap">The denominator is the SE of the difference (variances of independent means add). \( \nu \) is the Welch-Satterthwaite degrees of freedom, usually not a whole number. 95 % interval of the difference: \( (\bar x_1-\bar x_2)\pm t_{0.975,\nu}\cdot SE \).</span>
+  </div>
+  <p><strong>Why Welch?</strong> Student's classic two-sample test assumes both groups have the <em>same variance</em> and pools them; with different group sizes and spreads that gives wrong error rates. Welch drops the assumption and loses almost nothing when variances are equal, so it is the safe default. <strong>In SciPy <code>equal_var=True</code> is the default</strong>, so you must write <code>equal_var=False</code> to get Welch.</p>
+
+  <pre class="code" data-title="The groups, by hand, and SciPy"><code>gp, ms = g3[grades["school"] == "GP"], g3[grades["school"] == "MS"]
+for name, group in [("GP", gp), ("MS", ms)]:
+    print(f"{name}: n = {len(group)}, mean = {group.mean():.2f}, s = {group.std():.2f}")
+
+v1, v2 = gp.var() / len(gp), ms.var() / len(ms)          # s^2 / n for each group
+se_diff = np.sqrt(v1 + v2)
+t_stat = (gp.mean() - ms.mean()) / se_diff
+nu = (v1 + v2) ** 2 / (v1 ** 2 / (len(gp) - 1) + v2 ** 2 / (len(ms) - 1))
+p_val = 2 * stats.t.sf(abs(t_stat), df=nu)
+margin = stats.t.ppf(0.975, df=nu) * se_diff
+diff = gp.mean() - ms.mean()
+print(f"by hand: t = {t_stat:.3f}, df = {nu:.1f}, p = {p_val:.2e}, CI = [{diff - margin:.2f}, {diff + margin:.2f}]")
+
+welch = stats.ttest_ind(gp, ms, equal_var=False)
+welch, welch.confidence_interval()</code></pre>
+  <pre class="output">GP: n = 422, mean = 12.61, s = 2.56
+MS: n = 212, mean = 11.35, s = 2.77
+by hand: t = 5.517, df = 394.5, p = 6.26e-08, CI = [0.81, 1.70]
+(TtestResult(statistic=np.float64(5.516764011315979), pvalue=np.float64(6.261226451933461e-08), df=np.float64(394.4762867223205)),
+ ConfidenceInterval(low=np.float64(0.8063822594931054), high=np.float64(1.6993407128756672)))</pre>
+  <ul>
+    <li><code>g3[grades["school"] == "GP"]</code>: a boolean Series filters another Series because both share the row labels.</li>
+    <li><code>.var()</code> is the sample variance (pandas, <code>ddof=1</code>); <code>**</code> is the power.</li>
+    <li><code>.confidence_interval()</code> is a <em>method</em> (parentheses!). It returns the interval of \( \mu_{GP}-\mu_{MS} \); <code>confidence_level=0.99</code> changes the level (it becomes [0.67, 1.84]).</li>
+  </ul>
+  <p><strong>Conclusion.</strong> Reject \( H_0 \) (\( t=5.52 \), \( df=394.5 \), \( p\approx6\times10^{-8} \)): GP students score about 1.25 points higher, and the 95 % interval of the difference is [0.81, 1.70]. The test answers "is there a difference?", the interval answers "how big?": report both. The interval excludes 0, consistent with rejection. This is observational data: the schools also differ in the share of urban students (section 7), so the test does <em>not</em> show that the school <em>causes</em> the gap.</p>
+
+  <div class="callout warn"><strong class="callout-title">Pitfall: forgetting equal_var=False</strong><p><code>stats.ttest_ind(gp, ms)</code> (Student, pooled) gives \( t=5.663 \), \( df=632 \) (a whole number: \( n_1+n_2-2 \)) and \( p=2.26\times10^{-8} \), against Welch's 5.517, 394.48 and \( 6.26\times10^{-8} \). The decision is the same here, but the numbers differ, and a non-integer <code>df</code> is the fingerprint of Welch.</p></div>
+  <div class="callout tip"><strong class="callout-title">Related tests that are not in the notebook</strong><p>Paired data (the <em>same</em> students measured twice, e.g. G1 against G3): <code>stats.ttest_rel</code>, which tests the mean of the differences. Without the normality assumption, for two groups: <code>stats.mannwhitneyu</code> (ranks). Here GP and MS are different students, so the samples are independent and Welch is right.</p></div>
+
+  <div class="widget" id="w-ttest">
+    <div class="widget-title">t-test calculator from summary statistics</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Test <select name="mode"><option value="one">one-sample</option><option value="welch">Welch two-sample</option><option value="student">Student (pooled)</option></select></label>
+        <label>\( H_1 \) <select name="alt"><option value="two">two-sided</option><option value="greater">greater</option><option value="less">less</option></select></label>
+        <label>\( \alpha \) <select name="alpha"><option value="0.1">0.10</option><option value="0.05" selected>0.05</option><option value="0.01">0.01</option></select></label>
+        <button class="btn small" type="button" data-action="load-one">Load: grades vs 10</button>
+        <button class="btn small" type="button" data-action="load-welch">Load: GP vs MS</button>
+      </div>
+      <div class="controls">
+        <label>n&#8321; <input type="number" name="n1" value="634" min="2" step="1" style="width:84px"></label>
+        <label>mean&#8321; <input type="number" name="m1" value="12.1877" step="0.01" style="width:90px"></label>
+        <label>s&#8321; <input type="number" name="s1" value="2.6918" step="0.01" min="0" style="width:84px"></label>
+        <label class="t-one">&mu;&#8320; <input type="number" name="mu0" value="10" step="0.1" style="width:84px"></label>
+      </div>
+      <div class="controls t-two" style="display:none">
+        <label>n&#8322; <input type="number" name="n2" value="212" min="2" step="1" style="width:84px"></label>
+        <label>mean&#8322; <input type="number" name="m2" value="11.3538" step="0.01" style="width:90px"></label>
+        <label>s&#8322; <input type="number" name="s2" value="2.7661" step="0.01" min="0" style="width:84px"></label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="est"></b><span>estimate (mean or difference)</span></div>
+        <div class="stat"><b data-out="se"></b><span>standard error</span></div>
+        <div class="stat"><b data-out="t"></b><span>t statistic</span></div>
+        <div class="stat"><b data-out="df"></b><span>degrees of freedom</span></div>
+        <div class="stat"><b data-out="p"></b><span>p-value</span></div>
+        <div class="stat"><b data-out="ci"></b><span>confidence interval (1 - &alpha;)</span></div>
+        <div class="stat"><b data-out="verdict"></b><span>decision</span></div>
+      </div>
+      <p class="note">The shaded areas are the p-value: the probability, under \( H_0 \), of a t at least as extreme as the one observed (both tails for two-sided). Load the GP-against-MS case: \( t=5.52 \), \( df=394.5 \). Switch to Student (pooled): df jumps to 632. Move mean&#8321; towards mean&#8322; and watch t shrink and p grow; shrink n and watch p grow although the means stay put (the p-value mixes effect size and sample size).</p>
+    </div>
+  </div>
+
+  <h3>Statistical significance is not practical significance</h3>
+  <p>With a huge \( n \) even a trivial difference gives \( p\approx0 \), and with a tiny \( n \) even a big difference gives a large p. So always report the <strong>effect size</strong> (the difference of means in grade points, or a standardised one such as Cohen's \( d=(\bar x_1-\bar x_2)/s_{\text{pooled}}\approx0.48 \) for the schools) with its confidence interval, not the p-value alone.</p>
+
+  <details class="reveal">
+    <summary>The interval for the school difference is [0.81, 1.70]. What does it say about \( H_0:\mu_{GP}=\mu_{MS} \) at \( \alpha=0.05 \)?</summary>
+    <p>0 is not inside the 95 % interval, so \( H_0 \) is rejected at 5 %. A 99 % interval [0.67, 1.84] also excludes 0, so \( H_0 \) is also rejected at 1 %.</p>
+  </details>
+  <details class="reveal task">
+    <summary>Exam-style task: n = 49, \( \bar x=52 \), \( s=14 \). Test \( H_0:\mu=50 \) at \( \alpha=0.05 \) (two-sided, critical \( t_{0.975,48}=2.011 \)).</summary>
+    <p>\( SE=14/\sqrt{49}=2 \); \( t=(52-50)/2=1.0 \), df = 48. \( |t|=1.0<2.011 \), so p &gt; 0.05 (it is about 0.32): do not reject. The data do not contradict \( \mu=50 \); this does not prove \( \mu=50 \).</p>
+  </details>
+
+  <div class="quiz" data-section="s6"></div>
+</section>
+
+<section id="s7">
+  <h2>The chi-squared tests</h2>
+  <p>The t-tests compare <strong>means</strong> of a numeric variable. For <strong>categorical</strong> variables (school, address, sex) we compare <strong>counts</strong>. Two questions, two tests: are two categorical variables associated (independence), and do counts match a model (goodness of fit)? <a class="sref" data-p="28-30"></a><a class="sref" data-p="41"></a></p>
+
+  <div class="formula">
+    \[ \chi^2=\sum_{\text{cells}}\frac{(O_i-E_i)^2}{E_i} \]
+    <span class="cap">\( O \) = observed count, \( E \) = count expected under \( H_0 \). It is 0 when the data match \( H_0 \) perfectly and grows with the departure. Only large values are evidence against \( H_0 \), so the p-value is the <em>upper tail</em> \( P(\chi^2_{df}\ge\chi^2_{\text{obs}}) \) (<code>stats.chi2.sf</code>). \( \chi^2_{df} \) is the distribution of a sum of \( df \) squared standard normals; its mean is \( df \).</span>
+  </div>
+
+  <h3>The test of independence</h3>
+  <p><strong>Question:</strong> is a student's school associated with an urban or rural home? \( H_0 \): school and address are independent, \( P(A\cap B)=P(A)P(B) \).</p>
+  <ul>
+    <li><strong>Expected count</strong> of a cell: \( E_{ij}=n\cdot\frac{R_i}{n}\cdot\frac{C_j}{n}=\dfrac{R_i\,C_j}{n} \) (row total &times; column total / n).</li>
+    <li><strong>Degrees of freedom:</strong> \( (r-1)(c-1) \). A 2 &times; 2 table has 1 df: once the margins are fixed, one cell determines the other three.</li>
+    <li><strong>Condition:</strong> every \( E_{ij}\ge5 \) (otherwise the \( \chi^2 \) approximation is unreliable: merge categories or use Fisher's exact test, <code>stats.fisher_exact</code>, for 2 &times; 2).</li>
+    <li><strong>Yates' correction:</strong> for a 2 &times; 2 table <code>chi2_contingency</code> subtracts 0.5 from each \( |O-E| \) before squaring (<code>correction=True</code> by default), slightly more conservative.</li>
+  </ul>
+
+  <pre class="code" data-title="pd.crosstab builds the table"><code>table = pd.crosstab(grades["school"], grades["address"])
+print(pd.crosstab(grades["school"], grades["address"], margins=True), end="\n\n")
+print(pd.crosstab(grades["school"], grades["address"], normalize="index").round(2))</code></pre>
+  <pre class="output">address    R    U  All
+school               
+GP        78  344  422
+MS       109  103  212
+All      187  447  634
+
+address     R     U
+school             
+GP       0.18  0.82
+MS       0.51  0.49</pre>
+  <p><code>pd.crosstab(rows, columns)</code> counts every combination: the contingency table \( O_{ij} \). <code>margins=True</code> adds the totals (<code>All</code>); <code>normalize="index"</code> divides each row by its total to give shares. Already the shares tell the story: 82 % of GP students live in a town, only 49 % of MS students.</p>
+
+  <pre class="code" data-title="By hand, with and without Yates"><code>O = table.to_numpy()
+n_total = O.sum()
+E = np.outer(O.sum(axis=1), O.sum(axis=0)) / n_total          # E_ij = R_i * C_j / n
+dof = (O.shape[0] - 1) * (O.shape[1] - 1)
+
+chi2_plain = ((O - E) ** 2 / E).sum()
+chi2_yates = ((np.abs(O - E) - 0.5) ** 2 / E).sum()
+print("expected counts E:\n", E.round(1))
+print(f"without Yates: chi2 = {chi2_plain:.2f}, p = {stats.chi2.sf(chi2_plain, dof):.2e}")
+print(f"with Yates   : chi2 = {chi2_yates:.2f}, p = {stats.chi2.sf(chi2_yates, dof):.2e}  (df = {dof})")</code></pre>
+  <pre class="output">expected counts E:
+ [[124.5 297.5]
+ [ 62.5 149.5]]
+without Yates: chi2 = 73.59, p = 9.62e-18
+with Yates   : chi2 = 72.01, p = 2.14e-17  (df = 1)</pre>
+  <p><code>np.outer(a, b)</code> builds the table of all products \( a_ib_j=R_iC_j \). By hand for GP/rural: \( E=422\times187/634=124.5 \); observed 78, far fewer. Each cell contributes \( (O-E)^2/E \) (with Yates, 16.98, 7.10, 33.80, 14.14, which sum to 72.01).</p>
+
+  <pre class="code" data-title="SciPy"><code>result = stats.chi2_contingency(table)
+table, result.pvalue, result.expected_freq.round(1)</code></pre>
+  <pre class="output">(address    R    U
+ school
+ GP        78  344
+ MS       109  103,
+ np.float64(2.136221311723296e-17),
+ array([[124.5, 297.5],
+        [ 62.5, 149.5]]))</pre>
+  <p>The result has <code>.statistic</code> (72.01), <code>.pvalue</code>, <code>.dof</code> (1) and <code>.expected_freq</code>. Its p-value equals our Yates version because the table is 2 &times; 2; <code>correction=False</code> gives 73.59. <strong>Conclusion:</strong> the smallest expected count is 62.5 \( \gg5 \), so the approximation holds; reject independence (\( p\approx2\times10^{-17} \)): the schools draw their students from different areas. This is also why a school difference in grades is confounded with a rural/urban difference.</p>
+
+  <h4>A test that does not reject</h4>
+  <pre class="code" data-title="Sex against the plan for higher education"><code>print(pd.crosstab(grades["sex"], grades["higher"]), end="\n\n")
+stats.chi2_contingency(pd.crosstab(grades["sex"], grades["higher"])).pvalue</code></pre>
+  <pre class="output">higher  no  yes
+sex            
+F       32  344
+M       32  226
+
+np.float64(0.14317283473485387)</pre>
+  <p>\( p=0.143>0.05 \): do <strong>not</strong> reject \( H_0 \). The data do not show an association between sex and the plan for higher education; that is not the same as proving there is none (the sample may be too small to detect a small association). The smallest expected count here is 26.0, so the test is valid.</p>
+
+  <h3>The goodness-of-fit test</h3>
+  <p><strong>Question:</strong> do Mendel's two-trait crosses follow the 9:3:3:1 model? One categorical variable with \( k \) categories and a <strong>model</strong> giving probabilities \( p_1,\dots,p_k \). \( H_0 \): the data follow the model. \( E_i=n\,p_i \), \( df=k-1 \) (fewer if parameters were estimated from the data). Mendel: each trait splits 3:1 (round over wrinkled, yellow over green), and independent traits combine as \( (3:1)\times(3:1)=9:3:3:1 \), i.e. \( 9/16,3/16,3/16,1/16 \).</p>
+  <pre class="code" data-title="chisquare with expected counts"><code>mendel = pd.read_csv(DATA / "mendel.csv")
+cross = mendel[mendel["cross"] == "shape and colour"]
+expected = cross["ratio"] / cross["ratio"].sum() * cross["count"].sum()   # E_i = p_i * n
+print("observed:", cross["count"].to_list())
+print("expected:", expected.round(1).to_list())
+chi2_gof = ((cross["count"] - expected) ** 2 / expected).sum()
+print(f"by hand: chi2 = {chi2_gof:.3f}, p = {stats.chi2.sf(chi2_gof, len(cross) - 1):.3f}")
+
+stats.chisquare(cross["count"], f_exp=expected)</code></pre>
+  <pre class="output">observed: [315, 101, 108, 32]
+expected: [312.8, 104.2, 104.2, 34.8]
+by hand: chi2 = 0.470, p = 0.925
+Power_divergenceResult(statistic=np.float64(0.4700239808153477), pvalue=np.float64(0.925425895103616))</pre>
+  <table class="tbl compact num">
+    <thead><tr><th>Phenotype</th><th>Observed</th><th>Ratio</th><th>Expected \( 556\cdot\text{ratio}/16 \)</th><th>\( (O-E)^2/E \)</th></tr></thead>
+    <tbody>
+      <tr><th>round yellow</th><td>315</td><td>9</td><td>312.75</td><td>0.016</td></tr>
+      <tr><th>wrinkled yellow</th><td>101</td><td>3</td><td>104.25</td><td>0.101</td></tr>
+      <tr><th>round green</th><td>108</td><td>3</td><td>104.25</td><td>0.135</td></tr>
+      <tr><th>wrinkled green</th><td>32</td><td>1</td><td>34.75</td><td>0.218</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><code>cross["ratio"] / cross["ratio"].sum()</code> turns 9,3,3,1 into 9/16, 3/16, 3/16, 1/16; times the total count (556) gives \( E_i \).</li>
+    <li><code>stats.chisquare(f_obs, f_exp=...)</code>: observed and expected must have the <strong>same total</strong>; <code>df = k - 1 = 3</code> by default. Without <code>f_exp</code> it tests against <em>equal</em> counts (here that would give \( p\approx10^{-69} \): a different \( H_0 \)).</li>
+  </ul>
+  <p><strong>Conclusion.</strong> \( \chi^2=0.47 \) on 3 df (the 5 % critical value is 7.81), \( p=0.93 \): the observed counts lie very close to the expected ones, so the data <em>do not contradict</em> the 9:3:3:1 model. A large p means "consistent with", not "the model is proven". (Historically, Fisher noted that Mendel's data fit <em>suspiciously</em> well across all experiments: an unusually large p, repeatedly, is itself a warning sign.)</p>
+
+  <div class="widget" id="w-chi">
+    <div class="widget-title">&chi;&sup2; calculator: independence and goodness of fit</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Test <select name="mode"><option value="ind">independence (table)</option><option value="gof">goodness of fit</option></select></label>
+        <label class="c-ind">rows <select name="rows"><option value="2" selected>2</option><option value="3">3</option></select></label>
+        <label class="c-ind">columns <select name="cols"><option value="2" selected>2</option><option value="3">3</option></select></label>
+        <label class="c-ind"><input type="checkbox" name="yates" checked> Yates correction (2 &times; 2 only)</label>
+      </div>
+      <div class="controls">
+        <button class="btn small" type="button" data-action="p-school">school &times; address</button>
+        <button class="btn small" type="button" data-action="p-sex">sex &times; higher</button>
+        <button class="btn small" type="button" data-action="p-mendel">Mendel 9:3:3:1</button>
+        <button class="btn small" type="button" data-action="p-three">a 3 &times; 2 example</button>
+      </div>
+      <div class="c-ind">
+        <table class="tbl compact" style="width:auto"><tbody class="c-grid"></tbody></table>
+      </div>
+      <div class="c-gof" style="display:none">
+        <table class="tbl compact" style="width:auto"><thead><tr><th></th><th>observed</th><th>model ratio</th></tr></thead><tbody class="g-grid"></tbody></table>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="chi"></b><span>&chi;&sup2; statistic</span></div>
+        <div class="stat"><b data-out="df"></b><span>degrees of freedom</span></div>
+        <div class="stat"><b data-out="p"></b><span>p-value (upper tail)</span></div>
+        <div class="stat"><b data-out="minE"></b><span>smallest expected count</span></div>
+        <div class="stat"><b data-out="verdict"></b><span>decision at 0.05</span></div>
+      </div>
+      <div class="c-exp" style="margin-top:10px;font-size:14px"></div>
+      <p class="note">The curve is the \( \chi^2_{df} \) density; the shaded upper tail is the p-value. The line below the readout lists the expected counts. Load the school &times; address table: \( \chi^2=72.01 \) (73.59 without Yates), df = 1, minimum E = 62.5. Load Mendel: the statistic is tiny, the p-value large. Edit one cell and watch the expected counts, df and p move; when a smallest expected count falls below 5 the tool warns you that the test is unreliable.</p>
+    </div>
+  </div>
+
+  <details class="reveal">
+    <summary>A 3 &times; 2 table of counts has row totals 50, 50, 50 and column totals 60, 90. What are the expected counts and the df?</summary>
+    <p>\( E_{i1}=50\cdot60/150=20 \), \( E_{i2}=50\cdot90/150=30 \) for every row. \( df=(3-1)(2-1)=2 \).</p>
+  </details>
+  <details class="reveal task">
+    <summary>Exam-style task: the table [[30, 20], [10, 40]] (rows: group A/B, columns: yes/no). Compute the expected counts and \( \chi^2 \) without Yates' correction.</summary>
+    <p>Row totals 50, 50; column totals 40, 60; \( n=100 \). \( E=[[20,30],[20,30]] \). \( \chi^2=\frac{(30-20)^2}{20}+\frac{(20-30)^2}{30}+\frac{(10-20)^2}{20}+\frac{(40-30)^2}{30}=5+3.33+5+3.33=16.67 \), df = 1, so \( p\approx4.5\times10^{-5} \) (<code>correction=False</code>). With Yates: 15.04.</p>
+  </details>
+
+  <div class="quiz" data-section="s7"></div>
+</section>
+
+<section id="s8">
+  <h2>Multiple comparisons</h2>
+  <p><strong>Question:</strong> if I compare every pair of the mother's-job groups, how many "significant" differences should I believe? <a class="sref" data-p="33-35"></a><a class="sref" data-p="42-43"></a></p>
+
+  <h3>Why many tests are a problem</h3>
+  <p>Each test at \( \alpha=0.05 \) has a 5 % chance of a false rejection when its \( H_0 \) is true. With \( m \) independent tests whose nulls are all true:</p>
+  <div class="formula">
+    \[ P(\text{at least one false rejection})=1-(1-\alpha)^m \]
+    <span class="cap">This probability is the <strong>family-wise error rate</strong> (FWER). \( m=10 \): \( 1-0.95^{10}=0.40 \). \( m=20 \): 0.64. \( m=100 \): 0.994. It reaches 50 % at \( m\approx14 \).</span>
+  </div>
+  <p><code>Mjob</code> has 5 categories (<code>other</code> 250 students, <code>services</code> 135, <code>at_home</code> 131, <code>teacher</code> 70, <code>health</code> 48), so comparing every pair with Welch's test gives \( \binom52=10 \) tests, a <strong>family</strong>. The tests share their groups, so they are not independent, but the family has the same size, and the formula is the right order of magnitude.</p>
+  <pre class="code" data-title="Ten pairwise Welch tests"><code>jobs = sorted(grades["Mjob"].unique())
+pairs = list(combinations(jobs, 2))
+p_values = [stats.ttest_ind(g3[grades["Mjob"] == a], g3[grades["Mjob"] == b], equal_var=False).pvalue for a, b in pairs]
+family = pd.DataFrame({"p": p_values}, index=[f"{a} - {b}" for a, b in pairs]).sort_values("p")
+print(1 - 0.95 ** len(family))
+family.round(4)</code></pre>
+  <pre class="output">0.4012630607616213
+                         p
+at_home - teacher   0.0000
+other - teacher     0.0000
+at_home - health    0.0008
+services - teacher  0.0009
+at_home - services  0.0083
+at_home - other     0.0163
+health - other      0.0296
+health - services   0.0943
+health - teacher    0.3864
+other - services    0.5019</pre>
+  <p><code>combinations(jobs, 2)</code> yields every unordered pair, <code>list()</code> collects them. The <em>list comprehension</em> is a compact loop: for each pair <code>(a, b)</code>, run Welch's test of the grades of the two groups and keep its <code>.pvalue</code>. <code>.sort_values("p")</code> orders from the smallest p. Seven pairs have \( p<0.05 \) <strong>without correction</strong>.</p>
+
+  <h3>Two corrections</h3>
+  <p>Sort the p-values \( p_{(1)}\le\dots\le p_{(m)} \).</p>
+  <div class="grid2">
+    <div class="card"><h4>Bonferroni (controls the FWER)</h4>
+      <p>Reject \( H_{(k)} \) when \( p_{(k)}<\alpha/m \): here \( 0.05/10=0.005 \). The adjusted p-value is \( \min(1,\,m\,p) \), compared with \( \alpha \).</p>
+      <p>Why it works (union bound): \( P(\bigcup A_i)\le\sum P(A_i) \), so \( P(\text{any false rejection})\le m\cdot\alpha/m=\alpha \). Simple and strict; loses power as \( m \) grows. Use it when <strong>any false claim is costly</strong>.</p></div>
+    <div class="card"><h4>Benjamini-Hochberg (controls the FDR)</h4>
+      <p>Find the <strong>largest</strong> \( k \) with \( p_{(k)}\le\dfrac{k}{m}\alpha \) and reject the \( k \) smallest p-values (including any of them above their own threshold).</p>
+      <p>Controls the <strong>false discovery rate</strong> \( E[V/\max(R,1)] \): the expected share of false rejections \( V \) among all rejections \( R \). Keeps more power. Use it for a <strong>screen whose discoveries are checked afterwards</strong>.</p></div>
+  </div>
+
+  <pre class="code" data-title="multipletests"><code>family["uncorrected"] = family["p"] &lt; 0.05
+family["bonferroni"] = multipletests(family["p"], alpha=0.05, method="bonferroni")[0]
+family["benjamini-hochberg"] = multipletests(family["p"], alpha=0.05, method="fdr_bh")[0]
+family["p bonferroni"] = multipletests(family["p"], method="bonferroni")[1]
+family["p bh"] = multipletests(family["p"], method="fdr_bh")[1]
+family.round(4)</code></pre>
+  <table class="tbl compact num">
+    <thead><tr><th></th><th>p</th><th>uncorrected</th><th>bonferroni</th><th>BH</th><th>p bonferroni</th><th>p bh</th></tr></thead>
+    <tbody>
+      <tr><th>at_home - teacher</th><td>0.0000</td><td class="hi">True</td><td class="hi">True</td><td class="hi">True</td><td>0.0000</td><td>0.0000</td></tr>
+      <tr><th>other - teacher</th><td>0.0000</td><td class="hi">True</td><td class="hi">True</td><td class="hi">True</td><td>0.0003</td><td>0.0001</td></tr>
+      <tr><th>at_home - health</th><td>0.0008</td><td class="hi">True</td><td class="hi">True</td><td class="hi">True</td><td>0.0079</td><td>0.0023</td></tr>
+      <tr><th>services - teacher</th><td>0.0009</td><td class="hi">True</td><td class="hi">True</td><td class="hi">True</td><td>0.0091</td><td>0.0023</td></tr>
+      <tr><th>at_home - services</th><td>0.0083</td><td class="hi">True</td><td>False</td><td class="hi">True</td><td>0.0825</td><td>0.0165</td></tr>
+      <tr><th>at_home - other</th><td>0.0163</td><td class="hi">True</td><td>False</td><td class="hi">True</td><td>0.1629</td><td>0.0271</td></tr>
+      <tr><th>health - other</th><td>0.0296</td><td class="hi">True</td><td>False</td><td class="hi">True</td><td>0.2961</td><td>0.0423</td></tr>
+      <tr><th>health - services</th><td>0.0943</td><td>False</td><td>False</td><td>False</td><td>0.9425</td><td>0.1178</td></tr>
+      <tr><th>health - teacher</th><td>0.3864</td><td>False</td><td>False</td><td>False</td><td>1.0000</td><td>0.4293</td></tr>
+      <tr><th>other - services</th><td>0.5019</td><td>False</td><td>False</td><td>False</td><td>1.0000</td><td>0.5019</td></tr>
+    </tbody>
+  </table>
+  <p><code>multipletests(p, alpha, method)</code> returns four things; two matter: <code>[0]</code> a boolean array, <code>True</code> where the hypothesis is rejected after the correction, and <code>[1]</code> the <strong>adjusted p-values</strong>, compared with \( \alpha \) directly. <code>method="bonferroni"</code> and <code>method="fdr_bh"</code> are the two used here; in SciPy, <code>stats.false_discovery_control(p)</code> gives the BH-adjusted p-values (the <code>p bh</code> column). The slide's summary line prints <code>'7 raw, 4 Bonferroni, 7 BH'</code>.</p>
+
+  <pre class="code" data-title="Benjamini-Hochberg by hand"><code>m = len(family)
+p_sorted = family["p"].to_numpy()          # already sorted from smallest to largest
+rank = np.arange(1, m + 1)                 # k = 1, 2, ..., m
+threshold = rank * 0.05 / m                # k * alpha / m
+k_max = rank[p_sorted &lt;= threshold].max()  # the largest k whose p-value is under its threshold
+print(f"largest such k = {k_max}, so BH rejects the {k_max} smallest p-values")</code></pre>
+  <pre class="output">largest such k = 7, so BH rejects the 7 smallest p-values</pre>
+  <table class="tbl compact num">
+    <thead><tr><th>k</th><th>1</th><th>2</th><th>3</th><th>4</th><th>5</th><th>6</th><th>7</th><th>8</th><th>9</th><th>10</th></tr></thead>
+    <tbody>
+      <tr><th>\( p_{(k)} \)</th><td>0.0000</td><td>0.0000</td><td>0.0008</td><td>0.0009</td><td>0.0083</td><td>0.0163</td><td>0.0296</td><td>0.0943</td><td>0.3864</td><td>0.5019</td></tr>
+      <tr><th>\( k\cdot0.05/10 \)</th><td>0.005</td><td>0.010</td><td>0.015</td><td>0.020</td><td>0.025</td><td>0.030</td><td>0.035</td><td>0.040</td><td>0.045</td><td>0.050</td></tr>
+      <tr><th>\( p\le \) threshold</th><td class="good">yes</td><td class="good">yes</td><td class="good">yes</td><td class="good">yes</td><td class="good">yes</td><td class="good">yes</td><td class="good">yes</td><td class="bad">no</td><td class="bad">no</td><td class="bad">no</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Conclusion.</strong> Seven pairs are significant uncorrected. Bonferroni (threshold 0.005) keeps <strong>4</strong>. Benjamini-Hochberg keeps all <strong>7</strong>, because the 7th smallest p-value 0.0296 lies below its threshold \( 7\cdot0.05/10=0.035 \), and every smaller p-value is rejected with it. In the p-versus-rank plot of the notebook Bonferroni is a flat line at \( \alpha/m \) and BH a rising line \( k\alpha/m \). The choice follows the cost of an error: Bonferroni when any false claim is costly, BH for a screen whose discoveries are checked afterwards.</p>
+  <div class="callout tip"><strong class="callout-title">Beyond the notebook</strong><p>Holm's step-down method (<code>method="holm"</code>) also controls the FWER and is never less powerful than Bonferroni; on these ten p-values it keeps 5. The notebook itself only uses Bonferroni and Benjamini-Hochberg.</p></div>
+
+  <div class="widget" id="w-mc">
+    <div class="widget-title">Many tests: error rate curve and "m tests on pure noise"</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Number of tests m <input type="range" name="m" min="1" max="100" step="1" value="10"> <output data-for="m"></output></label>
+        <label>\( \alpha \) <select name="alpha"><option value="0.1">0.10</option><option value="0.05" selected>0.05</option><option value="0.01">0.01</option></select></label>
+        <button class="btn small primary" type="button" data-action="noise">Run m tests on noise</button>
+      </div>
+      <div class="plot-host" id="mc-curve"></div>
+      <div class="plot-host" id="mc-noise"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="fwer"></b><span>\( 1-(1-\alpha)^m \)</span></div>
+        <div class="stat"><b data-out="bonf"></b><span>Bonferroni threshold \( \alpha/m \)</span></div>
+        <div class="stat"><b data-out="raw"></b><span>"significant" uncorrected (last run)</span></div>
+        <div class="stat"><b data-out="bon"></b><span>after Bonferroni (last run)</span></div>
+        <div class="stat"><b data-out="bh"></b><span>after Benjamini-Hochberg (last run)</span></div>
+        <div class="stat"><b data-out="runs"></b><span>runs with at least one false positive</span></div>
+      </div>
+      <p class="note">Top: the curve \( 1-(1-\alpha)^m \) and the point for the chosen m. Bottom: press the button to draw m pairs of samples from the <em>same</em> normal population (so every \( H_0 \) is true), run Welch tests and plot the sorted p-values against the lines \( \alpha \), \( \alpha/m \) (Bonferroni) and \( k\alpha/m \) (BH). Every point below \( \alpha \) is a false discovery. With m = 20 about 64 % of the runs contain at least one; after Bonferroni far fewer do. The counter shows how many of your runs had a false positive.</p>
+    </div>
+  </div>
+
+  <details class="reveal">
+    <summary>Why is "run 20 tests and report the one with p = 0.03" dishonest, even if each test was done correctly?</summary>
+    <p>The probability that at least one of 20 true nulls gives \( p<0.05 \) is \( 1-0.95^{20}=0.64 \), so finding one proves nothing. Honest practice: declare the family in advance, then either correct for it (Bonferroni, BH) or report all tests.</p>
+  </details>
+  <details class="reveal task">
+    <summary>Exam-style task: you test m = 45 pairs at \( \alpha=0.05 \). Give the Bonferroni threshold and the chance of at least one false rejection if all nulls are true and the tests independent.</summary>
+    <p>\( 0.05/45=0.00111 \). \( 1-0.95^{45}=1-0.0994=0.90 \).</p>
+  </details>
+
+  <div class="quiz" data-section="s8"></div>
+</section>
+
+<section id="s9">
+  <h2>Summary: choosing a test, assumptions and exam-style code tasks</h2>
+  <p>The reference slides of the exercise end in three tables: which test for which question, which function parameters, and which assumptions. Learn them as a unit. <a class="sref" data-p="37-46"></a></p>
+
+  <h3>Which test? <a class="sref" data-p="44-45"></a></h3>
+  <table class="tbl">
+    <thead><tr><th>Question and design</th><th>Test</th><th>Code</th></tr></thead>
+    <tbody>
+      <tr><th>One mean against a fixed value</th><td>one-sample t-test (or the bootstrap for another statistic)</td><td><code>stats.ttest_1samp(x, popmean=m0)</code></td></tr>
+      <tr><th>Two independent means</th><td>Welch's t-test</td><td><code>stats.ttest_ind(a, b, equal_var=False)</code></td></tr>
+      <tr><th>Every pair of several independent groups</th><td>Welch for each pair, then a correction</td><td><code>multipletests(p, method="bonferroni" | "fdr_bh")</code></td></tr>
+      <tr><th>Two categorical variables</th><td>chi-squared test of independence</td><td><code>stats.chi2_contingency(pd.crosstab(a, b))</code></td></tr>
+      <tr><th>Counts against a model</th><td>chi-squared goodness of fit</td><td><code>stats.chisquare(obs, f_exp=exp)</code></td></tr>
+      <tr><th>Interval for a mean</th><td>t-interval</td><td><code>stats.t.interval(0.95, df, loc, scale)</code> or <code>ttest_1samp(...).confidence_interval()</code></td></tr>
+      <tr><th>Interval for any statistic</th><td>percentile bootstrap</td><td><code>stats.bootstrap((x,), np.median, method="percentile")</code></td></tr>
+    </tbody>
+  </table>
+
+  <h3>What each test assumes <a class="sref" data-p="46"></a></h3>
+  <table class="tbl">
+    <thead><tr><th>Test</th><th>Assumes</th><th>How the notebook grants it</th></tr></thead>
+    <tbody>
+      <tr><th>every test</th><td>independent observations</td><td>one row per student; (not checked by a formula, but by the design)</td></tr>
+      <tr><th>t-tests and t-intervals</th><td>approximately normal means; a large sample or a mild skew grants it (CLT)</td><td>n = 634, 422 and 212; for the skewed rentals with n = 30 the coverage is 93.5 %, slightly short</td></tr>
+      <tr><th>chi-squared tests</th><td>every expected count \( \ge5 \)</td><td>smallest E is 62.5 (school x address), 26.0 (sex x higher)</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Parameters you must recognise <a class="sref" data-p="38-42"></a></h3>
+  <table class="tbl compact">
+    <thead><tr><th>Call</th><th>Why that argument</th></tr></thead>
+    <tbody>
+      <tr><td><code>stats.t.interval(level, df, loc, scale)</code></td><td>df = n - 1, <code>loc</code> = mean, <code>scale</code> = SE (<code>stats.sem(x)</code>), not the SD</td></tr>
+      <tr><td><code>stats.ttest_1samp(x, m).confidence_interval(confidence_level=)</code></td><td>the interval of the mean together with the test</td></tr>
+      <tr><td><code>stats.bootstrap(..., method="percentile", n_resamples=9999, confidence_level=0.95, rng=)</code></td><td>explicit method (default BCa); more resamples only reduce simulation noise; <code>rng</code> reproduces the interval</td></tr>
+      <tr><td><code>stats.ttest_ind(a, b, equal_var=False)</code></td><td>Welch; the default (<code>True</code>) pools the variances</td></tr>
+      <tr><td><code>alternative="two-sided" | "greater" | "less"</code></td><td>chosen in advance; default two-sided</td></tr>
+      <tr><td><code>stats.chi2_contingency(t)</code> then <code>.expected_freq</code></td><td>Yates' correction for 2 x 2 by default (<code>correction=False</code> to switch off)</td></tr>
+      <tr><td><code>stats.chisquare(f_obs, f_exp=)</code></td><td>expected counts must have the same total as the observed</td></tr>
+      <tr><td><code>multipletests(p, method=)[0]</code> / <code>[1]</code></td><td>rejections / adjusted p-values (compare with \( \alpha \))</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Exam-style code tasks</h3>
+  <details class="reveal task">
+    <summary>Task 1. Given an array <code>x</code> of 40 measurements, write code for a 99 % confidence interval of the mean without using <code>stats.t.interval</code>.</summary>
+    <pre class="code"><code>n = len(x)
+se = x.std(ddof=1) / np.sqrt(n)               # or stats.sem(x)
+t_crit = stats.t.ppf(1 - 0.01 / 2, df=n - 1)   # 0.995 quantile
+low, high = x.mean() - t_crit * se, x.mean() + t_crit * se</code></pre>
+    <p>The usual errors: <code>ddof</code> forgotten (NumPy default 0), <code>ppf(0.99)</code> instead of <code>ppf(0.995)</code> (a two-sided interval leaves \( \alpha/2 \) in each tail), and <code>df=n</code>.</p>
+  </details>
+  <details class="reveal task">
+    <summary>Task 2. Test whether the mean absences of the two schools differ, and report the size of the difference.</summary>
+    <pre class="code"><code>a = grades.loc[grades["school"] == "GP", "absences"]
+b = grades.loc[grades["school"] == "MS", "absences"]
+res = stats.ttest_ind(a, b, equal_var=False)
+print(res.pvalue, a.mean() - b.mean(), res.confidence_interval())</code></pre>
+    <p>Welch (independent groups, unequal sizes), <code>equal_var=False</code>, and report the difference with its interval, not just the p-value.</p>
+  </details>
+  <details class="reveal task">
+    <summary>Task 3. Complete the pipeline: association of <code>address</code> and <code>sex</code>, with a check of the assumption.</summary>
+    <pre class="code"><code>table = pd.crosstab(grades["address"], grades["sex"])
+res = stats.chi2_contingency(table)
+print(res.pvalue, res.expected_freq.min() &gt;= 5)</code></pre>
+    <p>The table comes from <code>pd.crosstab</code>; <code>expected_freq.min() &gt;= 5</code> checks the validity condition.</p>
+  </details>
+  <details class="reveal task">
+    <summary>Task 4. You ran 12 Welch tests and obtained the list <code>p</code>. Which of the 12 claims survive at \( \alpha=0.05 \) under (a) Bonferroni (b) BH, and which correction would you choose for a first screen?</summary>
+    <pre class="code"><code>reject_bonf = multipletests(p, alpha=0.05, method="bonferroni")[0]    # p &lt; 0.05/12 = 0.00417
+reject_bh = multipletests(p, alpha=0.05, method="fdr_bh")[0]          # largest k with p_(k) &lt;= k*0.05/12</code></pre>
+    <p>For a first screen whose discoveries will be checked afterwards, BH (more power, controls the share of false discoveries). If any single false claim is costly, Bonferroni.</p>
+  </details>
+
+  <div class="callout key"><strong class="callout-title">The ten sentences to be able to say</strong>
+    <ol class="steps">
+      <li>The sample mean is unbiased with standard error \( \sigma/\sqrt n \), estimated by \( s/\sqrt n \).</li>
+      <li>The CLT makes the mean approximately normal for large \( n \); more skew needs larger \( n \).</li>
+      <li>A 95 % interval \( \bar x\pm t_{0.975,n-1}s/\sqrt n \): 95 % of intervals built this way contain \( \mu \), not "\( \mu \) is inside with 95 % probability".</li>
+      <li>G3 = 0 means "left before the final", so those rows are removed before testing the final grade.</li>
+      <li>The bootstrap resamples with replacement and reads quantiles; it cannot fix a bad sample or invent values.</li>
+      <li>A p-value is \( P(\text{result at least this extreme}\mid H_0) \); it is not \( P(H_0) \), and a large p does not prove \( H_0 \).</li>
+      <li>Type I error has probability \( \alpha \); power is \( 1-\beta \) and grows with n and effect size.</li>
+      <li>Use Welch (<code>equal_var=False</code>); report the difference and its interval, since significance is not size.</li>
+      <li>\( \chi^2=\sum(O-E)^2/E \), \( E=R_iC_j/n \), df \( =(r-1)(c-1) \) (or \( k-1 \)), all \( E\ge5 \).</li>
+      <li>\( m \) tests give \( 1-(1-\alpha)^m \); Bonferroni tests at \( \alpha/m \) (FWER), Benjamini-Hochberg compares \( p_{(k)} \) with \( k\alpha/m \) (FDR).</li>
+    </ol></div>
+
+  <div class="quiz" data-section="s9"></div>
+</section>
+
+</main>
+<script src="../assets/manifest.js"></script>
+<script src="../assets/app.js"></script>
+<script>
+VNP.onReady(function () {
+  const S = VNP.stats;
+  const $ = (sel, root) => (root || document).querySelector(sel);
+
+  /* ---------- shared populations ---------- */
+  const BIKE = [3305,1516,1144,1045,1024,931,934,864,817,707,602,569,501,410,383,337,304,234,242,223,181,150,154,135,98,94,75,78,58,48,31,36,46,35,28,19,8,5,6,2];
+  const popCache = {};
+  function getPop(kind) {
+    if (popCache[kind]) return popCache[kind];
+    const r = S.rng(99), N = 20000, a = new Array(N);
+    if (kind === 'bike') {
+      const tot = BIKE.reduce((x, y) => x + y, 0), cum = []; let c = 0;
+      BIKE.forEach(v => { c += v / tot; cum.push(c); });
+      for (let i = 0; i < N; i++) { const u = r(); let b = 0; while (b < cum.length - 1 && cum[b] < u) b++; a[i] = (b + r()) * 25; }
+    } else if (kind === 'logn') {
+      for (let i = 0; i < N; i++) a[i] = 40 * Math.exp(1.2 * S.randn(r));
+    } else {
+      for (let i = 0; i < N; i++) a[i] = r() * 1000;
+    }
+    const mu = S.mean(a), sigma = S.sd(a, 0);
+    const gamma = a.reduce((t, x) => t + Math.pow((x - mu) / sigma, 3), 0) / N;
+    return (popCache[kind] = { a, mu, sigma, gamma, med: S.median(a) });
+  }
+  const skewOf = arr => { const m = S.mean(arr), s = S.sd(arr, 0); return s > 0 ? arr.reduce((t, x) => t + Math.pow((x - m) / s, 3), 0) / arr.length : 0; };
+  function drawSample(a, n, rnd) { const out = new Array(n); for (let i = 0; i < n; i++) out[i] = a[Math.floor(rnd() * a.length)]; return out; }
+
+  /* ---------- w-sampling ---------- */
+  (function () {
+    const root = $('#w-sampling'); if (!root) return;
+    const plot = VNP.plot($('.plot-host', root), { w: 640, h: 300, x: [0, 1], y: [0, 1], xlabel: 'value of the statistic', ylabel: 'samples', xticks: 6, yticks: 4 });
+    let seed = 11;
+    VNP.widget(root, function (v, el, action) {
+      if (action === 'resample') seed = Math.floor(Math.random() * 1e9);
+      const P = getPop(v.pop), rnd = S.rng(seed), n = Math.max(1, v.n | 0), D = Math.max(50, v.draws | 0);
+      const st = new Array(D);
+      for (let d = 0; d < D; d++) { const s = drawSample(P.a, n, rnd); st[d] = v.stat === 'median' ? S.median(s) : S.mean(s); }
+      const lo = S.min(st), hi = S.max(st), pad = (hi - lo) * 0.08 + 1e-6;
+      const dom = [lo - pad, hi + pad], bins = 40, w = (dom[1] - dom[0]) / bins;
+      const hist = S.histogram(st, bins, dom);
+      const se = P.sigma / Math.sqrt(n);
+      let ymax = Math.max.apply(null, hist.map(h => h[2]));
+      if (v.overlay && v.stat === 'mean') ymax = Math.max(ymax, D * w * S.normalPdf(P.mu, P.mu, se));
+      plot.domain({ x: dom, y: [0, ymax * 1.15 + 1] });
+      plot.clear();
+      plot.bars(hist, { color: 'var(--c1)', gap: 1 });
+      if (v.overlay && v.stat === 'mean') plot.fn(x => D * w * S.normalPdf(x, P.mu, se), { from: dom[0], to: dom[1], n: 200, color: 'var(--c2)', width: 2 });
+      if (P.mu >= dom[0] && P.mu <= dom[1]) plot.vline(P.mu, { color: 'var(--ink)', label: 'mu' });
+      if (v.stat === 'median' && P.med >= dom[0] && P.med <= dom[1]) plot.vline(P.med, { color: 'var(--c3)', label: 'pop. median' });
+      VNP.out(el, { mu: P.mu, sigma: P.sigma, simse: S.sd(st, 0), se: se, skew: skewOf(st), pskew: P.gamma / Math.sqrt(n) }, 2);
+    });
+  })();
+
+  /* ---------- w-ci ---------- */
+  (function () {
+    const root = $('#w-ci'); if (!root) return;
+    const plot = VNP.plot($('.plot-host', root), { w: 640, h: 300, x: [-1, 100], y: [0, 1], xlabel: 'sample 1 to 100', ylabel: 'rentals / value', xticks: 5, yticks: 5 });
+    let seed = 5;
+    VNP.widget(root, function (v, el, action) {
+      if (action === 'resample') seed = Math.floor(Math.random() * 1e9);
+      const P = getPop(v.pop), rnd = S.rng(seed), n = Math.max(3, v.n | 0), level = +v.level || 0.95;
+      const tc = S.tInv(1 - (1 - level) / 2, n - 1), R = 2000;
+      let cov = 0, hwSum = 0; const shown = [];
+      for (let i = 0; i < R; i++) {
+        const s = drawSample(P.a, n, rnd), m = S.mean(s), h = tc * S.sd(s, 1) / Math.sqrt(n);
+        const ok = Math.abs(m - P.mu) <= h; if (ok) cov++; hwSum += h;
+        if (i < 100) shown.push([m, h, ok]);
+      }
+      let lo = P.mu, hi = P.mu;
+      shown.forEach(s => { lo = Math.min(lo, s[0] - s[1]); hi = Math.max(hi, s[0] + s[1]); });
+      const pad = (hi - lo) * 0.06 + 1e-6;
+      plot.domain({ x: [-1, 100], y: [lo - pad, hi + pad] });
+      plot.clear();
+      plot.hline(P.mu, { color: 'var(--ink)', label: 'mu' });
+      let miss = 0;
+      shown.forEach((s, i) => { if (!s[2]) miss++; plot.seg(i, s[0] - s[1], i, s[0] + s[1], { color: s[2] ? 'var(--c1)' : 'var(--c2)', width: 2 }); });
+      VNP.out(el, { miss: miss + ' of 100', cov: (100 * cov / R).toFixed(1) + ' %', nom: (100 * level).toFixed(0) + ' %', tcrit: tc, hw: hwSum / R }, 2);
+    });
+  })();
+
+  /* ---------- w-boot ---------- */
+  (function () {
+    const root = $('#w-boot'); if (!root) return;
+    const X = [4, 2, 6, 0, 0, 6, 0, 2, 0, 0, 2, 0], n = X.length;
+    const box = (val, cnt) => {
+      const d = document.createElement('div');
+      d.style.cssText = 'min-width:34px;padding:5px 8px;border-radius:6px;text-align:center;font:700 14px var(--mono);position:relative;border:1px solid var(--line);' + (cnt === 0 ? 'opacity:.3;' : 'background:var(--accent-soft);');
+      d.textContent = val;
+      if (cnt && cnt > 1) { const b = document.createElement('span'); b.textContent = '×' + cnt; b.style.cssText = 'position:absolute;top:-9px;right:-6px;font:700 11px var(--mono);background:var(--warn);color:var(--surface);border-radius:8px;padding:0 5px'; d.appendChild(b); }
+      return d;
+    };
+    const plot = VNP.plot($('.plot-host', root), { w: 640, h: 260, x: [0, 8], y: [0, 1], xlabel: 'statistic on the resample', ylabel: 'resamples', xticks: 8, yticks: 4 });
+    const orig = $('.boot-orig', root), last = $('.boot-last', root);
+    X.forEach(x => orig.appendChild(box(x, 1)));
+    let boot = [], lastCounts = null, lastStat = null, curStat = 'mean';
+    const rnd = S.rng(2026);
+    const statFn = (a, kind) => kind === 'median' ? S.median(a) : S.mean(a);
+    function oneResample(kind) {
+      const counts = new Array(n).fill(0), s = [];
+      for (let i = 0; i < n; i++) { const j = Math.floor(rnd() * n); counts[j]++; s.push(X[j]); }
+      lastCounts = counts; lastStat = statFn(s, kind); boot.push(lastStat);
+    }
+    VNP.widget(root, function (v, el, action) {
+      if (v.stat !== curStat) { curStat = v.stat; boot = []; lastCounts = null; lastStat = null; }
+      if (action === 'reset') { boot = []; lastCounts = null; lastStat = null; }
+      if (action === 'one') oneResample(v.stat);
+      if (action === 'hundred') for (let i = 0; i < 100; i++) oneResample(v.stat);
+      if (action === 'thousand') for (let i = 0; i < 1000; i++) oneResample(v.stat);
+      last.innerHTML = '';
+      if (lastCounts) X.forEach((x, i) => last.appendChild(box(x, lastCounts[i])));
+      else { const t = document.createElement('span'); t.style.cssText = 'color:var(--ink-3);font-size:13px'; t.textContent = 'press "Draw 1 resample"'; last.appendChild(t); }
+      const obs = statFn(X, v.stat);
+      const hist = S.histogram(boot, 32, [0, 8]);
+      const ymax = Math.max(1, Math.max.apply(null, hist.map(h => h[2])));
+      plot.domain({ x: [0, 8], y: [0, ymax * 1.15] });
+      plot.clear();
+      plot.bars(hist, { color: 'var(--c6)', gap: 1 });
+      plot.vline(obs, { color: 'var(--ink)', label: 'sample' });
+      let ci = '-', bse = '-';
+      if (boot.length >= 30) {
+        const lo = S.quantile(boot, 0.025), hi = S.quantile(boot, 0.975);
+        ci = '[' + lo.toFixed(2) + ', ' + hi.toFixed(2) + ']'; bse = S.sd(boot, 1).toFixed(3);
+        plot.vline(lo, { color: 'var(--c2)' }); plot.vline(hi, { color: 'var(--c2)' });
+      }
+      let tci = 'n/a';
+      if (v.stat === 'mean') { const se = S.sd(X, 1) / Math.sqrt(n), t = S.tInv(0.975, n - 1), m = S.mean(X); tci = '[' + (m - t * se).toFixed(2) + ', ' + (m + t * se).toFixed(2) + ']'; }
+      VNP.out(el, { count: String(boot.length), obs: obs.toFixed(2), last: lastStat == null ? '-' : lastStat.toFixed(2), bse: bse, ci: ci, tci: tci }, 2);
+    });
+  })();
+
+  /* ---------- w-ttest ---------- */
+  (function () {
+    const root = $('#w-ttest'); if (!root) return;
+    const plot = VNP.plot($('.plot-host', root), { w: 640, h: 260, x: [-5, 5], y: [0, 0.45], xlabel: 't', ylabel: 'density', xticks: 9, yticks: 4 });
+    const f = (x, d) => (isFinite(x) ? x.toFixed(d) : '-');
+    const fp = p => (!isFinite(p) ? '-' : p < 1e-4 ? p.toExponential(2) : p.toFixed(4));
+    const setv = (name, val) => { const e = $('[name=' + name + ']', root); if (e) e.value = val; };
+    const num = name => { const e = $('[name=' + name + ']', root); return e ? parseFloat(e.value) : NaN; };
+    VNP.widget(root, function (v, el, action) {
+      if (action === 'load-one') { setv('mode', 'one'); setv('alt', 'two'); setv('n1', 634); setv('m1', 12.1877); setv('s1', 2.6918); setv('mu0', 10); }
+      if (action === 'load-welch') { setv('mode', 'welch'); setv('alt', 'two'); setv('n1', 422); setv('m1', 12.6066); setv('s1', 2.5561); setv('n2', 212); setv('m2', 11.3538); setv('s2', 2.7661); }
+      const mode = $('[name=mode]', root).value, alt = $('[name=alt]', root).value, alpha = parseFloat($('[name=alpha]', root).value) || 0.05;
+      $('.t-two', root).style.display = mode === 'one' ? 'none' : '';
+      $$one(root, '.t-one', mode === 'one');
+      const n1 = num('n1'), m1 = num('m1'), s1 = num('s1'), mu0 = num('mu0'), n2 = num('n2'), m2 = num('m2'), s2 = num('s2');
+      let est, se, df, t;
+      const bad = !(n1 >= 2) || !(s1 >= 0) || !isFinite(m1) || (mode === 'one' ? !isFinite(mu0) : (!(n2 >= 2) || !(s2 >= 0) || !isFinite(m2)));
+      plot.clear();
+      if (bad) { VNP.out(el, { est: '-', se: '-', t: '-', df: '-', p: '-', ci: '-', verdict: 'check the inputs' }); return; }
+      if (mode === 'one') { est = m1; se = s1 / Math.sqrt(n1); df = n1 - 1; t = (m1 - mu0) / se; }
+      else if (mode === 'welch') {
+        est = m1 - m2; const a = s1 * s1 / n1, b = s2 * s2 / n2; se = Math.sqrt(a + b);
+        df = (a + b) * (a + b) / ((a * a) / (n1 - 1) + (b * b) / (n2 - 1)); t = est / se;
+      } else {
+        est = m1 - m2; const sp2 = ((n1 - 1) * s1 * s1 + (n2 - 1) * s2 * s2) / (n1 + n2 - 2);
+        se = Math.sqrt(sp2 * (1 / n1 + 1 / n2)); df = n1 + n2 - 2; t = est / se;
+      }
+      if (!(se > 0) || !isFinite(t)) { VNP.out(el, { est: f(est, 3), se: '0', t: '-', df: f(df, 1), p: '-', ci: '-', verdict: 'SE is zero' }); return; }
+      let p;
+      if (alt === 'two') p = 2 * S.tCdf(-Math.abs(t), df); else if (alt === 'greater') p = S.tCdf(-t, df); else p = S.tCdf(t, df);
+      p = Math.min(1, Math.max(0, p));
+      const tc = S.tInv(1 - alpha / 2, df);
+      const ext = Math.max(4, Math.abs(t) * 1.15), ymax = S.tPdf(0, df) * 1.12;
+      plot.domain({ x: [-ext, ext], y: [0, ymax] });
+      plot.clear();
+      const pts = (a, b) => S.linspace(a, b, 80).map(x => [x, S.tPdf(x, df)]);
+      if (alt === 'two') { plot.area(pts(Math.abs(t), ext), { color: 'var(--bad)', opacity: 0.4 }); plot.area(pts(-ext, -Math.abs(t)), { color: 'var(--bad)', opacity: 0.4 }); }
+      else if (alt === 'greater') plot.area(pts(t, ext), { color: 'var(--bad)', opacity: 0.4 });
+      else plot.area(pts(-ext, t), { color: 'var(--bad)', opacity: 0.4 });
+      plot.fn(x => S.tPdf(x, df), { from: -ext, to: ext, n: 240, color: 'var(--c1)', width: 2 });
+      plot.vline(t, { color: 'var(--ink)', label: 't = ' + t.toFixed(2) });
+      if (alt === 'two') { plot.vline(tc, { color: 'var(--ink-3)' }); plot.vline(-tc, { color: 'var(--ink-3)' }); }
+      const ci = '[' + (est - tc * se).toFixed(3) + ', ' + (est + tc * se).toFixed(3) + ']';
+      VNP.out(el, { est: f(est, 3), se: f(se, 4), t: f(t, 3), df: f(df, mode === 'welch' ? 2 : 0), p: fp(p), ci: ci, verdict: p < alpha ? 'reject H0' : 'do not reject H0' });
+    });
+    function $$one(r, sel, show) { Array.prototype.forEach.call(r.querySelectorAll(sel), e => { e.style.display = show ? '' : 'none'; }); }
+  })();
+
+  /* ---------- w-chi ---------- */
+  (function () {
+    const root = $('#w-chi'); if (!root) return;
+    const plot = VNP.plot($('.plot-host', root), { w: 640, h: 240, x: [0, 12], y: [0, 0.5], xlabel: 'chi-squared', ylabel: 'density', xticks: 7, yticks: 4 });
+    const mk = (cls, val, w) => { const i = document.createElement('input'); i.type = 'number'; i.min = '0'; i.step = '1'; i.value = val; i.className = cls; i.style.cssText = 'width:' + (w || 76) + 'px'; return i; };
+    const grid = $('.c-grid', root), ggrid = $('.g-grid', root);
+    const cells = [];
+    for (let i = 0; i < 3; i++) {
+      const tr = document.createElement('tr'); const th = document.createElement('th'); th.textContent = 'row ' + (i + 1); tr.appendChild(th); cells[i] = [];
+      for (let j = 0; j < 3; j++) { const td = document.createElement('td'); const inp = mk('cell', 0); cells[i][j] = { td, inp }; td.appendChild(inp); tr.appendChild(td); }
+      grid.appendChild(tr);
+    }
+    const obsI = [], ratI = [];
+    ['category 1', 'category 2', 'category 3', 'category 4'].forEach((lab, i) => {
+      const tr = document.createElement('tr'); const th = document.createElement('th'); th.textContent = lab; tr.appendChild(th);
+      const a = document.createElement('td'), b = document.createElement('td'); obsI[i] = mk('obs', 0); ratI[i] = mk('rat', 1);
+      a.appendChild(obsI[i]); b.appendChild(ratI[i]); tr.appendChild(a); tr.appendChild(b); ggrid.appendChild(tr);
+    });
+    const setTable = (M) => { cells.forEach((row, i) => row.forEach((c, j) => { c.inp.value = (M[i] && M[j] !== undefined && M[i][j] !== undefined) ? M[i][j] : 0; })); };
+    const sel = n => $('[name=' + n + ']', root);
+    setTable([[78, 344], [109, 103]]);
+
+    function gammaQ(a, x) {
+      if (x <= 0) return 1;
+      if (x < a + 1) return 1 - S.gammaInc(a, x);
+      let b = x + 1 - a, c = 1e300, d = 1 / b, h = d;
+      for (let i = 1; i < 400; i++) {
+        const an = -i * (i - a); b += 2; d = an * d + b; if (Math.abs(d) < 1e-300) d = 1e-300;
+        c = b + an / c; if (Math.abs(c) < 1e-300) c = 1e-300; d = 1 / d; const del = d * c; h *= del; if (Math.abs(del - 1) < 1e-14) break;
+      }
+      return Math.exp(-x + a * Math.log(x) - S.lgamma(a)) * h;
+    }
+    const fp = p => (!isFinite(p) ? '-' : p < 1e-4 ? p.toExponential(2) : p.toFixed(4));
+
+    VNP.widget(root, function (v, el, action) {
+      if (action === 'p-school') { sel('mode').value = 'ind'; sel('rows').value = '2'; sel('cols').value = '2'; setTable([[78, 344], [109, 103]]); }
+      if (action === 'p-sex') { sel('mode').value = 'ind'; sel('rows').value = '2'; sel('cols').value = '2'; setTable([[32, 344], [32, 226]]); }
+      if (action === 'p-three') { sel('mode').value = 'ind'; sel('rows').value = '3'; sel('cols').value = '2'; setTable([[20, 30], [30, 20], [10, 40]]); }
+      if (action === 'p-mendel') { sel('mode').value = 'gof'; [315, 101, 108, 32].forEach((x, i) => { obsI[i].value = x; ratI[i].value = [9, 3, 3, 1][i]; }); }
+      const mode = sel('mode').value, R = +sel('rows').value, C = +sel('cols').value, yates = sel('yates').checked;
+      Array.prototype.forEach.call(root.querySelectorAll('.c-ind'), e => { e.style.display = mode === 'ind' ? '' : 'none'; });
+      Array.prototype.forEach.call(root.querySelectorAll('.c-gof'), e => { e.style.display = mode === 'gof' ? '' : 'none'; });
+      cells.forEach((row, i) => row.forEach((c, j) => { c.td.style.visibility = (i < R && j < C) ? 'visible' : 'hidden'; }));
+      const expBox = $('.c-exp', root);
+      let O = [], E = [], df = 0, chi = NaN, ok = true;
+      if (mode === 'ind') {
+        for (let i = 0; i < R; i++) { O[i] = []; for (let j = 0; j < C; j++) { const x = parseFloat(cells[i][j].inp.value); O[i][j] = isFinite(x) && x >= 0 ? x : 0; } }
+        const rt = O.map(r => r.reduce((a, b) => a + b, 0)), ct = []; for (let j = 0; j < C; j++) ct[j] = O.reduce((a, r) => a + r[j], 0);
+        const n = rt.reduce((a, b) => a + b, 0);
+        if (n === 0 || rt.some(x => x === 0) || ct.some(x => x === 0)) ok = false;
+        else {
+          df = (R - 1) * (C - 1); chi = 0; const useY = yates && R === 2 && C === 2;
+          for (let i = 0; i < R; i++) { E[i] = []; for (let j = 0; j < C; j++) { E[i][j] = rt[i] * ct[j] / n; let d = Math.abs(O[i][j] - E[i][j]); if (useY) d = Math.max(0, d - 0.5); chi += d * d / E[i][j]; } }
+        }
+      } else {
+        const o = obsI.map(i => Math.max(0, parseFloat(i.value) || 0)), q = ratI.map(i => Math.max(0, parseFloat(i.value) || 0));
+        const idx = [0, 1, 2, 3].filter(i => q[i] > 0), n = idx.reduce((a, i) => a + o[i], 0), qs = idx.reduce((a, i) => a + q[i], 0);
+        if (idx.length < 2 || n === 0) ok = false;
+        else { df = idx.length - 1; chi = 0; E = [idx.map(i => n * q[i] / qs)]; O = [idx.map(i => o[i])]; idx.forEach((i, k) => { chi += Math.pow(o[i] - E[0][k], 2) / E[0][k]; }); }
+      }
+      plot.clear();
+      if (!ok) { VNP.out(el, { chi: '-', df: '-', p: '-', minE: '-', verdict: 'need non-zero totals' }); expBox.textContent = ''; return; }
+      const p = Math.min(1, Math.max(0, gammaQ(df / 2, chi / 2)));
+      const flat = E.reduce((a, r) => a.concat(r), []), minE = Math.min.apply(null, flat);
+      const xmax = Math.max(12, chi * 1.2, df + 8), x0 = df === 1 ? 0.1 : 0.001;
+      const ymax = df === 1 ? 1.3 : S.chi2Pdf(Math.max(df - 2, 0.001), df) * 1.2 + 0.02;
+      plot.domain({ x: [0, xmax], y: [0, df === 2 ? 0.55 : ymax] });
+      plot.clear();
+      plot.area(S.linspace(chi, xmax, 100).map(x => [x, S.chi2Pdf(x, df)]), { color: 'var(--bad)', opacity: 0.4 });
+      plot.fn(x => S.chi2Pdf(x, df), { from: x0, to: xmax, n: 240, color: 'var(--c1)', width: 2 });
+      plot.vline(chi, { color: 'var(--ink)', label: 'chi2 = ' + chi.toFixed(2) });
+      const crit = [3.841, 5.991, 7.815, 9.488, 11.07, 12.59][Math.min(df, 6) - 1];
+      if (df <= 6 && crit < xmax) plot.vline(crit, { color: 'var(--ink-3)' });
+      VNP.out(el, { chi: chi.toFixed(2), df: String(df), p: fp(p), minE: minE.toFixed(1) + (minE < 5 ? ' (< 5!)' : ''), verdict: p < 0.05 ? 'reject H0' : 'do not reject H0' });
+      expBox.innerHTML = '<strong>Expected counts:</strong> ' + E.map(r => '[' + r.map(x => x.toFixed(1)).join(', ') + ']').join(' &nbsp; ') + (minE < 5 ? ' &nbsp;<span class="chip bad">an expected count is below 5: the approximation is unreliable</span>' : '');
+    });
+  })();
+
+  /* ---------- w-mc ---------- */
+  (function () {
+    const root = $('#w-mc'); if (!root) return;
+    const hosts = root.querySelectorAll('.plot-host');
+    const curve = VNP.plot(hosts[0], { w: 640, h: 200, x: [0, 100], y: [0, 1], xlabel: 'number of tests m', ylabel: 'P(at least one false rejection)', xticks: 11, yticks: 5 });
+    const noise = VNP.plot(hosts[1], { w: 640, h: 260, x: [0, 11], y: [0, 0.4], xlabel: 'rank k of the p-value (p above 0.4 is drawn at 0.4)', ylabel: 'p-value', xticks: 6, yticks: 4 });
+    let last = null, runs = 0, fpRuns = 0;
+    function simulate(m) {
+      const r = S.rng(Math.floor(Math.random() * 2e9)), ps = [];
+      for (let k = 0; k < m; k++) {
+        const a = [], b = [];
+        for (let i = 0; i < 30; i++) { a.push(S.randn(r)); b.push(S.randn(r)); }
+        const va = S.variance(a, 1) / 30, vb = S.variance(b, 1) / 30, se = Math.sqrt(va + vb);
+        const t = se > 0 ? (S.mean(a) - S.mean(b)) / se : 0, df = (va + vb) * (va + vb) / (va * va / 29 + vb * vb / 29);
+        ps.push(2 * S.tCdf(-Math.abs(t), df));
+      }
+      return ps.sort((x, y) => x - y);
+    }
+    VNP.widget(root, function (v, el, action) {
+      const m = Math.max(1, v.m | 0), alpha = +v.alpha || 0.05;
+      if (action === 'noise') { last = { m: m, alpha: alpha, ps: simulate(m) }; runs++; if (last.ps[0] < alpha) fpRuns++; }
+      const fw = 1 - Math.pow(1 - alpha, m);
+      curve.clear();
+      curve.hline(alpha, { color: 'var(--ink-3)' });
+      curve.fn(x => 1 - Math.pow(1 - alpha, x), { from: 0, to: 100, n: 200, color: 'var(--c1)', width: 2 });
+      curve.dots([[m, fw]], { r: 6, color: 'var(--c2)' });
+      curve.text(Math.min(m + 2, 80), Math.min(fw, 0.92) - 0.07, (100 * fw).toFixed(1) + ' %', { anchor: 'start', color: 'var(--ink)', weight: 700 });
+      noise.domain({ x: [0, (last ? last.m : m) + 1], y: [0, 0.4] });
+      noise.clear();
+      let rawN = '-', bonN = '-', bhN = '-';
+      if (last) {
+        const ps = last.ps, M = last.m, a = last.alpha;
+        noise.hline(a, { color: 'var(--c5)', label: 'alpha' });
+        noise.hline(a / M, { color: 'var(--c2)', label: 'alpha/m' });
+        noise.line(ps.map((_, k) => [k + 1, (k + 1) * a / M]), { color: 'var(--c1)', width: 2 });
+        noise.dots(ps.map((p, k) => [k + 1, Math.min(p, 0.4)]), { r: 4, color: (pt, i) => ps[i] < a ? 'var(--bad)' : 'var(--ink)' });
+        let kmax = 0; ps.forEach((p, k) => { if (p <= (k + 1) * a / M) kmax = k + 1; });
+        rawN = ps.filter(p => p < a).length + ' of ' + M; bonN = ps.filter(p => p < a / M).length + ' of ' + M; bhN = kmax + ' of ' + M;
+      } else noise.text(0.5, 0.2, 'press the button to run m tests on pure noise', { anchor: 'start', color: 'var(--ink-3)' });
+      VNP.out(el, { fwer: (100 * fw).toFixed(1) + ' %', bonf: (alpha / m).toPrecision(2), raw: rawN, bon: bonN, bh: bhN, runs: fpRuns + ' of ' + runs });
+    });
+  })();
+});
+</script>
+</body>
+</html>

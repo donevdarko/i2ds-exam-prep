@@ -1,0 +1,1247 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lab 1 · Volunteer events — I2DS exam prep</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-page="lab1">
+<main class="page">
+
+<header class="page-head">
+  <p class="eyebrow">Laboratory exercise 1</p>
+  <h1>Volunteer events: scrape, join, describe, test</h1>
+  <p class="lede">One small data-science project from raw web pages to statistical decisions: collect 192 events from a paginated site, add a second source that loads with JavaScript, describe the table, and answer four questions with a t-test, a Welch test, a chi-squared test of independence and a goodness-of-fit test. The written exam asks tasks of exactly this kind, so every sub-task below is solved, explained and ready to be tried first.</p>
+</header>
+
+<div class="callout key">
+  <strong class="callout-title">What you must be able to do</strong>
+  <ul>
+    <li>Scrape a paginated catalogue: parse one card, follow the <code>a.next</code> link until it disappears, and check the result against the totals the site states.</li>
+    <li>Read numbers out of sentences with regular expressions and handle optional fields (missing value, not an error).</li>
+    <li>Collect a table that JavaScript fills in (Playwright), then join it to the first table with <code>validate="one_to_one"</code> and deal with a duplicated key.</li>
+    <li>Give every column the right type (nominal, ordinal, discrete, continuous) and describe centre, spread and shape; choose mean or median.</li>
+    <li>Find out whether missingness depends on another column, and repair a column quoted in two units.</li>
+    <li>Run, state and interpret a one-sample t-test, Welch's t-test, a chi-squared independence test and a goodness-of-fit test with confidence intervals (including a percentile bootstrap), at \( \alpha = 0.05 \).</li>
+  </ul>
+</div>
+
+<section id="s1">
+  <h2>The scenario, the data and what is tested</h2>
+
+  <p><strong>Volunteer Green</strong> is a (synthetic) platform that runs clean-up, planting and restoration events across Macedonia. Its website is a stored snapshot in <code>data/site</code>; the notebook starts a small web server on the loopback address (<code>127.0.0.1</code>, free port chosen by the system) so that every <code>requests</code> call stays on your machine and the notebook runs without internet. The site has three kinds of pages:</p>
+  <ul>
+    <li><code>catalogue/page-1.html … page-16.html</code>, the events, twelve cards per page, each page links to the next one with <code>a.next</code>;</li>
+    <li><code>index.html</code>, the home page, which <em>states three claims</em> that Tasks 4 and 5 test: "58 volunteers on average" and "45 % easy, 35 % moderate, 20 % demanding", and which links to the surveys page;</li>
+    <li><code>surveys.html</code>, the litter counts, whose table is built by JavaScript half a second after the page opens, so plain <code>requests</code> sees an empty table.</li>
+  </ul>
+
+  <h3>Every column</h3>
+  <table class="tbl compact">
+    <thead><tr><th>Column</th><th>Meaning</th><th>Type to give it</th><th>Source</th></tr></thead>
+    <tbody>
+      <tr><th><code>event_id</code></th><th class="">identifier of the event (the join key)</th><td>identifier: integer, never summarised</td><td>catalogue, <code>data-id</code></td></tr>
+      <tr><th><code>activity</code></th><td>"Flower beds", "Tree planting", …</td><td>categorical, nominal</td><td>catalogue</td></tr>
+      <tr><th><code>kind</code></th><td>Clean-up, Planting, Restoration</td><td>categorical, nominal</td><td>catalogue</td></tr>
+      <tr><th><code>city</code></th><td>Skopje, Tetovo, Bitola, Ohrid, Prilep, Kumanovo</td><td>categorical, nominal</td><td>catalogue</td></tr>
+      <tr><th><code>area</code></th><td>size of the site <em>as quoted</em>, number only</td><td>quantitative, continuous (but two units!)</td><td>catalogue</td></tr>
+      <tr><th><code>unit</code></th><td><code>ha</code> or <code>m²</code>, the unit of <code>area</code></td><td>categorical, nominal</td><td>catalogue</td></tr>
+      <tr><th><code>volunteers</code></th><td>turnout: people who took part; <strong>optional</strong> (47 missing)</td><td>quantitative, discrete (count); nullable <code>Int64</code></td><td>catalogue</td></tr>
+      <tr><th><code>difficulty</code></th><td>Easy &lt; Moderate &lt; Demanding</td><td>categorical, <strong>ordinal</strong> (ordered categories)</td><td>catalogue</td></tr>
+      <tr><th><code>day</code></th><td>Weekday or Weekend</td><td>categorical, nominal</td><td>catalogue</td></tr>
+      <tr><th><code>audience</code></th><td>Adults only or Family-friendly</td><td>categorical, nominal</td><td>catalogue</td></tr>
+      <tr><th><code>leaders</code></th><td>number of team leaders; <strong>optional</strong> (22 missing)</td><td>quantitative, discrete; nullable <code>Int64</code></td><td>catalogue</td></tr>
+      <tr><th><code>by_partner</code></th><td>True if a partner group organised the event, False if the platform did</td><td>categorical, nominal (two values)</td><td>catalogue</td></tr>
+      <tr><th><code>litter</code>, <code>plastic</code>, <code>butts</code></th><td>pieces of litter / plastic / cigarette butts counted on a sample plot a week before the event</td><td>quantitative, discrete (counts)</td><td>surveys page</td></tr>
+      <tr><th><code>area_ha</code></th><td>added in 3.3: every area in hectares</td><td>quantitative, continuous</td><td>derived</td></tr>
+    </tbody>
+  </table>
+
+  <h3>What the lab tests, task by task</h3>
+  <table class="tbl compact">
+    <thead><tr><th>Task</th><th>Skill</th><th>Where it is taught on this site</th></tr></thead>
+    <tbody>
+      <tr><th>1 Collect the events</th><td>HTTP requests, parsing HTML with CSS selectors, regular expressions, following pagination, validating against stated totals</td><td><a href="../auditory/a1.html">Auditory 1</a> (data gathering) and <a href="../lectures/l2.html">Lecture 2</a> (acquiring data)</td></tr>
+      <tr><th>2 Add the surveys</th><td>pages that need JavaScript (Playwright), <code>merge</code> with <code>validate</code>, duplicates, outer join with <code>indicator</code></td><td><a href="../auditory/a1.html">Auditory 1</a>, <a href="../lectures/l2.html">Lecture 2</a></td></tr>
+      <tr><th>3.1–3.2 Types, missing values</th><td>pandas dtypes (<code>category</code>, ordered, <code>Int64</code>), missing-data mechanisms, chi-squared as a diagnostic</td><td><a href="../auditory/a1.html">Auditory 1</a>, <a href="../lectures/l2.html">Lecture 2</a>, <a href="../auditory/a2.html">Auditory 2</a></td></tr>
+      <tr><th>3.3–3.9 Describing</th><td>unit repair, centre/spread/shape, group summaries, correlation (Pearson, Spearman), group-by with a minimum count</td><td><a href="../auditory/a1.html">Auditory 1</a>, <a href="../lectures/l3.html">Lecture 3</a></td></tr>
+      <tr><th>4 Turnout</th><td>one-sample t-test, Welch's two-sample t-test, confidence intervals</td><td><a href="../auditory/a2.html">Auditory 2</a> (statistical inference), <a href="../lectures/l3.html">Lecture 3</a></td></tr>
+      <tr><th>5 Difficulty and audience</th><td>chi-squared independence, goodness of fit, percentile bootstrap</td><td><a href="../auditory/a2.html">Auditory 2</a>, <a href="../lectures/l3.html">Lecture 3</a></td></tr>
+    </tbody>
+  </table>
+
+  <div class="callout tip">
+    <strong class="callout-title">How to use this page</strong>
+    <p>Each sub-task has the statement, a "how to think" box, and a collapsed worked solution with the real code and its real output. Read the statement, close the solution, and write your own cell first. All outputs on this page were produced by running the code on the local snapshot (working directory = the lab folder); the bootstrap intervals use <code>default_rng(2026)</code> exactly as the notebook does.</p>
+  </div>
+
+  <div class="callout warn">
+    <strong class="callout-title">The setup cell contains a hidden lesson</strong>
+    <p>The local server declares <code>.html</code> files as <code>text/html; charset=utf-8</code>. If you start your own server without that line, <code>requests</code> guesses ISO-8859-1 and the sign "m²" arrives as "mÂ²": every area regex then fails with <code>AttributeError: 'NoneType' object has no attribute 'groups'</code>. When a pattern that obviously matches on screen finds nothing, print <code>repr(text)</code> first.</p>
+  </div>
+
+  <div class="quiz" data-section="s1"></div>
+</section>
+
+
+<section id="s2">
+  <h2>Task 1: collect the events</h2>
+
+  <div class="callout def">
+    <strong class="callout-title">Task statement (1)</strong>
+    <p>The first page is <code>catalogue/page-1.html</code> under <code>BASE</code>. Collect every event into a table named <code>events</code>, one row per event, with the columns <code>event_id, activity, kind, city, area, unit, volunteers, difficulty, day, audience, leaders, by_partner</code>. <code>area</code> and <code>unit</code> are copied exactly as the event states them; <code>by_partner</code> is true for a partner-organised event and false for a platform event; a field the event does not state is a missing value. <strong>Report</strong> how many events the platform lists and over how many pages.</p>
+  </div>
+
+  <h3>How to think about it</h3>
+  <ol class="steps">
+    <li><strong>Look at one card first.</strong> Open the page source (or print <code>soup.select_one("article.event")</code>). Every event is <code>article.event</code> with <code>data-id</code>; the fields are children with stable classes: <code>.title</code>, <code>.kind</code>, <code>.city</code>, <code>.turnout</code>, <code>.summary</code>, <code>.difficulty</code>, <code>.day</code>, <code>.audience</code>, <code>.leaders</code>, <code>.organiser</code>. Selecting by class survives a re-ordered page; selecting by position (<code>find_all("p")[2]</code>) does not.</li>
+    <li><strong>Separate required from optional fields.</strong> A required field that is absent means the page changed or the parser is wrong, so raise an error. The turnout and the leaders are optional: no element means <code>None</code>, which pandas turns into <code>NaN</code>. Never turn "not stated" into <code>0</code>.</li>
+    <li><strong>Numbers live inside sentences.</strong> "A site of 12 900 m² to work on.", "60 volunteers took part.", "Led by 1 team leader". Use <code>re.compile</code> with capture groups. The thousands separator is a space, so the pattern for the number is <code>\d[\d .]*</code> and the code removes the spaces before <code>float()</code>. A plain <code>\d+</code> would read "12 900" as 12.</li>
+    <li><strong>Unknown text must fail loudly.</strong> The organiser is exactly one of two sentences; look it up in a dictionary so that a third sentence raises <code>KeyError</code>/<code>ValueError</code> instead of silently becoming <code>False</code>.</li>
+    <li><strong>Follow the pagination, do not hard-code it.</strong> Loop: fetch, parse, look for <code>a.next</code>; if it exists, <code>urljoin(current_url, href)</code> and repeat, otherwise stop. Count the pages in the loop.</li>
+    <li><strong>Validate against what the site states.</strong> The last page says "192 results, showing 181 to 192" and "Page 16 of 16". Your table must reproduce both numbers, and <code>event_id</code> must be unique.</li>
+  </ol>
+
+  <div class="widget" id="w-pages">
+    <div class="widget-title">The scraper loop, one page at a time</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Page <input type="range" name="page" min="1" max="16" step="1" value="1"> <output data-for="page"></output></label>
+        <button class="btn small" type="button" data-action="prev">Previous</button>
+        <button class="btn small" type="button" data-action="next">Follow a.next</button>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="toolbar"></b><span>text in <code>.toolbar</code></span></div>
+        <div class="stat"><b data-out="nxt"></b><span><code>a.next</code> found?</span></div>
+        <div class="stat"><b data-out="pages"></b><span>pages fetched so far</span></div>
+        <div class="stat"><b data-out="rows"></b><span>rows in <code>records</code> so far</span></div>
+        <div class="stat"><b data-out="gaps"></b><span>cards on this page without a turnout</span></div>
+      </div>
+      <p class="note">Each square is one <code>article.event</code> card; the shade marks a card with no <code>.turnout</code> element (missing value). Step to page 16: the link disappears, the loop ends, and the counters show 16 pages and 192 rows, matching "Page 16 of 16" and "192 results".</p>
+    </div>
+  </div>
+
+  <details class="reveal task">
+    <summary>Task 1: parse one card, then follow every page (try it first)</summary>
+    <p>Regexes, helpers and the parser of one card:</p>
+<pre class="code" data-title="Task 1: parsing one event card"><code>AREA_REGEX = re.compile(r"A site of (\d[\d .]*) (ha|m²) to work on")
+TURNOUT_REGEX = re.compile(r"(\d+) volunteers? took part")
+LEADERS_REGEX = re.compile(r"Led by (\d+) team leaders?")
+ORGANISERS = {
+    "Organised by a partner group.": True,
+    "Organised by Volunteer Green.": False,
+}
+
+def required_text(card, selector):
+    element = card.select_one(selector)
+    if element is None:
+        raise ValueError(f"Event {card['data-id']} has no {selector} element.")
+    return element.get_text(strip=True)
+
+def optional_text(card, selector):
+    element = card.select_one(selector)
+    return element.get_text(strip=True) if element else None
+
+def captures(pattern, text):
+    match = pattern.search(text)
+    if match is None:
+        raise ValueError(f"{text!r} does not match {pattern.pattern!r}.")
+    return match.groups()
+
+def optional_count(card, selector, pattern):
+    text = optional_text(card, selector)
+    return None if text is None else int(captures(pattern, text)[0])
+
+def parse_event(card):
+    area, unit = captures(AREA_REGEX, required_text(card, ".summary"))
+    organiser = required_text(card, ".organiser")
+    if organiser not in ORGANISERS:
+        raise ValueError(f"Event {card['data-id']} has an unknown organiser.")
+    return {
+        "event_id": int(card["data-id"]),
+        "activity": required_text(card, ".title"),
+        "kind": required_text(card, ".kind"),
+        "city": required_text(card, ".city"),
+        "area": float(area.replace(" ", "")),
+        "unit": unit,
+        "volunteers": optional_count(card, ".turnout", TURNOUT_REGEX),
+        "difficulty": required_text(card, ".difficulty"),
+        "day": required_text(card, ".day"),
+        "audience": required_text(card, ".audience"),
+        "leaders": optional_count(card, ".leaders", LEADERS_REGEX),
+        "by_partner": ORGANISERS[organiser],
+    }
+
+first_page = requests.get(urljoin(BASE, "catalogue/page-1.html"), timeout=10)
+first_page.raise_for_status()
+parse_event(BeautifulSoup(first_page.text, "lxml").select_one("article.event"))</code></pre>
+<pre class="output">{'event_id': 762809, 'activity': 'Flower beds', 'kind': 'Planting', 'city': 'Skopje',
+ 'area': 12900.0, 'unit': 'm²', 'volunteers': 60, 'difficulty': 'Moderate',
+ 'day': 'Weekday', 'audience': 'Adults only', 'leaders': 4, 'by_partner': True}</pre>
+    <p>The pagination loop and the check against the totals printed on the last page:</p>
+<pre class="code" data-title="Task 1: follow a.next until it is gone"><code>records, url, pages = [], urljoin(BASE, "catalogue/page-1.html"), 0
+while url:
+    page = requests.get(url, timeout=10)
+    page.raise_for_status()
+    soup = BeautifulSoup(page.text, "lxml")
+    records += [parse_event(card) for card in soup.select("article.event")]
+    link = soup.select_one("a.next")
+    url = urljoin(url, link["href"]) if link else None
+    pages += 1
+
+events = pd.DataFrame(records)
+print(pages, events.shape, events["event_id"].is_unique)
+print(soup.select_one(".toolbar").get_text(),
+      soup.select_one(".pagination span:not(.pager-disabled)").get_text())</code></pre>
+<pre class="output">16 (192, 12) True
+192 results, showing 181 to 192 Page 16 of 16</pre>
+    <p><strong>Answer as it should be phrased.</strong> The platform lists <strong>192 events spread over 16 pages</strong>, twelve to a page (the last page shows results 181 to 192). The scraper collected all 192, each <code>event_id</code> appears once, and the totals agree with the ones the site prints. Two columns have gaps already at this stage: <code>volunteers</code> (47 cards state no turnout) and <code>leaders</code> (22).</p>
+  </details>
+
+  <div class="callout warn">
+    <strong class="callout-title">Common mistakes in Task 1</strong>
+    <ul>
+      <li>Reading "12 900 m²" with <code>\d+</code> (gives 12) or calling <code>float("12 900")</code> (ValueError). Capture digits, spaces and points, then <code>.replace(" ", "")</code>.</li>
+      <li>Writing <code>leaders</code> instead of <code>leaders?</code>: "Led by 1 team leader" (singular) then raises or is silently skipped.</li>
+      <li>Replacing a missing turnout by <code>0</code>. An event that does not state a turnout did not have zero volunteers; it has an unknown number, and later every mean would be wrong.</li>
+      <li>Hard-coding <code>range(1, 17)</code> instead of following <code>a.next</code>; a site with 17 pages would silently lose events. Also: joining the next link with string concatenation instead of <code>urljoin</code>.</li>
+      <li>Never checking the result: the toolbar text and "Page 16 of 16" cost one line and prove the scraper is complete.</li>
+    </ul>
+  </div>
+
+  <div class="quiz" data-section="s2"></div>
+</section>
+
+
+<section id="s3">
+  <h2>Task 2: add the surveys</h2>
+
+  <div class="callout def">
+    <strong class="callout-title">Task statement (2)</strong>
+    <p>The home page (<code>index.html</code> under <code>BASE</code>) points to a page of site surveys. Collect every survey the page holds and add the pieces of litter, of plastic and of cigarette butts counted for each event to <code>events</code>, so that every event appears exactly once. Name the result <code>df</code>. <strong>Report</strong> how many surveys the page says it holds, how many you collected, and what you did about any survey that would put an event in <code>df</code> more than once.</p>
+  </div>
+
+  <h3>How to think about it</h3>
+  <ol class="steps">
+    <li><strong>Follow the link, do not guess the address.</strong> <code>home.select_one("a[href*='survey']")["href"]</code> then <code>urljoin(BASE, href)</code>.</li>
+    <li><strong>Check what <code>requests</code> really receives.</strong> The page says it "loads its table after it opens". Counting <code>#surveys td</code> in the downloaded HTML gives 0: the rows are created by JavaScript in the browser. <code>requests</code> and BeautifulSoup do not run scripts; a browser does.</li>
+    <li><strong>Drive a browser and wait for the content, not for time.</strong> Playwright: <code>goto</code>, <code>wait_for_selector("#surveys td")</code>, then <code>content()</code> returns the rendered HTML, which you parse with BeautifulSoup as before. A fixed <code>sleep</code> is either too short (empty table) or wastes time.</li>
+    <li><strong>Compare the count the page states with the count you hold.</strong> <code>#surveys-meta</code> says "193 surveys"; the events table has 192 rows. One more survey than events means a duplicate (or a survey of an unknown event).</li>
+    <li><strong>Declare the join's shape.</strong> <code>merge(..., validate="one_to_one")</code> raises <code>MergeError</code> when a key repeats on either side. A plain <code>how="left"</code> merge would not complain and would simply return 193 rows.</li>
+    <li><strong>Inspect the offender, then remove only exact copies.</strong> <code>duplicated("event_id", keep=False)</code> shows both rows. If they agree in every column they are one survey listed twice and <code>drop_duplicates()</code> (all columns) is safe. Two surveys of one event that disagree must <em>not</em> be silently dropped by <code>subset="event_id"</code>; the failing validation is the right alarm.</li>
+    <li><strong>Prove the join.</strong> An outer join with <code>indicator=True</code> shows <code>both = 192</code>, <code>left_only = 0</code>, <code>right_only = 0</code>: every event found its survey and every survey found its event.</li>
+  </ol>
+
+  <details class="reveal task">
+    <summary>Task 2: render the surveys page, join, deal with the repeated survey (try it first)</summary>
+<pre class="code" data-title="Task 2: find the page, see that it is empty for requests"><code>home = BeautifulSoup(requests.get(BASE, timeout=10).text, "lxml")
+surveys_url = urljoin(BASE, home.select_one("a[href*='survey']")["href"])
+static = BeautifulSoup(requests.get(surveys_url, timeout=10).text, "lxml")
+print(surveys_url.rsplit("/", 1)[1], len(static.select("#surveys td")))</code></pre>
+<pre class="output">surveys.html 0</pre>
+<pre class="code" data-title="Task 2: let a browser run the script"><code>async with async_playwright() as playwright:
+    browser = await playwright.chromium.launch()
+    tab = await browser.new_page()
+    await tab.goto(surveys_url)
+    await tab.wait_for_selector("#surveys td")
+    rendered = await tab.content()
+    await browser.close()
+
+survey_page = BeautifulSoup(rendered, "lxml")
+surveys = pd.DataFrame([
+    {
+        "event_id": int(row.select_one(".event-id").get_text()),
+        "litter": int(row.select_one(".litter").get_text()),
+        "plastic": int(row.select_one(".plastic").get_text()),
+        "butts": int(row.select_one(".butts").get_text()),
+    }
+    for row in survey_page.select("#surveys tr:has(td)")
+])
+print(survey_page.select_one("#surveys-meta").get_text(), len(surveys), len(events))</code></pre>
+<pre class="output">193 surveys 193 192</pre>
+    <p><code>async with</code> / <code>await</code> work at the top level of a notebook cell; in a plain script you would wrap them in <code>asyncio.run(main())</code>.</p>
+<pre class="code" data-title="Task 2: the join refuses, the duplicate is found"><code>try:
+    events.merge(surveys, on="event_id", validate="one_to_one")
+except pd.errors.MergeError as error:
+    print(error)
+
+print(surveys[surveys.duplicated("event_id", keep=False)])</code></pre>
+<pre class="output">Merge keys are not unique in right dataset; not a one-to-one merge
+Duplicates in right:
+  event_id
+   358837 ...
+
+     event_id  litter  plastic  butts
+99     358837      81       49     22
+100    358837      81       49     22</pre>
+<pre class="code" data-title="Task 2: remove the exact copy, outer join with a check"><code>surveys = surveys.drop_duplicates()
+df = events.merge(surveys, on="event_id", how="outer",
+                  validate="one_to_one", indicator=True)
+print(df["_merge"].value_counts())
+df = df.drop(columns="_merge")
+print(df.shape, df["event_id"].is_unique)</code></pre>
+<pre class="output">_merge
+both          192
+left_only       0
+right_only      0
+Name: count, dtype: int64
+(192, 15) True</pre>
+    <p><strong>Answer as it should be phrased.</strong> The page says it holds <strong>193 surveys</strong> and the browser collected <strong>193</strong> rows. The surplus is event 358837, whose survey (litter 81, plastic 49, butts 22) is listed twice with identical counts. Because the two rows agree in every column they are one survey repeated, so I removed the repeat with <code>drop_duplicates()</code>, which leaves 192 surveys. The one-to-one outer join then matched all 192 events to 192 surveys, and <code>df</code> has 192 rows and 15 columns, one row per event.</p>
+  </details>
+
+  <div class="callout warn">
+    <strong class="callout-title">Common mistakes in Task 2</strong>
+    <ul>
+      <li>Scraping <code>surveys.html</code> with <code>requests</code> only and reporting "0 surveys": the table is empty until the script runs.</li>
+      <li>Using <code>time.sleep(5)</code> instead of <code>wait_for_selector</code>, or reading <code>page.content()</code> before the rows exist.</li>
+      <li>A left join without <code>validate</code>: it returns 193 rows and nobody notices that one event is counted twice, which then biases every later mean, count and share.</li>
+      <li><code>drop_duplicates(subset="event_id")</code> without looking: it keeps the first of two <em>contradicting</em> surveys and hides a data problem. Check first that the rows are identical.</li>
+      <li>Forgetting that the outer merge re-sorts rows by key: row order of <code>df</code> differs from the scrape order. This is harmless because <code>event_id</code> is the key, but never rely on row position after a merge.</li>
+    </ul>
+  </div>
+
+  <div class="quiz" data-section="s3"></div>
+</section>
+
+
+<section id="s4">
+  <h2>Task 3: describe the events</h2>
+
+  <div class="callout def">
+    <strong class="callout-title">Task statement (3, general)</strong>
+    <p>Answer each request from <code>df</code>. Support every answer with the numbers that establish it, and with a figure wherever the request asks you to show something. The exam notebook checks the <em>values and decisions your cells compute</em>, so keep every result visible and run the notebook top to bottom. Nine sub-tasks follow; <code>seaborn</code> and <code>matplotlib</code> are imported as <code>sns</code>, <code>plt</code>, and the course style (colour <code>PALETTE</code>, <code>INK</code>) is already set in the setup cells.</p>
+  </div>
+
+  <h3 id="t31">3.1 Column types</h3>
+  <div class="callout def">
+    <strong class="callout-title">Task statement (3.1)</strong>
+    <p>Give every column of <code>df</code> a type that matches what it measures. The difficulty levels have a natural order, from easy to demanding, and the type of <code>difficulty</code> must keep that order.</p>
+  </div>
+  <p><strong>How to think about it.</strong> Ask of each column two questions: is it a label or a measurement, and if it is a measurement, can it take any value in a range (continuous) or only counts (discrete)? Labels without order are nominal; labels with a natural order are ordinal. In pandas: <code>category</code> for nominal columns, an <em>ordered</em> <code>Categorical</code> (with the categories listed in order) for the ordinal one, and the nullable integer <code>Int64</code> for counts that contain a missing value, because a plain <code>int64</code> column cannot hold <code>NaN</code> and would be silently turned into floats (<code>60.0</code> volunteers). An identifier such as <code>event_id</code> stays a number but is never averaged. The trap is the ordinal column: a plain <code>category</code> sorts alphabetically (Demanding, Easy, Moderate) and cannot be compared with <code>&gt;=</code>.</p>
+  <details class="reveal task">
+    <summary>3.1: set the dtypes and count events that are Moderate or harder</summary>
+<pre class="code" data-title="3.1 Column types"><code>for column in ["activity", "kind", "city", "unit", "day", "audience"]:
+    df[column] = df[column].astype("category")
+df["difficulty"] = pd.Categorical(
+    df["difficulty"], categories=["Easy", "Moderate", "Demanding"], ordered=True
+)
+df[["volunteers", "leaders"]] = df[["volunteers", "leaders"]].astype("Int64")
+df["by_partner"] = df["by_partner"].astype("boolean")
+print(df.dtypes)
+print((df["difficulty"] &gt;= "Moderate").sum())</code></pre>
+<pre class="output">event_id         int64
+activity      category
+kind          category
+city          category
+area           float64
+unit          category
+volunteers       Int64
+difficulty    category
+day           category
+audience      category
+leaders          Int64
+by_partner     boolean
+litter           int64
+plastic          int64
+butts            int64
+dtype: object
+126</pre>
+    <p><strong>Answer as it should be phrased.</strong> <code>area</code> is quantitative continuous; <code>volunteers</code>, <code>leaders</code>, <code>litter</code>, <code>plastic</code> and <code>butts</code> are quantitative discrete counts (the first two stored as nullable <code>Int64</code> because they contain missing values); <code>activity</code>, <code>kind</code>, <code>city</code>, <code>unit</code>, <code>day</code>, <code>audience</code> and the two-valued <code>by_partner</code> are categorical nominal; <code>difficulty</code> is categorical ordinal (Easy &lt; Moderate &lt; Demanding), stored as an ordered categorical, so <code>df["difficulty"] &gt;= "Moderate"</code> works and selects 126 events (88 Moderate + 38 Demanding). <code>event_id</code> is an identifier: kept as an integer, never summarised.</p>
+  </details>
+  <div class="callout warn">
+    <strong class="callout-title">Common mistake</strong>
+    <p>Typing <code>difficulty</code> as an unordered category or as strings: sorting, <code>max()</code> and comparisons then follow the alphabet. Also: calling <code>leaders</code> or <code>volunteers</code> "continuous" because they are numbers, or leaving them as <code>float64</code> so a count of 60 prints as 60.0.</p>
+  </div>
+
+  <h3 id="t32">3.2 What is missing</h3>
+  <div class="callout def">
+    <strong class="callout-title">Task statement (3.2)</strong>
+    <p>Count the missing values in each column, show where they fall, and find out whether the absence of a value depends on another column.</p>
+  </div>
+  <p><strong>How to think about it.</strong> Three steps. (1) <code>df.isna().sum()</code> counts the gaps: only <code>volunteers</code> (47 of 192) and <code>leaders</code> (22) have any. (2) <em>Show where</em>: a heatmap of <code>isna()</code>, with the events sorted by a suspect column, makes a pattern visible. (3) <em>Test</em> the pattern: build the indicator "is this value missing" and cross it with every label column. Missingness that depends on a <em>recorded</em> column is called missing at random (MAR); missingness that depends on nothing is missing completely at random (MCAR). The data themselves can never rule out that it depends on the missing value itself (MNAR); that needs outside knowledge (here: partner groups often do not report a turnout).</p>
+
+  <div class="callout key">
+    <strong class="callout-title">The hypothesis test, fully stated</strong>
+    <ul>
+      <li><strong>Question.</strong> Is "turnout missing" related to who organised the event?</li>
+      <li><strong>Hypotheses.</strong> \( H_0 \): the absence of a value is independent of the column (the share of missing values is the same in every group). \( H_1 \): the absence depends on the column.</li>
+      <li><strong>Why this test.</strong> Both variables are categorical (missing yes/no, and a label column), so a \( \chi^2 \) test of independence on the contingency table is the tool.</li>
+      <li><strong>Assumptions.</strong> Independent events; expected count of at least 5 in every cell (that is why the code prints the smallest expected count next to each p-value).</li>
+      <li><strong>Statistic.</strong> \( \chi^2 = \sum (O-E)^2/E \) with \( E = \text{row total}\times\text{column total}/n \), \( df = (r-1)(c-1) \).</li>
+      <li><strong>Many tests.</strong> The loop runs 16 tests (2 targets × 8 columns). At \( \alpha=0.05 \) one expects about \( 16\times0.05 = 0.8 \) false alarms by chance, so the p-values are corrected with the Benjamini-Hochberg false-discovery-rate procedure (<code>multipletests(..., method="fdr_bh")</code>) before deciding.</li>
+    </ul>
+  </div>
+
+  <details class="reveal task">
+    <summary>3.2: count, map, and test the missingness of volunteers and leaders</summary>
+<pre class="code" data-title="3.2 Count and show where"><code>print(df.isna().sum()[lambda s: s &gt; 0])
+
+fig, ax = plt.subplots(figsize=(10, 2))
+missing_map = df.sort_values("by_partner")[["volunteers", "leaders"]].isna().T
+sns.heatmap(missing_map, cbar=False, cmap=["#f1f3f2", PALETTE[1]],
+            xticklabels=False, ax=ax)
+ax.axvline((~df["by_partner"]).sum(), color=INK, linewidth=2)
+ax.set(title="Missing values, events sorted by organiser",
+       xlabel="Event, Volunteer Green on the left and partner groups on the right")
+plt.show()</code></pre>
+<pre class="output">volunteers    47
+leaders       22
+dtype: int64
+[figure: two rows of cells; the orange cells of "volunteers" crowd to the right of the line, those of "leaders" are scattered over both sides]</pre>
+<pre class="code" data-title="3.2 Test the absence against every label column"><code>candidates = ["activity", "kind", "city", "unit", "difficulty", "day",
+              "audience", "by_partner"]
+rows = []
+for target in ["volunteers", "leaders"]:
+    for column in candidates:
+        table = pd.crosstab(df[column], df[target].isna())
+        result = stats.chi2_contingency(table)
+        rows.append({"missing": target, "column": column,
+                     "p": result.pvalue,
+                     "min expected": result.expected_freq.min()})
+missingness = pd.DataFrame(rows)
+missingness["reject, Benjamini-Hochberg"] = multipletests(
+    missingness["p"], alpha=0.05, method="fdr_bh")[0]
+print(missingness.sort_values("p").round(4).head(6))
+
+by_organiser = (df[["volunteers", "leaders"]].isna()
+                .groupby(df["by_partner"]).agg(["sum", "mean"]))
+print(by_organiser.round(2))</code></pre>
+<pre class="output">      missing      column       p  min expected  reject, Benjamini-Hochberg
+7  volunteers  by_partner  0.0000       11.7500                        True
+4  volunteers  difficulty  0.0212        9.3021                       False
+2  volunteers        city  0.0361        3.1823                       False
+3  volunteers        unit  0.1333        6.6094                       False
+10    leaders        city  0.1647        1.4896                       False
+1  volunteers        kind  0.2338        9.3021                       False
+
+           volunteers       leaders      
+                  sum  mean     sum  mean
+by_partner                               
+False              14  0.10      18  0.12
+True               33  0.69       4  0.08
+</pre>
+    <p><strong>Answer as it should be phrased.</strong> Only two columns have gaps: <code>volunteers</code> with 47 missing (24 %) and <code>leaders</code> with 22 (11 %). The map shows the turnout gaps gathering among the partner events while the leader gaps spread over both groups. Test of "turnout missing" against <code>by_partner</code>: \( H_0 \): missingness is independent of the organiser. Table: platform events 130 stated / 14 missing, partner events 15 stated / 33 missing, so the turnout is missing for 33 of 48 partner events (69 %) but for only 14 of 144 platform events (10 %). \( \chi^2 = 64.7 \) with \( df = 1 \) (scipy applies the continuity correction to a 2×2 table by default), \( p \approx 9\times10^{-16} \), smallest expected count 11.75 (at least 5, so the test is valid). It is the only one of 16 tests that survives the Benjamini-Hochberg correction; the uncorrected p-values for <code>difficulty</code> (0.021) and <code>city</code> (0.036, with a smallest expected count of 3.2, below 5) are what chance produces among 16 tests. <strong>Decision: reject \( H_0 \) for turnout versus organiser.</strong> The absence of a turnout depends on who organised the event (most partner groups do not report one), so it is not a random gap; every summary of <code>volunteers</code> describes mainly the platform's own events. The missing <code>leaders</code> show no dependence on any column (smallest p after the first row is 0.16; several tables have expected counts below 5, so those tests are rough).</p>
+  </details>
+  <div class="callout warn">
+    <strong class="callout-title">Common mistakes</strong>
+    <ul>
+      <li>Running 16 tests and declaring every p below 0.05 "significant" without a correction for multiple testing.</li>
+      <li>Ignoring the expected-count rule: the <code>city</code> and <code>activity</code> tables have cells with expected count below 5, so a p-value of 0.036 there means little.</li>
+      <li>Concluding "the data are missing at random, so drop them" without checking. Here a missing turnout is tied to the organiser; dropping the rows is still what the later tasks do, but the conclusion must say that the result then describes mostly platform events.</li>
+      <li>Filling the gaps with 0 or with the mean before looking at the pattern.</li>
+    </ul>
+  </div>
+
+  <h3 id="t33">3.3 Areas in two units</h3>
+  <div class="callout def">
+    <strong class="callout-title">Task statement (3.3)</strong>
+    <p>Some events quote the area of the site in hectares, others in square metres. Compare the quoted areas within each unit, then add a column <code>area_ha</code> that states every area in hectares.</p>
+  </div>
+  <p><strong>How to think about it.</strong> One hectare is 10 000 m², so a number quoted in m² is ten thousand times larger than the same area in ha. Summarising the raw column mixes two scales: 27 values around 14 000 sit next to 165 values around 1.3, so the mean (1959.5) describes no event and the standard deviation (5247.6) is meaningless. Therefore (1) <code>groupby("unit")</code> and describe each group, (2) convert with a vectorised rule, (3) re-describe to check that the two groups now look alike (they describe sites of the same size, only the writing differs). Use <code>Series.where(condition, other)</code>: it keeps the value where the condition is true and takes <code>other</code> elsewhere.</p>
+
+  <div class="widget" id="w-units">
+    <div class="widget-title">Unit fixer: the area column before and after conversion</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label><input type="checkbox" name="conv"> convert m² to hectares (the <code>area_ha</code> column)</label>
+        <label>A value quoted as <input type="number" name="q" min="0" step="0.01" value="12900" style="width:6.5em"></label>
+        <label>in <select name="u"><option value="m2">m²</option><option value="ha">ha</option></select></label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="mean"></b><span>mean of the column</span></div>
+        <div class="stat"><b data-out="median"></b><span>median</span></div>
+        <div class="stat"><b data-out="sd"></b><span>standard deviation</span></div>
+        <div class="stat"><b data-out="conv"></b><span>your value in hectares</span></div>
+      </div>
+      <p class="note">Unticked: all 192 areas pooled as quoted, the histogram has two clumps ten thousand times apart and the mean is 1959.5. Ticked: one column in hectares (mean 1.31, median 1.20, SD 0.68). Try 12 900 m² and 1.29 ha: the same site.</p>
+    </div>
+  </div>
+
+  <details class="reveal task">
+    <summary>3.3: compare within each unit, then add area_ha</summary>
+<pre class="code" data-title="3.3 Areas in two units"><code>print(df.groupby("unit", observed=True)["area"].describe().round(2))
+
+M2_PER_HA = 10_000
+df["area_ha"] = df["area"].where(df["unit"] == "ha", df["area"] / M2_PER_HA)
+print(df.groupby("unit", observed=True)["area_ha"].describe().round(2))</code></pre>
+<pre class="output">      count      mean      std   min      25%       50%       75%       max
+unit                                                                      
+ha    165.0      1.30     0.70  0.42     0.75      1.16      1.61      4.07
+m²     27.0  13925.93  5408.87  5800.00  11050.00  13200.00  15050.00  26700.00
+
+      count  mean   std   min   25%   50%   75%   max
+unit                                                 
+ha    165.0  1.30  0.70  0.42  0.75  1.16  1.61  4.07
+m²     27.0  1.39  0.54  0.58  1.10  1.32  1.50  2.67
+</pre>
+    <p><strong>Answer as it should be phrased.</strong> Within hectares the areas run from 0.42 to 4.07 ha (median 1.16 ha, 165 events); within square metres from 5 800 to 26 700 m² (median 13 200 m², 27 events). Pooled as quoted, the raw column has mean 1959.5 and standard deviation 5247.6 and would mix two units, so it must not be summarised. After dividing the m² values by 10 000 the two groups are comparable: median 1.32 ha and SD 0.54 ha for the former m² group against 1.16 ha and 0.70 ha. The unit only changes how an area is written, and <code>area_ha</code> (mean 1.31, median 1.20) turns both into one column.</p>
+  </details>
+  <div class="callout warn">
+    <strong class="callout-title">Common mistake</strong>
+    <p>Describing, plotting or correlating <code>area</code> directly (the mean is 1959.5 and means nothing), or converting with the wrong factor (a hectare is 10 000 m², not 1 000 or 100). In 3.8 the correlation matrix must use <code>area_ha</code>, never <code>area</code>. Also: a loop with <code>iterrows()</code> where <code>where</code>/<code>np.where</code> does it in one line.</p>
+  </div>
+
+
+  <h3 id="t34">3.4 The turnout</h3>
+  <div class="callout def">
+    <strong class="callout-title">Task statement (3.4)</strong>
+    <p>Describe the number of volunteers by its centre, its spread and the shape of its distribution, and show the distribution. Decide which summary of the centre describes a typical event better.</p>
+  </div>
+  <p><strong>How to think about it.</strong> Describe a numeric variable with the same three questions every time. <em>Centre</em>: mean, median, mode. <em>Spread</em>: variance, standard deviation, range, quartiles and IQR. <em>Shape</em>: skewness, a histogram and a boxplot, and the points beyond the whisker \( Q_3 + 1.5\,IQR \). Work on the events that state a turnout: <code>df["volunteers"].dropna()</code>, converted with <code>.astype(float)</code> because the nullable <code>Int64</code> dtype does not mix well with NumPy/SciPy. The choice between mean and median follows the shape: a right-skewed variable drags the mean toward its tail, so the median describes a typical event better and goes with the IQR.</p>
+  <details class="reveal task">
+    <summary>3.4: summary table, histogram with mean and median, outliers</summary>
+<pre class="code" data-title="3.4 Centre, spread and shape of the turnout"><code>def centre_and_spread(values):
+    q1, q3 = values.quantile([0.25, 0.75])
+    return pd.Series({
+        "count": values.count(), "mean": values.mean(),
+        "median": values.median(), "mode": values.mode().iloc[0],
+        "range": values.max() - values.min(),
+        "variance": values.var(), "std": values.std(),
+        "Q1": q1, "Q3": q3, "IQR": q3 - q1, "skew": values.skew(),
+    })
+
+turnout = df["volunteers"].dropna().astype(float)
+print(centre_and_spread(turnout).round(2))
+
+fig, axes = plt.subplots(1, 2, figsize=(12, 3.4))
+axes[0].hist(turnout, bins=25)
+axes[0].axvline(turnout.mean(), color=PALETTE[1], linewidth=2, label="mean")
+axes[0].axvline(turnout.median(), color=INK, linestyle="--", linewidth=2, label="median")
+axes[0].set(title="Volunteers per event", xlabel="Volunteers", ylabel="Events")
+axes[0].legend()
+sns.boxplot(x=turnout, ax=axes[1], color=PALETTE[5])
+plt.show()
+
+q1, q3 = turnout.quantile([0.25, 0.75])
+print(turnout[turnout &gt; q3 + 1.5 * (q3 - q1)].sort_values().tolist())</code></pre>
+<pre class="output">count       145.00
+mean         62.52
+median       59.00
+mode         59.00
+range       143.00
+variance    640.50
+std          25.31
+Q1           45.00
+Q3           75.00
+IQR          30.00
+skew          1.36
+dtype: float64
+[figure: histogram with a long right tail, mean line right of the median line; boxplot with dots on the right]
+[122.0, 132.0, 136.0, 155.0, 168.0]</pre>
+    <p><strong>Answer as it should be phrased.</strong> <em>Centre:</em> 145 events state a turnout; the mean is 62.5, the median and the mode are both 59. <em>Spread:</em> standard deviation 25.3 (variance 640.5), IQR 30 (from 45 to 75), range 143 (from 25 to 168). <em>Shape:</em> skewness 1.36, strongly right-skewed; five events lie beyond the upper whisker (122, 132, 136, 155, 168) and nothing lies beyond the lower one. The right tail pulls the mean 3.5 volunteers above the median. <strong>The median of 59 volunteers describes a typical event better</strong>, reported with the IQR of 30 as its spread.</p>
+  </details>
+  <div class="callout warn">
+    <strong class="callout-title">Common mistake</strong>
+    <p>Reporting the mean and standard deviation of a clearly skewed variable as "the typical event" without looking at the histogram. A related slip: <code>df["volunteers"].mean()</code> works (pandas skips <code>NA</code>), but <code>np.mean</code> or <code>plt.hist</code> on an <code>Int64</code> column with <code>NA</code> can fail or return <code>NA</code>; and the count printed is 145, not 192.</p>
+  </div>
+
+  <h3 id="t35">3.5 Turnout by difficulty</h3>
+  <div class="callout def">
+    <strong class="callout-title">Task statement (3.5)</strong>
+    <p>Compare the number of volunteers across the difficulty levels.</p>
+  </div>
+  <p><strong>How to think about it.</strong> A comparison of a numeric variable across groups is a <code>groupby</code> with several aggregates (count, mean, median, SD, quartiles) plus a picture that shows the whole distribution per group (boxplot, optionally with the points on top). Because <code>difficulty</code> is an ordered category, the rows come out in the natural order Easy, Moderate, Demanding; <code>observed=True</code> silences the pandas warning about unobserved category combinations. Describe what changes <em>across the levels</em>: centre, spread, overlap.</p>
+  <details class="reveal task">
+    <summary>3.5: group summary and boxplot by difficulty</summary>
+<pre class="code" data-title="3.5 Turnout by difficulty"><code>by_difficulty = df.groupby("difficulty", observed=True)["volunteers"].agg(
+    events="count", mean="mean", median="median", std="std",
+    q1=lambda v: v.quantile(0.25), q3=lambda v: v.quantile(0.75))
+print(by_difficulty.round(1))
+
+fig, ax = plt.subplots(figsize=(8, 3.4))
+sns.boxplot(df, x="volunteers", y="difficulty", color=PALETTE[5], ax=ax)
+sns.stripplot(df, x="volunteers", y="difficulty", color=INK, size=3, alpha=0.5, ax=ax)
+plt.show()</code></pre>
+<pre class="output">            events  mean  median   std    q1   q3
+difficulty                                       
+Easy            45  47.2    44.0  18.7  36.0   53
+Moderate        65  60.9    59.0  19.9  48.0   69
+Demanding       35  85.3    81.0  25.7  74.5  103
+[figure: three horizontal boxes moving to the right from Easy to Demanding]</pre>
+    <p><strong>Answer as it should be phrased.</strong> The turnout rises with the difficulty. Medians: 44 (Easy, 45 events), 59 (Moderate, 65), 81 (Demanding, 35); means rise in the same order, 47.2, 60.9, 85.3. The middle halves of Easy (36 to 53) and Demanding (74.5 to 103) do not overlap. The spread grows too (SD 18.7, 19.9, 25.7), and every level has a few events far to the right, so each mean lies above its median. The column <code>events</code> counts only events that state a turnout (45 + 65 + 35 = 145), not all events of that level (66, 88, 38).</p>
+  </details>
+  <div class="callout warn">
+    <strong class="callout-title">Common mistake</strong>
+    <p>Using <code>size()</code> for "number of events" and then comparing it with means computed on fewer rows, or comparing only means: the median and the box tell whether the order is robust. Also: a difference in a descriptive table is not a test; here the three groups are far apart, but 4.2 shows how a test decides closer cases.</p>
+  </div>
+
+  <h3 id="t36">3.6 Events by city</h3>
+  <div class="callout def">
+    <strong class="callout-title">Task statement (3.6)</strong>
+    <p>Show how the events are spread across the cities, and give the share of events in each city.</p>
+  </div>
+  <p><strong>How to think about it.</strong> One categorical variable: <code>value_counts()</code> gives the counts, dividing by their sum gives the shares (or <code>value_counts(normalize=True)</code>). The figure is a bar chart sorted by count, with the percentages written on the bars (<code>bar_label</code>); a pie chart would also do but bars are easier to compare. Use all 192 events: the city is never missing.</p>
+  <details class="reveal task">
+    <summary>3.6: counts, shares and a bar chart</summary>
+<pre class="code" data-title="3.6 Events by city"><code>counts = df["city"].value_counts()
+print(pd.DataFrame({"count": counts, "share": (counts / counts.sum()).round(3)}))
+
+fig, ax = plt.subplots(figsize=(8, 3.4))
+sns.countplot(df, y="city", order=counts.index, color=PALETTE[0], ax=ax)
+shares = [f"{share:.0%}" for share in counts / counts.sum()]
+ax.bar_label(ax.containers[0], labels=shares, padding=3)
+plt.show()</code></pre>
+<pre class="output">          count  share
+city                  
+Skopje       95  0.495
+Tetovo       24  0.125
+Bitola       23  0.120
+Ohrid        22  0.115
+Prilep       15  0.078
+Kumanovo     13  0.068
+[figure: horizontal bars, Skopje much longer than the others]</pre>
+    <p><strong>Answer as it should be phrased.</strong> Skopje holds 95 of the 192 events, <strong>49.5 %</strong>, almost as many as the other five cities together (97). Tetovo has 12.5 %, Bitola 12.0 %, Ohrid 11.5 %, Prilep 7.8 % and Kumanovo 6.8 %; the shares add up to 100 %.</p>
+  </details>
+  <div class="callout warn">
+    <strong class="callout-title">Common mistake</strong>
+    <p>Dividing by a wrong total (for example by 145, the events with a turnout), forgetting that the shares must sum to 1, or plotting an unsorted bar chart so that the ranking cannot be read.</p>
+  </div>
+
+
+  <h3 id="t37">3.7 Litter and plastic</h3>
+  <div class="callout def">
+    <strong class="callout-title">Task statement (3.7)</strong>
+    <p>Show how the pieces of litter and the pieces of plastic counted on a plot move together, and measure how strongly they do. Decide whether the relationship is close to a straight line.</p>
+  </div>
+  <p><strong>How to think about it.</strong> Two numeric variables: a scatter plot, then a correlation coefficient. <em>Pearson</em> \( r \) measures how close the points lie to a <em>straight line</em>; <em>Spearman</em> \( \rho \) is the Pearson coefficient of the ranks and measures how close the relationship is to <em>monotonic</em> (always rising, not necessarily straight). If both are near 1 and almost equal, the relation is close to linear; if Spearman is clearly larger than Pearson, it rises but bends. The residuals of the fitted line settle the question: a leftover curve would show up as a pattern (positive at both ends, negative in the middle).</p>
+  <details class="reveal task">
+    <summary>3.7: scatter with a fitted line, Pearson and Spearman, residuals</summary>
+<pre class="code" data-title="3.7 Litter and plastic"><code>fig, ax = plt.subplots(figsize=(7, 4.5))
+sns.regplot(df, x="litter", y="plastic", ci=None, ax=ax,
+            scatter_kws={"color": INK, "s": 20}, line_kws={"color": PALETTE[2]})
+plt.show()
+
+print(pd.Series({
+    "pearson": df["litter"].corr(df["plastic"]),
+    "spearman": df["litter"].corr(df["plastic"], method="spearman"),
+}).round(3))
+
+slope, intercept = np.polyfit(df["litter"], df["plastic"], 1)
+residuals = df["plastic"] - (intercept + slope * df["litter"])
+fig, ax = plt.subplots(figsize=(8, 3))
+ax.scatter(df["litter"], residuals, color=INK, s=15)
+ax.axhline(0, color=PALETTE[2], linewidth=2)
+plt.show()
+print(round(slope, 3), round(intercept, 2))</code></pre>
+<pre class="output">[figure: points along a rising straight line, slightly wider at the top right]
+pearson     0.971
+spearman    0.961
+dtype: float64
+[figure: residuals around 0 with no curve, funnel-shaped: wider for large litter counts]
+0.529 -1.87</pre>
+    <p><strong>Answer as it should be phrased.</strong> Litter and plastic rise together almost in step. Pearson \( r = 0.971 \) and Spearman \( \rho = 0.961 \): both close to 1 and nearly equal, so the points lie close to a straight line. The fitted line is plastic \( \approx -1.87 + 0.529\times \) litter, about half a piece of plastic per piece of litter. The residuals scatter around zero with no curve left over, but they widen as the litter grows, so the line is less tight in absolute terms on heavily littered plots. <strong>The relationship is close to a straight line.</strong></p>
+  </details>
+  <div class="callout warn">
+    <strong class="callout-title">Common mistake</strong>
+    <p>Reading a high Pearson coefficient as proof of a straight line without a plot or residuals (a curve with one outlier can also give 0.9), or treating correlation as causation. The lab gives the criterion in the text: both coefficients high and close to each other.</p>
+  </div>
+
+  <h3 id="t38">3.8 Every pair of numeric columns</h3>
+  <div class="callout def">
+    <strong class="callout-title">Task statement (3.8)</strong>
+    <p>Show how strongly every pair of numeric columns moves together, measured by the Spearman correlation, and name the pair that moves together most strongly.</p>
+  </div>
+  <p><strong>How to think about it.</strong> <code>df[cols].corr(method="spearman")</code> gives the full matrix; a heatmap with <code>annot=True</code> and the diverging colour map <code>RdBu_r</code> fixed to \( [-1, 1] \) shows it. Choose the columns deliberately: leave out <code>event_id</code> (an identifier, its correlation with anything is meaningless) and <code>area</code> (two units); use <code>area_ha</code>. The matrix is symmetric with 1s on the diagonal, so to name the strongest pair keep only the upper triangle (<code>np.triu(..., k=1)</code>, <code>k=1</code> removes the diagonal), <code>stack()</code> it into a list of pairs and sort by the <em>absolute</em> value, because \( -0.9 \) is as strong as \( +0.9 \). Convert to <code>float</code> first (<code>Int64</code> columns).</p>
+  <details class="reveal task">
+    <summary>3.8: Spearman matrix, heatmap, strongest pairs</summary>
+<pre class="code" data-title="3.8 Spearman correlation of every pair"><code>numeric = ["volunteers", "leaders", "area_ha", "litter", "plastic", "butts"]
+spearman = df[numeric].astype(float).corr(method="spearman")
+fig, ax = plt.subplots(figsize=(7, 5.6))
+sns.heatmap(spearman, annot=True, fmt=".2f", cmap="RdBu_r",
+            vmin=-1, vmax=1, square=True, ax=ax)
+plt.show()
+
+upper = spearman.where(np.triu(np.ones(spearman.shape, dtype=bool), k=1)).stack()
+print(upper.reindex(upper.abs().sort_values(ascending=False).index).head(5).round(3))</code></pre>
+<pre class="output">[figure: 6 by 6 heatmap; a dark red block for litter, plastic and butts; a red cell for volunteers and area_ha]
+litter      plastic    0.961
+            butts      0.739
+plastic     butts      0.720
+volunteers  area_ha    0.680
+            leaders    0.309
+dtype: float64</pre>
+    <p><strong>Answer as it should be phrased.</strong> <strong>Litter and plastic move together most strongly, with Spearman \( \rho = 0.96 \).</strong> Next come litter with butts (0.74), plastic with butts (0.72) and turnout with area (0.68: larger sites bring more volunteers); turnout with leaders is weak (0.31). The turnout barely moves with the survey counts (\( |\rho| < 0.1 \): \( -0.04 \) with litter, \( -0.03 \) with plastic, 0.07 with butts), and the number of leaders is unrelated to everything but the turnout.</p>
+  </details>
+  <div class="callout warn">
+    <strong class="callout-title">Common mistake</strong>
+    <p>Using <code>.max()</code> of the full matrix (it returns the 1.0 on the diagonal), sorting by signed value so a strong negative pair is missed, or including <code>event_id</code> and the mixed-unit <code>area</code> in the matrix.</p>
+  </div>
+
+  <h3 id="t39">3.9 Turnout by city and difficulty</h3>
+  <div class="callout def">
+    <strong class="callout-title">Task statement (3.9)</strong>
+    <p>Find the combination of city and difficulty with the highest median number of volunteers, counting only the combinations with at least three events that state a turnout.</p>
+  </div>
+  <p><strong>How to think about it.</strong> Group by two columns, aggregate twice (<code>count</code> of non-missing turnouts and <code>median</code>), keep only groups with <code>count &gt;= 3</code>, then sort. The minimum-count rule is the trap: a median of one or two events is not a typical value, and an unfiltered table would crown a combination with a single event. Aggregate on <code>volunteers</code> with <code>count</code> (non-missing), not on the number of events. <code>observed=True</code> keeps only combinations that exist.</p>
+  <details class="reveal task">
+    <summary>3.9: best city and difficulty combination</summary>
+<pre class="code" data-title="3.9 Highest median turnout by city and difficulty"><code>MIN_EVENTS = 3
+cells = (df.groupby(["city", "difficulty"], observed=True)["volunteers"]
+           .agg(events="count", median="median")
+           .astype({"median": float}).reset_index())
+eligible = cells[cells["events"] &gt;= MIN_EVENTS].sort_values("median", ascending=False)
+print(eligible.head())</code></pre>
+<pre class="output">       city difficulty  events  median
+8     Ohrid  Demanding       3   103.0
+17   Tetovo  Demanding       6    90.5
+11   Prilep  Demanding       3    79.0
+5  Kumanovo  Demanding       4    77.5
+14   Skopje  Demanding      17    77.0</pre>
+    <p>The notebook also draws a heatmap of the medians (<code>cells.pivot(...)</code>) with the cells below the minimum masked out.</p>
+    <p><strong>Answer as it should be phrased.</strong> <strong>Ohrid with Demanding events has the highest median, 103 volunteers</strong>, but it rests on exactly three events that state a turnout, the minimum the rule allows, so it is a noisy median. Tetovo and Demanding follows with 90.5 (six events). The five highest medians all belong to Demanding events, as 3.5 led us to expect; the most reliable large cell is Skopje, Demanding, 77 volunteers from 17 events.</p>
+  </details>
+  <div class="callout warn">
+    <strong class="callout-title">Common mistake</strong>
+    <p>Applying the "at least three events" rule to the count of <em>all</em> events instead of events that state a turnout (the cell Prilep/Easy may have 5 events but 2 turnouts), or dropping the rule and naming a combination from one or two events.</p>
+  </div>
+
+  <div class="quiz" data-section="s4"></div>
+</section>
+
+
+<section id="s5">
+  <h2>Task 4: turnout</h2>
+
+  <div class="callout def">
+    <strong class="callout-title">Task statement (4, general)</strong>
+    <p>Use a significance level of 5 % and a confidence level of 95 % for every decision and every range in Tasks 4 and 5. For each question state the decision <em>and</em> give the range beside it. The questions of this task concern the events that state a turnout (145 events), so work on <code>turnout = df["volunteers"].dropna().astype(float)</code>.</p>
+  </div>
+
+  <div class="callout key">
+    <strong class="callout-title">The recipe for every test on this page</strong>
+    <ol class="steps">
+      <li><strong>Hypotheses</strong> in words and symbols (\( H_0 \) is the "nothing is going on" claim; \( H_1 \) is what you try to show).</li>
+      <li><strong>Why this test</strong>: what type of variable, how many groups, paired or independent.</li>
+      <li><strong>Assumptions</strong> and whether the data satisfy them.</li>
+      <li><strong>Statistic and p-value</strong> (with degrees of freedom).</li>
+      <li><strong>Decision</strong> at \( \alpha = 0.05 \): reject if \( p < \alpha \), otherwise fail to reject. Never "accept \( H_0 \)".</li>
+      <li><strong>Conclusion in context</strong> with the interval: say what differs, in which direction, by how much.</li>
+    </ol>
+  </div>
+
+  <div class="widget" id="w-tests">
+    <div class="widget-title">Test calculator: preloaded with the numbers of Tasks 4 and 5</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Test <select name="mode">
+          <option value="one">One-sample t-test (4.1)</option>
+          <option value="welch">Welch two-sample t-test (4.2)</option>
+          <option value="indep">Chi-squared independence, 3 by 2 table (5.1)</option>
+          <option value="gof">Chi-squared goodness of fit (5.2)</option>
+        </select></label>
+        <label>\( \alpha \) <input type="number" name="alpha" min="0.001" max="0.5" step="0.005" value="0.05" style="width:5em"></label>
+        <button class="btn small" type="button" data-action="preset">Load the lab's numbers</button>
+      </div>
+      <div class="controls" data-modes="one welch">
+        <label>n <input type="number" name="n1" min="2" step="1" value="145" style="width:5em"></label>
+        <label>mean <input type="number" name="m1" step="0.01" value="62.52" style="width:6em"></label>
+        <label>SD <input type="number" name="s1" min="0" step="0.01" value="25.31" style="width:6em"></label>
+        <label data-modes="one">\( \mu_0 \) <input type="number" name="mu0" step="0.01" value="58" style="width:6em"></label>
+      </div>
+      <div class="controls" data-modes="welch">
+        <label>second group: n <input type="number" name="n2" min="2" step="1" value="79" style="width:5em"></label>
+        <label>mean <input type="number" name="m2" step="0.01" value="57.92" style="width:6em"></label>
+        <label>SD <input type="number" name="s2" min="0" step="0.01" value="19.32" style="width:6em"></label>
+      </div>
+      <div class="controls" data-modes="indep">
+        <span>Rows Easy, Moderate, Demanding; columns Adults only, Family-friendly:</span>
+        <label><input type="number" name="c11" min="0" step="1" value="36" style="width:4.5em"> <input type="number" name="c12" min="0" step="1" value="30" style="width:4.5em"></label>
+        <label><input type="number" name="c21" min="0" step="1" value="61" style="width:4.5em"> <input type="number" name="c22" min="0" step="1" value="27" style="width:4.5em"></label>
+        <label><input type="number" name="c31" min="0" step="1" value="33" style="width:4.5em"> <input type="number" name="c32" min="0" step="1" value="5" style="width:4.5em"></label>
+      </div>
+      <div class="controls" data-modes="gof">
+        <span>Observed Easy, Moderate, Demanding:</span>
+        <input type="number" name="o1" min="0" step="1" value="66" style="width:4.5em">
+        <input type="number" name="o2" min="0" step="1" value="88" style="width:4.5em">
+        <input type="number" name="o3" min="0" step="1" value="38" style="width:4.5em">
+        <span>stated %:</span>
+        <input type="number" name="q1" min="0" step="1" value="45" style="width:4em">
+        <input type="number" name="q2" min="0" step="1" value="35" style="width:4em">
+        <input type="number" name="q3" min="0" step="1" value="20" style="width:4em">
+      </div>
+      <div class="readout">
+        <div class="stat"><b data-out="stat"></b><span data-out="statname"></span></div>
+        <div class="stat"><b data-out="df"></b><span>degrees of freedom</span></div>
+        <div class="stat"><b data-out="p"></b><span>p-value</span></div>
+        <div class="stat"><b data-out="extra"></b><span data-out="extraname"></span></div>
+        <div class="stat"><b data-out="decision"></b><span>decision</span></div>
+      </div>
+      <p class="note" data-out="detail"></p>
+      <p class="note">Change a number and watch the decision flip: set \( \mu_0 = 59 \) in the one-sample test (p rises above 0.05), or shrink n. In the chi-squared modes set the Demanding/Family-friendly cell to 10 and see how the p-value reacts. The calculator uses only summary numbers, so it reproduces the lab's p-values up to rounding of the inputs (the lab uses the full data).</p>
+    </div>
+  </div>
+
+  <h3 id="t41">4.1 The advertised turnout</h3>
+  <div class="callout def">
+    <strong class="callout-title">Task statement (4.1)</strong>
+    <p>The home page states an average number of volunteers per event. Decide whether the average turnout of the events differs from that statement, and give a range for the average turnout.</p>
+  </div>
+  <p><strong>How to think about it.</strong> First <em>get the claim from the page</em> instead of typing it: <code>re.search(r"(\d+) volunteers on average", home.get_text())</code> gives 58. Then it is one numeric variable compared with one fixed number: a <strong>one-sample t-test</strong>. A two-sided alternative because the question is "differs", not "is higher". The range asked for is a 95 % confidence interval for the mean.</p>
+  <div class="callout key">
+    <strong class="callout-title">Test 4.1 stated in full</strong>
+    <ul>
+      <li><strong>Hypotheses.</strong> \( H_0: \mu = 58 \) (the mean turnout equals the advertised average), \( H_1: \mu \neq 58 \).</li>
+      <li><strong>Why this test.</strong> One quantitative sample, population standard deviation unknown, compared with a fixed value \( \mu_0 \): the t-test (a z-test would need \( \sigma \)).</li>
+      <li><strong>Assumptions.</strong> Independent events; the sample mean is approximately normal. The turnout itself is right-skewed (3.4), but with \( n=145 \) the central limit theorem makes the mean close to normal, so the test is reliable.</li>
+      <li><strong>Statistic.</strong> \( t = \dfrac{\bar{x}-\mu_0}{s/\sqrt{n}} = \dfrac{62.52-58}{25.31/\sqrt{145}} = \dfrac{4.52}{2.10} = 2.15 \), \( df = n-1 = 144 \).</li>
+      <li><strong>p-value.</strong> \( p = 2\,P(T_{144} \ge 2.15) = 0.033 \).</li>
+      <li><strong>Interval.</strong> \( \bar{x} \pm t_{0.975,\,144}\,SE = 62.52 \pm 1.977\times 2.10 = [58.4,\ 66.7] \).</li>
+    </ul>
+  </div>
+  <details class="reveal task">
+    <summary>4.1: one-sample t-test and 95 % confidence interval</summary>
+<pre class="code" data-title="4.1 The advertised turnout"><code>ADVERTISED = int(re.search(r"(\d+) volunteers on average", home.get_text()).group(1))
+one_sample = stats.ttest_1samp(turnout, popmean=ADVERTISED)
+print(ADVERTISED, turnout.mean())
+print(one_sample)
+print(one_sample.confidence_interval(0.95))</code></pre>
+<pre class="output">58 62.51724137931034
+TtestResult(statistic=np.float64(2.149301019665473), pvalue=np.float64(0.033281744887218384), df=np.int64(144))
+ConfidenceInterval(low=np.float64(58.3630225914404), high=np.float64(66.67146016718029))</pre>
+    <p><strong>Answer as it should be phrased.</strong> The home page advertises 58 volunteers on average; the 145 events that state a turnout average 62.5. One-sample t-test, \( H_0: \mu = 58 \) against \( H_1: \mu \ne 58 \): \( t = 2.15 \), 144 degrees of freedom, \( p = 0.033 < 0.05 \). <strong>Decision: reject \( H_0 \).</strong> The average turnout differs from the advertised 58, and it is higher. <strong>95 % confidence interval for the average turnout: 58.4 to 66.7 volunteers</strong>; it excludes 58, but only just, so the difference is small relative to the uncertainty. Caveat: the events without a turnout are mostly partner events (3.2), so the result describes mainly the platform's own events.</p>
+  </details>
+  <div class="callout warn">
+    <strong class="callout-title">Common mistakes</strong>
+    <ul>
+      <li>Typing the advertised value from memory or from the task text; the exam notebook can change the snapshot, so parse it.</li>
+      <li>Passing the whole <code>df["volunteers"]</code> (with <code>NA</code>) to <code>ttest_1samp</code>: drop the missing values and convert to float first.</li>
+      <li>"Accepting" \( H_0 \) when p is large, or saying "the mean is significantly 62.5": the test is about \( \mu \), not about the sample mean, and "significant" means \( p<\alpha \), not "large".</li>
+      <li>Interpreting the 95 % interval as "95 % of events have a turnout in this range": it is an interval for the <em>mean</em>, while about 95 % of events lie within roughly \( \bar{x} \pm 2s = 12 \) to 113. A p below 0.05 and an interval excluding 58 always agree (duality).</li>
+    </ul>
+  </div>
+
+  <h3 id="t42">4.2 Weekend and weekday</h3>
+  <div class="callout def">
+    <strong class="callout-title">Task statement (4.2)</strong>
+    <p>Decide whether the events held at the weekend and on a weekday differ in their average turnout, and give a range for the difference, taken as weekend minus weekday.</p>
+  </div>
+  <p><strong>How to think about it.</strong> Two independent groups (an event is either weekend or weekday), one numeric outcome: a <strong>two-sample t-test</strong>. Because the standard deviations differ (30.2 against 19.3) use <strong>Welch's</strong> version, <code>equal_var=False</code>, which does not pool the variances and uses fractional degrees of freedom. Pass the weekend sample <em>first</em> so that the interval is of weekend minus weekday; swapping the arguments flips the sign of \( t \) and of the interval.</p>
+  <div class="callout key">
+    <strong class="callout-title">Test 4.2 stated in full</strong>
+    <ul>
+      <li><strong>Hypotheses.</strong> \( H_0: \mu_{\text{weekend}} = \mu_{\text{weekday}} \), \( H_1: \mu_{\text{weekend}} \neq \mu_{\text{weekday}} \).</li>
+      <li><strong>Why this test.</strong> Compare the means of two independent samples with unequal spreads: Welch.</li>
+      <li><strong>Assumptions.</strong> Independent observations and groups; each sample mean roughly normal (66 and 79 events, skewed turnout, so acceptable by the CLT, though the weekend group with SD 30.2 and a long tail is the weaker one).</li>
+      <li><strong>Statistic.</strong> \( SE = \sqrt{\tfrac{s_1^2}{n_1}+\tfrac{s_2^2}{n_2}} = \sqrt{\tfrac{30.24^2}{66}+\tfrac{19.32^2}{79}} = 4.31 \), \( t = \dfrac{68.02-57.92}{4.31} = 2.34 \), \( df \approx 106.6 \) (Welch-Satterthwaite).</li>
+      <li><strong>p-value and interval.</strong> \( p = 0.021 \); 95 % CI \( 10.09 \pm 1.98\times4.31 = [1.5,\ 18.6] \).</li>
+    </ul>
+  </div>
+  <details class="reveal task">
+    <summary>4.2: Welch's t-test and the confidence interval for weekend minus weekday</summary>
+<pre class="code" data-title="4.2 Weekend and weekday"><code>weekend = df.loc[df["day"] == "Weekend", "volunteers"].dropna().astype(float)
+weekday = df.loc[df["day"] == "Weekday", "volunteers"].dropna().astype(float)
+print(pd.DataFrame({"events": [len(weekend), len(weekday)],
+                    "mean": [weekend.mean(), weekday.mean()],
+                    "std": [weekend.std(), weekday.std()]},
+                   index=["weekend", "weekday"]).round(2))
+
+welch = stats.ttest_ind(weekend, weekday, equal_var=False)
+print(weekend.mean() - weekday.mean())
+print(welch)
+print(welch.confidence_interval(0.95))</code></pre>
+<pre class="output">         events   mean    std
+weekend      66  68.02  30.24
+weekday      79  57.92  19.32
+10.09110088224012
+TtestResult(statistic=np.float64(2.340861566762718), pvalue=np.float64(0.02110015812638434), df=np.float64(106.57007718895842))
+ConfidenceInterval(low=np.float64(1.5449511284965052), high=np.float64(18.637250635983733))</pre>
+    <p><strong>Answer as it should be phrased.</strong> The 66 weekend events average 68.0 volunteers and the 79 weekday events 57.9, a difference of 10.1. Welch's test, \( H_0 \): equal mean turnout, gives \( t = 2.34 \), \( df = 106.6 \), \( p = 0.021 < 0.05 \). <strong>Decision: reject \( H_0 \).</strong> Weekend events draw more volunteers on average than weekday events. <strong>95 % confidence interval for weekend minus weekday: 1.5 to 18.6 volunteers.</strong> The interval is wide and its lower end is close to zero, so the size of the difference is uncertain.</p>
+    <p><em>Robustness note (not asked by the lab).</em> The classic pooled t-test (<code>equal_var=True</code>) would give \( t = 2.43 \), \( p = 0.016 \); a rank test (Mann-Whitney) gives \( p = 0.073 \). The three answers differ because they answer slightly different questions (equal means with and without pooling versus a shift of the whole distribution) and the weekend group is skewed. For the lab's question, a difference in <em>means</em>, Welch is the right choice; but do not describe the evidence as overwhelming.</p>
+  </details>
+  <div class="callout warn">
+    <strong class="callout-title">Common mistakes</strong>
+    <ul>
+      <li>Using the pooled test (<code>equal_var=True</code>, the default of <code>ttest_ind</code>!) although the SDs differ. Always write <code>equal_var=False</code> unless told otherwise.</li>
+      <li>Computing the interval for weekday minus weekend (reversed order) and reporting \( -18.6 \) to \( -1.5 \) for "weekend minus weekday".</li>
+      <li>Using a paired test: events are not matched pairs.</li>
+      <li>Forgetting <code>dropna()</code>: with missing values <code>ttest_ind</code> returns <code>nan</code> unless <code>nan_policy="omit"</code> is given.</li>
+      <li>Calling the 10-volunteer difference "large" without the interval: the data are consistent with a difference of only 1.5.</li>
+    </ul>
+  </div>
+
+  <div class="quiz" data-section="s5"></div>
+</section>
+
+
+<section id="s6">
+  <h2>Task 5: difficulty and audience</h2>
+
+  <div class="callout def">
+    <strong class="callout-title">Task statement (5, general)</strong>
+    <p>Same levels as Task 4: \( \alpha = 0.05 \), 95 % intervals, decision plus range for each question. The questions of this task concern <strong>all 192 events</strong>: <code>difficulty</code> and <code>audience</code> are never missing. Use the calculator of Task 4 (modes "independence" and "goodness of fit") to check the numbers by hand.</p>
+  </div>
+
+  <h3 id="t51">5.1 Audience by difficulty</h3>
+  <div class="callout def">
+    <strong class="callout-title">Task statement (5.1)</strong>
+    <p>Decide whether the audience of an event depends on its difficulty, and give a range for the share of family-friendly events at each difficulty, using a percentile bootstrap.</p>
+  </div>
+  <p><strong>How to think about it.</strong> Two categorical variables, one sample: cross-tabulate them (<code>pd.crosstab(df["difficulty"], df["audience"])</code>) and test independence with <code>stats.chi2_contingency</code>. The result object carries <code>statistic</code>, <code>pvalue</code>, <code>dof</code> and <code>expected_freq</code>. The "range" is not a range for a mean but for a <em>proportion in each of three groups</em>, and the lab asks for the <em>percentile bootstrap</em>: resample the events of that group with replacement many times, compute the share each time, and read the interval from the 2.5 % and 97.5 % quantiles of those shares. Encode family-friendly as 1 and adults-only as 0, so that the mean of the 0/1 vector is the share.</p>
+  <div class="callout key">
+    <strong class="callout-title">Test 5.1 stated in full</strong>
+    <ul>
+      <li><strong>Hypotheses.</strong> \( H_0 \): the audience is independent of the difficulty (the share of family-friendly events is the same at every level); \( H_1 \): it depends on the difficulty.</li>
+      <li><strong>Why this test.</strong> Two categorical variables measured on the same events: chi-squared test of independence.</li>
+      <li><strong>Expected counts.</strong> \( E_{ij} = \dfrac{(\text{row total})(\text{column total})}{n} \). Overall 62 of 192 events (32.3 %) are family-friendly, so Easy (66 events) expects \( 66\times62/192 = 21.3 \) family-friendly events but has 30; Demanding (38) expects 12.3 but has 5.</li>
+      <li><strong>Assumptions.</strong> Independent events; every expected count at least 5. The smallest is 12.27, so the test applies.</li>
+      <li><strong>Statistic.</strong> \( \chi^2 = \sum \dfrac{(O-E)^2}{E} = 11.70 \), \( df = (3-1)(2-1) = 2 \), \( p = 0.0029 \). The cell contributions are 1.69, 3.54 (Easy), 0.03, 0.07 (Moderate), 2.05, 4.31 (Demanding); the largest is the shortage of family-friendly Demanding events.</li>
+      <li><strong>Critical value.</strong> \( \chi^2_{0.95,\,2} = 5.99 \); \( 11.70 > 5.99 \), same decision as \( p < 0.05 \).</li>
+    </ul>
+  </div>
+  <details class="reveal task">
+    <summary>5.1: chi-squared test of independence and bootstrap intervals for the family-friendly share</summary>
+<pre class="code" data-title="5.1 Independence of audience and difficulty"><code>audience_table = pd.crosstab(df["difficulty"], df["audience"])
+independence = stats.chi2_contingency(audience_table)
+print(audience_table)
+print(independence.statistic, independence.dof, independence.pvalue)
+print(independence.expected_freq.round(1))</code></pre>
+<pre class="output">audience    Adults only  Family-friendly
+difficulty                              
+Easy                 36               30
+Moderate             61               27
+Demanding            33                5
+11.69730371496076 2 0.002883784290863389
+[[44.7 21.3]
+ [59.6 28.4]
+ [25.7 12.3]]</pre>
+<pre class="code" data-title="5.1 Percentile bootstrap for each difficulty"><code>rows = []
+for level, group in df.groupby("difficulty", observed=True):
+    family = (group["audience"] == "Family-friendly").to_numpy(dtype=float)
+    boot = stats.bootstrap((family,), np.mean, n_resamples=9999,
+                           method="percentile", rng=rng)
+    rows.append({"difficulty": level, "events": len(family),
+                 "share": family.mean(),
+                 "low": boot.confidence_interval.low,
+                 "high": boot.confidence_interval.high})
+family_share = pd.DataFrame(rows).set_index("difficulty")
+print(family_share.round(3))</code></pre>
+<pre class="output">            events  share    low   high
+difficulty                              
+Easy            66  0.455  0.333  0.576
+Moderate        88  0.307  0.216  0.409
+Demanding       38  0.132  0.026  0.237</pre>
+    <p>(<code>rng</code> is the <code>np.random.default_rng(2026)</code> of the setup cell; the end points move in the third decimal with another seed or another order of the three calls, but the story does not.) The notebook also draws the three intervals with <code>ax.errorbar</code> and a dashed line at the overall share.</p>
+    <p><strong>Answer as it should be phrased.</strong> The smallest expected count is 12.3 (at least 5), so the chi-squared test applies. \( \chi^2 = 11.70 \), \( df = 2 \), \( p = 0.0029 < 0.05 \). <strong>Decision: reject \( H_0 \).</strong> The audience depends on the difficulty: the harder the event, the less often it is family-friendly. <strong>95 % percentile bootstrap intervals for the share of family-friendly events:</strong></p>
+    <table class="tbl compact">
+      <thead><tr><th>Difficulty</th><th class="num">Events</th><th class="num">Share</th><th class="num">95 % interval</th></tr></thead>
+      <tbody>
+        <tr><th>Easy</th><td class="num">66</td><td class="num">45.5 %</td><td class="num">33.3 % to 57.6 %</td></tr>
+        <tr><th>Moderate</th><td class="num">88</td><td class="num">30.7 %</td><td class="num">21.6 % to 40.9 %</td></tr>
+        <tr><th>Demanding</th><td class="num">38</td><td class="num">13.2 %</td><td class="num">2.6 % to 23.7 %</td></tr>
+      </tbody>
+    </table>
+    <p>The intervals of Easy and Demanding do not overlap. The Demanding interval is wide and reaches almost 0 because only 38 events and 5 family-friendly ones stand behind it.</p>
+  </details>
+  <div class="callout warn">
+    <strong class="callout-title">Common mistakes</strong>
+    <ul>
+      <li>Passing the raw columns instead of the contingency table to <code>chi2_contingency</code>, or a table of <em>percentages</em> (the test needs counts).</li>
+      <li>Skipping the expected-count check, or looking only at the observed table: the expected table is what \( H_0 \) predicts.</li>
+      <li>Saying "difficulty <em>causes</em> the audience": the test shows association only. And "the test says which level differs": it does not; the intervals and the cell contributions suggest where.</li>
+      <li>Bootstrapping the whole sample once instead of each difficulty group, or resampling a column of labels (the bootstrap statistic must be computed on a 0/1 vector).</li>
+      <li>Reading the 95 % interval as "95 % of resamples contain the true share": it is a procedure that covers the true share in 95 % of repetitions of the study.</li>
+    </ul>
+  </div>
+
+  <h3 id="t52">5.2 The mix of difficulty levels</h3>
+  <div class="callout def">
+    <strong class="callout-title">Task statement (5.2)</strong>
+    <p>The home page states how the events divide among the difficulty levels. Decide whether the events match that statement, and give a range for the share of demanding events, using a percentile bootstrap.</p>
+  </div>
+  <p><strong>How to think about it.</strong> One categorical variable compared with a <em>given distribution</em>: the chi-squared <strong>goodness-of-fit</strong> test, <code>stats.chisquare(observed, f_exp=expected)</code>. Three traps. (1) <code>f_exp</code> must be <em>counts</em> that add up to the number of events, so multiply the stated shares by 192 (passing 0.45, 0.35, 0.20 raises a <code>ValueError</code> because the sums differ). (2) The observed and expected vectors must list the levels in the <em>same order</em>; use <code>reindex</code> to the categories Easy, Moderate, Demanding. (3) The degrees of freedom are \( k-1 = 2 \), not \( (r-1)(c-1) \). The stated shares come from the page text with a regex (<code>r"(\d+) % (easy|moderate|demanding)"</code>), not from typing.</p>
+  <div class="callout key">
+    <strong class="callout-title">Test 5.2 stated in full</strong>
+    <ul>
+      <li><strong>Hypotheses.</strong> \( H_0 \): the events divide among Easy, Moderate, Demanding in the stated shares \( (0.45, 0.35, 0.20) \); \( H_1 \): at least one share differs.</li>
+      <li><strong>Expected counts</strong> \( E_i = n\,p_i = 192\times(0.45,\ 0.35,\ 0.20) = 86.4,\ 67.2,\ 38.4 \); observed 66, 88, 38.</li>
+      <li><strong>Assumptions.</strong> Independent events, each in exactly one level; all expected counts at least 5 (smallest 38.4).</li>
+      <li><strong>Statistic.</strong> \( \chi^2 = \dfrac{(66-86.4)^2}{86.4}+\dfrac{(88-67.2)^2}{67.2}+\dfrac{(38-38.4)^2}{38.4} = 4.82+6.44+0.004 = 11.26 \), \( df = 3-1 = 2 \), \( p = 0.0036 \).</li>
+      <li><strong>Decision.</strong> \( p < 0.05 \) (and \( 11.26 > 5.99 \)): reject \( H_0 \).</li>
+    </ul>
+  </div>
+  <details class="reveal task">
+    <summary>5.2: goodness of fit and the bootstrap interval for the share of demanding events</summary>
+<pre class="code" data-title="5.2 The mix of difficulty levels"><code>STATED = {level.capitalize(): int(percent) / 100
+          for percent, level in re.findall(r"(\d+) % (easy|moderate|demanding)",
+                                           home.get_text())}
+observed = df["difficulty"].value_counts().reindex(df["difficulty"].cat.categories)
+expected = pd.Series(STATED).reindex(observed.index) * len(df)
+fit = stats.chisquare(observed, f_exp=expected)
+print(pd.DataFrame({"observed": observed, "expected": expected,
+                    "observed share": observed / len(df),
+                    "stated share": pd.Series(STATED)}).round(3))
+print(fit)
+
+demanding = (df["difficulty"] == "Demanding").to_numpy(dtype=float)
+demanding_boot = stats.bootstrap((demanding,), np.mean, n_resamples=9999,
+                                 method="percentile", rng=rng)
+print(demanding.mean(), demanding_boot.confidence_interval)</code></pre>
+<pre class="output">           observed  expected  observed share  stated share
+Easy             66      86.4           0.344          0.45
+Moderate         88      67.2           0.458          0.35
+Demanding        38      38.4           0.198          0.20
+Power_divergenceResult(statistic=np.float64(11.258928571428582), pvalue=np.float64(0.003590498293434358))
+0.19791666666666666 ConfidenceInterval(low=np.float64(0.140625), high=np.float64(0.2552083333333333))</pre>
+    <p><strong>Answer as it should be phrased.</strong> The home page states 45 % easy, 35 % moderate and 20 % demanding events; the events divide as 34.4 %, 45.8 % and 19.8 %. Every expected count is above 5, and the goodness-of-fit test gives \( \chi^2 = 11.26 \), \( df = 2 \), \( p = 0.0036 < 0.05 \). <strong>Decision: reject \( H_0 \).</strong> The events do not match the statement: there are fewer easy events than stated (66 against 86.4) and more moderate ones (88 against 67.2). <strong>95 % percentile bootstrap interval for the share of demanding events: 14.1 % to 25.5 %</strong>, around an observed 19.8 %. The interval contains the stated 20 %, so the mismatch lies between the easy and the moderate events, not in the demanding ones (their contribution to \( \chi^2 \) is only 0.004).</p>
+  </details>
+  <div class="callout warn">
+    <strong class="callout-title">Common mistakes</strong>
+    <ul>
+      <li>Giving <code>f_exp</code> the proportions: scipy refuses because the observed counts sum to 192 and the expected ones to 1.</li>
+      <li>Mixing the order: <code>value_counts()</code> sorts by frequency (Moderate, Easy, Demanding), the stated dictionary by the page. Without <code>reindex</code> the test compares the wrong cells and still returns a p-value.</li>
+      <li>Using <code>chi2_contingency</code> on the one-way counts, or the wrong df.</li>
+      <li>Thinking that the interval for one level and the global test must agree: the test is about all three shares at once. Demanding matches (the interval holds 20 %), the whole mix does not.</li>
+    </ul>
+  </div>
+
+  <div class="quiz" data-section="s6"></div>
+</section>
+
+
+<section id="s7">
+  <h2>Patterns to remember</h2>
+
+  <p>Almost every exam task is a variation of one of these recipes. Keep the code skeletons in your head and the sentences ready; the notebook is graded on the values and decisions it computes, so a result that is calculated but not visible, or a decision without a number, loses points.</p>
+
+  <h3>Reusable code recipes</h3>
+  <div class="grid2">
+    <div class="card"><h4>Paginated scrape</h4>
+<pre class="code"><code>url, pages, rows = first_url, 0, []
+while url:
+    soup = BeautifulSoup(requests.get(url, timeout=10).text, "lxml")
+    rows += [parse(c) for c in soup.select("article.event")]
+    nxt = soup.select_one("a.next")
+    url = urljoin(url, nxt["href"]) if nxt else None
+    pages += 1</code></pre>
+    <p>Then check against the stated total.</p></div>
+    <div class="card"><h4>Number inside a sentence</h4>
+<pre class="code"><code>R = re.compile(r"(\d+) volunteers? took part")
+m = R.search(text)       # None if absent
+n = int(m.group(1)) if m else None</code></pre>
+    <p>Optional element: <code>None</code>, never 0. Thousands separated by a space: <code>\d[\d .]*</code> then <code>.replace(" ", "")</code>.</p></div>
+    <div class="card"><h4>Page that needs JavaScript</h4>
+<pre class="code"><code>async with async_playwright() as p:
+    b = await p.chromium.launch()
+    t = await b.new_page()
+    await t.goto(url)
+    await t.wait_for_selector("#surveys td")
+    html = await t.content()
+    await b.close()</code></pre>
+    <p>Wait for the element, then parse <code>html</code> with BeautifulSoup.</p></div>
+    <div class="card"><h4>Safe join</h4>
+<pre class="code"><code>a.merge(b, on="event_id", how="outer",
+        validate="one_to_one", indicator=True)</code></pre>
+    <p>Duplicated key: look at the rows, then <code>drop_duplicates()</code> only if they are identical. Check <code>_merge</code> counts and <code>shape</code>.</p></div>
+    <div class="card"><h4>Types and units</h4>
+<pre class="code"><code>pd.Categorical(s, categories=[...], ordered=True)
+df[["a", "b"]].astype("Int64")
+df["x_ha"] = df["x"].where(df["unit"] == "ha",
+                           df["x"] / 10_000)</code></pre></div>
+    <div class="card"><h4>Strongest pair</h4>
+<pre class="code"><code>c = df[cols].astype(float).corr(method="spearman")
+up = c.where(np.triu(np.ones(c.shape, bool), k=1)).stack()
+up.reindex(up.abs().sort_values(ascending=False).index).head()</code></pre></div>
+    <div class="card"><h4>Group with a minimum count</h4>
+<pre class="code"><code>g = (df.groupby(["a", "b"], observed=True)["y"]
+       .agg(n="count", med="median").reset_index())
+g[g["n"] >= 3].sort_values("med", ascending=False)</code></pre></div>
+    <div class="card"><h4>Percentile bootstrap of a share</h4>
+<pre class="code"><code>x = (group["audience"] == "Family-friendly").to_numpy(float)
+b = stats.bootstrap((x,), np.mean, n_resamples=9999,
+                    method="percentile", rng=rng)
+b.confidence_interval</code></pre></div>
+  </div>
+
+  <h3>Which test? (decision map of this lab)</h3>
+  <table class="tbl compact">
+    <thead><tr><th>Situation</th><th>Test</th><th>scipy call</th><th>df</th></tr></thead>
+    <tbody>
+      <tr><th>One numeric sample against a fixed value (4.1)</th><td>one-sample t</td><td><code>ttest_1samp(x, popmean=m0)</code></td><td>\( n-1 \)</td></tr>
+      <tr><th>Two independent groups, numeric outcome (4.2)</th><td>Welch's t</td><td><code>ttest_ind(a, b, equal_var=False)</code></td><td>Welch-Satterthwaite (fractional)</td></tr>
+      <tr><th>Two categorical variables, one sample (5.1, 3.2)</th><td>\( \chi^2 \) independence</td><td><code>chi2_contingency(crosstab)</code></td><td>\( (r-1)(c-1) \)</td></tr>
+      <tr><th>One categorical variable against stated shares (5.2)</th><td>\( \chi^2 \) goodness of fit</td><td><code>chisquare(obs, f_exp=counts)</code></td><td>\( k-1 \)</td></tr>
+      <tr><th>Interval for a mean</th><td>t interval</td><td><code>result.confidence_interval(0.95)</code></td><td>as the test</td></tr>
+      <tr><th>Interval for a share, no formula</th><td>percentile bootstrap</td><td><code>stats.bootstrap(..., method="percentile")</code></td><td>none</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Mistakes that lose points</h3>
+  <div class="grid2">
+    <div class="card"><h4>Collecting</h4><ul>
+      <li>Missing value turned into 0; area read as 12 instead of 12 900.</li>
+      <li>Hard-coded page count; no check against "192 results" and "Page 16 of 16".</li>
+      <li>Surveys read with <code>requests</code> (empty table); sleeping instead of waiting for a selector.</li>
+      <li>Duplicate survey left in, or dropped without checking that the rows are identical.</li></ul></div>
+    <div class="card"><h4>Describing</h4><ul>
+      <li>Ordinal column left unordered; <code>float</code> instead of <code>Int64</code> for counts with gaps.</li>
+      <li>Summarising <code>area</code> before converting units.</li>
+      <li>Mean reported for a right-skewed variable; <code>size()</code> mixed up with <code>count()</code>.</li>
+      <li>Correlation matrix with <code>event_id</code> or <code>area</code>; strongest pair taken from the diagonal.</li></ul></div>
+    <div class="card"><h4>Testing</h4><ul>
+      <li>Pooled t-test by default; reversed order of the groups, so the interval has the wrong sign.</li>
+      <li>"Accept \( H_0 \)" instead of "fail to reject"; a decision with no p-value or interval.</li>
+      <li>Expected counts not checked; goodness-of-fit with proportions or in the wrong order.</li>
+      <li>16 tests with no correction (3.2).</li></ul></div>
+    <div class="card"><h4>Writing the answer</h4><ul>
+      <li>Skipping the context: say <em>which</em> events (those that state a turnout) and which direction.</li>
+      <li>Not mentioning that missing turnouts depend on the organiser when interpreting Task 4.</li>
+      <li>Hard-coding the advertised 58 or the stated 45/35/20 instead of parsing the home page.</li>
+      <li>Not running the notebook top to bottom, or leaving a result hidden in a variable.</li></ul></div>
+  </div>
+
+  <div class="callout exam">
+    <strong class="callout-title">The numbers worth remembering</strong>
+    <p>192 events, 16 pages, 193 surveys (one exact duplicate, event 358837). Missing: 47 turnouts (33 of 48 partner events, 14 of 144 platform events), 22 leaders. Turnout: mean 62.5, median 59, SD 25.3, skew 1.36. 4.1: \( t=2.15 \), \( p=0.033 \), CI 58.4 to 66.7 (advertised 58). 4.2: Welch \( t=2.34 \), \( p=0.021 \), CI 1.5 to 18.6. 5.1: \( \chi^2=11.70 \), \( df=2 \), \( p=0.0029 \). 5.2: \( \chi^2=11.26 \), \( df=2 \), \( p=0.0036 \), demanding 14.1 % to 25.5 %.</p>
+  </div>
+
+  <div class="quiz" data-section="s7"></div>
+</section>
+
+</main>
+<script src="../assets/manifest.js"></script>
+<script src="../assets/app.js"></script>
+<script>
+VNP.onReady(function () {
+  const S = VNP.stats;
+  const PAGES = [[[762809,1],[113111,1],[593942,1],[653599,1],[937467,0],[548375,0],[280926,1],[999731,0],[335085,1],[852390,1],[815680,1],[760205,0]],[[555559,1],[116842,1],[579947,1],[940552,1],[902638,1],[722701,1],[802788,0],[384331,1],[430700,0],[123973,1],[425609,1],[316747,1]],[[652671,1],[982631,1],[348538,1],[757610,1],[781433,1],[573382,1],[244014,1],[683320,0],[704368,1],[209888,1],[924129,1],[545187,1]],[[722657,1],[950941,1],[395377,0],[456168,1],[615446,0],[821386,1],[410188,0],[340938,0],[617500,1],[521432,1],[664249,1],[565625,1]],[[287255,1],[141755,1],[102032,1],[175495,1],[690190,0],[899640,1],[364978,1],[746183,1],[151525,1],[879669,1],[141633,1],[213863,0]],[[378683,0],[263577,1],[665195,1],[750201,0],[315168,1],[952065,1],[481557,1],[656860,0],[602078,1],[643318,1],[944995,0],[254855,1]],[[496688,1],[855519,1],[446024,1],[899379,1],[852525,1],[199280,1],[937153,1],[433482,1],[197758,0],[894297,1],[936739,0],[396974,1]],[[368730,1],[435500,1],[449812,1],[129023,1],[782870,1],[754348,0],[281008,1],[247734,0],[250822,1],[906521,1],[999820,0],[396884,0]],[[806143,1],[701261,1],[611009,1],[771646,1],[830290,1],[768910,0],[252826,1],[968179,1],[879011,0],[883766,1],[170353,1],[151206,0]],[[931973,1],[282832,1],[573475,1],[232164,1],[856854,0],[706627,1],[788257,1],[125553,1],[606533,1],[173419,1],[243087,1],[522190,1]],[[211516,1],[486235,1],[935224,1],[597713,1],[924961,1],[697215,1],[166019,1],[954551,0],[926555,0],[606175,0],[592054,0],[351535,1]],[[697213,1],[985612,1],[305991,1],[258309,1],[358837,0],[988537,1],[892078,0],[299778,1],[507922,0],[564617,1],[580540,1],[816529,1]],[[493424,1],[164294,1],[724307,1],[225718,1],[175474,1],[571780,1],[380455,0],[837636,1],[233309,1],[478511,1],[869623,0],[834676,1]],[[205612,1],[398340,0],[145971,1],[561758,0],[198750,1],[838487,0],[375200,1],[829265,0],[737319,1],[755051,1],[630542,0],[808379,1]],[[702095,1],[652341,1],[263326,1],[921901,1],[780034,1],[275020,0],[482316,1],[662755,1],[218999,1],[825756,1],[307472,1],[469786,0]],[[637748,0],[999843,1],[929917,1],[127061,1],[369497,0],[145550,1],[173482,1],[871231,1],[802192,0],[920991,1],[116302,1],[176902,0]]];   // per page: [event_id, 1 if the card states a turnout]
+  const AREAS = [[12900.0,1],[1.32,0],[8000.0,1],[2.97,0],[1.27,0],[0.55,0],[0.76,0],[1.32,0],[0.71,0],[2.46,0],[1.87,0],[1.05,0],[1.35,0],[2.61,0],[2.09,0],[2.75,0],[2.93,0],[0.8,0],[0.98,0],[2.71,0],[1.04,0],[13200.0,1],[2.41,0],[26400.0,1],[0.59,0],[0.9,0],[1.71,0],[1.21,0],[1.31,0],[0.75,0],[0.95,0],[0.74,0],[0.96,0],[2.63,0],[1.74,0],[0.59,0],[1.0,0],[1.67,0],[1.01,0],[1.09,0],[0.72,0],[0.93,0],[1.63,0],[0.56,0],[0.81,0],[1.45,0],[0.79,0],[2.39,0],[2.17,0],[0.67,0],[3.07,0],[22300.0,1],[1.46,0],[0.53,0],[0.68,0],[0.83,0],[1.29,0],[1.08,0],[0.76,0],[0.91,0],[0.8,0],[17600.0,1],[1.14,0],[21800.0,1],[2.49,0],[2.31,0],[0.69,0],[1.48,0],[1.16,0],[0.69,0],[0.42,0],[0.72,0],[2.41,0],[11000.0,1],[6100.0,1],[0.84,0],[1.55,0],[0.73,0],[15200.0,1],[1.09,0],[11200.0,1],[1.08,0],[1.24,0],[1.37,0],[0.56,0],[1.08,0],[0.61,0],[1.05,0],[12000.0,1],[0.89,0],[1.64,0],[1.43,0],[0.93,0],[1.27,0],[1.31,0],[0.73,0],[13600.0,1],[0.83,0],[1.41,0],[2.2,0],[11100.0,1],[0.98,0],[14800.0,1],[1.46,0],[2.32,0],[2.32,0],[0.46,0],[2.9,0],[0.71,0],[14600.0,1],[1.44,0],[0.96,0],[0.8,0],[14900.0,1],[11900.0,1],[0.66,0],[26700.0,1],[0.5,0],[1.4,0],[0.52,0],[1.0,0],[1.71,0],[0.6,0],[0.6,0],[10100.0,1],[0.76,0],[1.32,0],[0.61,0],[0.59,0],[0.89,0],[1.75,0],[1.41,0],[0.54,0],[1.85,0],[1.47,0],[1.48,0],[1.47,0],[0.73,0],[0.49,0],[1.63,0],[1.23,0],[1.86,0],[2.11,0],[1.94,0],[3.21,0],[1.29,0],[0.73,0],[1.18,0],[1.2,0],[0.6,0],[0.81,0],[1.11,0],[0.6,0],[2.58,0],[1.31,0],[1.39,0],[0.63,0],[1.33,0],[0.52,0],[1.04,0],[1.31,0],[0.79,0],[14300.0,1],[1.99,0],[6300.0,1],[4.07,0],[17000.0,1],[1.19,0],[1.41,0],[1.51,0],[0.64,0],[1.2,0],[0.44,0],[0.52,0],[5800.0,1],[1.74,0],[1.21,0],[0.55,0],[10500.0,1],[1.61,0],[0.57,0],[2.9,0],[0.87,0],[2.98,0],[1.86,0],[12400.0,1],[14300.0,1],[1.07,0],[0.7,0],[1.34,0],[2.39,0],[1.31,0]];   // [quoted area, 1 if quoted in m2]
+  const f = (x, d) => (isFinite(x) ? VNP.fmt(x, d) : 'n/a');
+
+  /* ---- w-pages: the pagination loop ---- */
+  (function () {
+    const root = document.querySelector('#w-pages');
+    const host = root.querySelector('.plot-host');
+    VNP.widget('#w-pages', function (v, el, action) {
+      const inp = el.querySelector('[name=page]');
+      let p = parseInt(inp.value, 10) || 1;
+      if (action === 'next') p = Math.min(16, p + 1);
+      if (action === 'prev') p = Math.max(1, p - 1);
+      inp.value = p;
+      const o = el.querySelector('output[data-for=page]'); if (o) o.textContent = p;
+      const cards = PAGES[p - 1] || [];
+      host.innerHTML = '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:6px">' +
+        cards.map(function (c) {
+          const bg = c[1] ? 'var(--accent-soft)' : 'var(--warn-soft)';
+          const bd = c[1] ? 'var(--accent)' : 'var(--warn)';
+          return '<div style="background:' + bg + ';border:1px solid ' + bd + ';border-radius:6px;padding:6px 8px;font-size:12px">' +
+            '<b>' + c[0] + '</b><br>' + (c[1] ? 'turnout stated' : 'no .turnout') + '</div>';
+        }).join('') + '</div>';
+      VNP.out(el, {
+        toolbar: '192 results, showing ' + (12 * (p - 1) + 1) + ' to ' + (12 * p),
+        nxt: p < 16 ? 'yes: page-' + (p + 1) + '.html' : 'no: loop ends',
+        pages: p, rows: 12 * p,
+        gaps: cards.filter(function (c) { return !c[1]; }).length
+      }, 0);
+    });
+  })();
+
+  /* ---- w-units: area in two units ---- */
+  (function () {
+    const root = document.querySelector('#w-units');
+    const plot = VNP.plot(root.querySelector('.plot-host'), { w: 640, h: 230, x: [0, 27000], y: [0, 170],
+      xlabel: 'area', ylabel: 'events', xticks: 6, yticks: 4 });
+    VNP.widget('#w-units', function (v) {
+      const conv = !!v.conv;
+      const vals = AREAS.map(function (r) { return conv && r[1] ? r[0] / 10000 : r[0]; });
+      const hi = conv ? 4.5 : 27000;
+      const h = S.histogram(vals, 30, [0, hi]);
+      const top = Math.max.apply(null, h.map(function (b) { return b[2]; })) * 1.1 + 1;
+      plot.clear();
+      plot.domain({ x: [0, hi], y: [0, top] });
+      plot.bars(h, { color: 'var(--c1)', gap: 1 });
+      plot.text(hi * 0.97, top * 0.9, conv ? 'every area in hectares' : 'ha and m² mixed', { anchor: 'end', size: 12 });
+      const q = parseFloat(v.q);
+      const out = isFinite(q) ? (v.u === 'm2' ? q / 10000 : q) : NaN;
+      VNP.out(root, { mean: f(S.mean(vals), 2), median: f(S.median(vals), 2), sd: f(S.sd(vals), 2),
+        conv: f(out, 4) + ' ha' });
+    });
+  })();
+
+  /* ---- w-tests: t-tests and chi-squared ---- */
+  (function () {
+    const root = document.querySelector('#w-tests');
+    const num = function (name) { const e = root.querySelector('[name=' + name + ']'); const x = e ? parseFloat(e.value) : NaN; return x; };
+    const setv = function (name, val) { const e = root.querySelector('[name=' + name + ']'); if (e) e.value = val; };
+    const PRESET = {
+      one: { n1: 145, m1: 62.52, s1: 25.31, mu0: 58 },
+      welch: { n1: 66, m1: 68.02, s1: 30.24, n2: 79, m2: 57.92, s2: 19.32 },
+      indep: { c11: 36, c12: 30, c21: 61, c22: 27, c31: 33, c32: 5 },
+      gof: { o1: 66, o2: 88, o3: 38, q1: 45, q2: 35, q3: 20 }
+    };
+    const pfmt = function (p) { return p < 1e-4 ? '< 0.0001' : f(p, 4); };
+    VNP.widget('#w-tests', function (v, el, action) {
+      const mode = v.mode;
+      if (action === 'preset') { const pr = PRESET[mode]; Object.keys(pr).forEach(function (k) { setv(k, pr[k]); }); }
+      el.querySelectorAll('[data-modes]').forEach(function (d) {
+        d.style.display = d.getAttribute('data-modes').split(' ').indexOf(mode) >= 0 ? '' : 'none';
+      });
+      let alpha = num('alpha'); if (!(alpha > 0 && alpha < 1)) alpha = 0.05;
+      let stat = NaN, dfv = NaN, p = NaN, extra = '', extraname = '', statname = '', detail = '';
+      if (mode === 'one' || mode === 'welch') {
+        const n1 = num('n1'), m1 = num('m1'), s1 = num('s1');
+        statname = 't statistic';
+        if (mode === 'one') {
+          const mu0 = num('mu0');
+          const se = s1 / Math.sqrt(n1);
+          stat = (m1 - mu0) / se; dfv = n1 - 1;
+          if (se > 0 && dfv > 0) {
+            p = 2 * (1 - S.tCdf(Math.abs(stat), dfv));
+            const tc = S.tInv(1 - alpha / 2, dfv);
+            extra = f(m1 - tc * se, 2) + ' to ' + f(m1 + tc * se, 2);
+            detail = 'SE = s / sqrt(n) = ' + f(se, 3) + ';  t = (mean - mu0) / SE = ' + f(stat, 3) + ';  critical t = ' + f(tc, 3) + '.';
+          }
+          extraname = (100 * (1 - alpha)).toFixed(0) + ' % CI for the mean';
+        } else {
+          const n2 = num('n2'), m2 = num('m2'), s2 = num('s2');
+          const a = s1 * s1 / n1, b = s2 * s2 / n2, se = Math.sqrt(a + b);
+          stat = (m1 - m2) / se;
+          dfv = (a + b) * (a + b) / (a * a / (n1 - 1) + b * b / (n2 - 1));
+          if (se > 0 && dfv > 0) {
+            p = 2 * (1 - S.tCdf(Math.abs(stat), dfv));
+            const tc = S.tInv(1 - alpha / 2, dfv);
+            extra = f(m1 - m2 - tc * se, 2) + ' to ' + f(m1 - m2 + tc * se, 2);
+            detail = 'SE = sqrt(s1^2/n1 + s2^2/n2) = ' + f(se, 3) + ';  difference = ' + f(m1 - m2, 2) + ';  Welch df = ' + f(dfv, 1) + '.';
+          }
+          extraname = (100 * (1 - alpha)).toFixed(0) + ' % CI, group 1 minus group 2';
+        }
+      } else {
+        statname = 'chi-squared statistic';
+        let O, E, k;
+        if (mode === 'indep') {
+          O = [[num('c11'), num('c12')], [num('c21'), num('c22')], [num('c31'), num('c32')]];
+          const rs = O.map(function (r) { return r[0] + r[1]; });
+          const cs = [O[0][0] + O[1][0] + O[2][0], O[0][1] + O[1][1] + O[2][1]];
+          const n = rs[0] + rs[1] + rs[2];
+          E = O.map(function (r, i) { return r.map(function (_, j) { return rs[i] * cs[j] / n; }); });
+          stat = 0;
+          O.forEach(function (r, i) { r.forEach(function (o, j) { stat += E[i][j] > 0 ? (o - E[i][j]) * (o - E[i][j]) / E[i][j] : 0; }); });
+          dfv = 2;
+          detail = 'Expected counts: ' + E.map(function (r) { return '[' + r.map(function (x) { return f(x, 1); }).join(', ') + ']'; }).join(' ');
+          k = Math.min.apply(null, [].concat.apply([], E));
+        } else {
+          const o = [num('o1'), num('o2'), num('o3')], q = [num('q1'), num('q2'), num('q3')];
+          const n = o[0] + o[1] + o[2], qs = q[0] + q[1] + q[2];
+          E = q.map(function (x) { return x / 100 * n; });
+          stat = 0; o.forEach(function (x, i) { stat += E[i] > 0 ? (x - E[i]) * (x - E[i]) / E[i] : 0; });
+          dfv = 2;
+          detail = 'Expected counts: ' + E.map(function (x) { return f(x, 1); }).join(', ') + (Math.abs(qs - 100) > 0.01 ? '  (warning: the stated shares add up to ' + qs + ' %, not 100 %)' : '');
+          k = Math.min.apply(null, E);
+        }
+        if (isFinite(stat)) p = 1 - S.chi2Cdf(stat, dfv);
+        extra = f(k, 2); extraname = 'smallest expected count' + (k < 5 ? ' (below 5: test unreliable)' : ' (at least 5: fine)');
+      }
+      const ok = isFinite(p);
+      VNP.out(el, {
+        stat: f(stat, 3), statname: statname, df: f(dfv, mode === 'welch' ? 1 : 0),
+        p: ok ? pfmt(Math.max(0, p)) : 'n/a', extra: extra || 'n/a', extraname: extraname,
+        decision: ok ? (p < alpha ? 'reject H0' : 'fail to reject H0') : 'n/a', detail: detail
+      });
+    });
+  })();
+});
+</script>
+</body>
+</html>

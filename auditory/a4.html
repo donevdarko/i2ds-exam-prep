@@ -1,0 +1,1135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A4 · Regression, regularization and baselines — I2DS exam prep</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-page="a4">
+<main class="page">
+
+<header class="page-head">
+  <p class="eyebrow">Auditory exercise 4</p>
+  <h1>Regression, regularization and baselines</h1>
+  <p class="lede">A code walkthrough in scikit-learn: predict the median house value of 20,640 California districts, starting from a model that ignores every predictor and ending with a lasso on 559 polynomial columns that is scored on the test rows exactly once. The theory behind it lives in <a href="../lectures/l4.html">Lecture 4</a>; this page is about reading, writing and interpreting the code.</p>
+</header>
+
+<div class="callout key">
+  <strong class="callout-title">What you must know for the exam</strong>
+  <ul>
+    <li>The three roles of the data (training, validation, test), how two calls of <code>train_test_split</code> make a 60/20/20 split, and why the test set is used once.</li>
+    <li>The estimator interface: <code>fit</code>, <code>predict</code>, <code>score</code>, <code>transform</code>, <code>fit_transform</code>, and the fitted attributes <code>coef_</code>, <code>intercept_</code> (the trailing underscore).</li>
+    <li>MAE, MAPE, MSE, RMSE and R&sup2;: formulas, units, outlier sensitivity, why the baseline has R&sup2; = 0 and why R&sup2; can be negative. You must be able to compute them by hand.</li>
+    <li>Least squares in closed form, gradient descent (update rule, learning rate, why the predictor is standardised), and how to read multiple-regression coefficients &quot;with the other columns held fixed&quot;.</li>
+    <li>Residual plots and what each pattern means; polynomial features, their column count, and the training-versus-validation picture of overfitting.</li>
+    <li>k-fold cross-validation, <code>cross_val_score</code> / <code>cross_validate</code>, the <code>neg_</code> scoring names, mean &plusmn; std.</li>
+    <li>Ridge, lasso and elastic net: the penalties, <code>alpha</code> = &lambda;, why the lasso gives exact zeros, scaling as a precondition, <code>make_pipeline(PolynomialFeatures, StandardScaler, model)</code>, the regularisation path, counting non-zero coefficients.</li>
+    <li>How the final model is chosen on validation scores, refitted on train + validation, and scored once on the test rows.</li>
+  </ul>
+</div>
+
+<section id="s1">
+  <h2>The housing data and the vocabulary</h2>
+  <p>Exercise 3 prepared a table so that a model could learn from it. This exercise builds the models. <strong>Supervised learning</strong> learns from rows whose answer is known: each row has predictors and a response, and the model learns how the response depends on the predictors so that it can predict the response of a row it has never seen <a class="sref" data-p="5-6"></a>.</p>
+
+  <div class="callout def"><strong class="callout-title">Vocabulary of the exercise</strong>
+    <ul>
+      <li><strong>Response</strong> \( y \) (target, label): the value to predict. <strong>Predictors</strong> \( X \) (features): the columns used to predict it.</li>
+      <li>The response depends on the predictors through an unknown function plus noise: \( y = f(X) + \varepsilon \). A <strong>model</strong> is an estimate \( \hat f \), and a prediction is \( \hat y = \hat f(x) \).</li>
+      <li><strong>Regression</strong>: the response is a number (a house value). <strong>Classification</strong>: the response is a category (a tumour is malignant or not).</li>
+      <li>A <strong>parameter</strong> is learned from the data (the slope of a line). A <strong>hyperparameter</strong> is set before learning (the degree of a polynomial, <code>alpha</code>) and is chosen by comparing scores on held-out rows.</li>
+    </ul>
+  </div>
+
+  <table class="tbl">
+    <thead><tr><th>Part of a learning method</th><th>What it is</th><th>In this exercise</th></tr></thead>
+    <tbody>
+      <tr><th>Representation</th><td>The family of models that is searched</td><td>Straight lines, polynomial surfaces</td></tr>
+      <tr><th>Evaluation</th><td>The score that ranks the models</td><td>Mean squared error (plus the other metrics)</td></tr>
+      <tr><th>Optimization</th><td>The search for the best model</td><td>A formula (least squares) or gradient descent</td></tr>
+    </tbody>
+  </table>
+  <p><a class="sref" data-p="7"></a> Every model is scored on held-out rows and compared with a <strong>baseline</strong>, a model that ignores the predictors. A model that cannot beat its baseline is worth nothing, however clever it looks.</p>
+
+  <h3>Building the table</h3>
+  <p><em>Question: the file holds totals per district (total rooms, total bedrooms). Why are the predictors rebuilt as averages per household?</em> Because a district with 5,000 people has more rooms than one with 500 simply by being larger; the average per household compares houses, not district sizes. This is the form scikit-learn's own copy of the data uses <a class="sref" data-p="4"></a>.</p>
+<pre class="code" data-title="Load housing.csv and build the predictors"><code>housing = pd.read_csv(DATA / "housing.csv")
+houses = pd.DataFrame({
+    "MedInc": housing["median_income"],
+    "HouseAge": housing["housing_median_age"],
+    "AveRooms": housing["total_rooms"] / housing["households"],
+    "AveBedrms": housing["total_bedrooms"] / housing["households"],
+    "Population": housing["population"],
+    "AveOccup": housing["population"] / housing["households"],
+    "Latitude": housing["latitude"],
+    "Longitude": housing["longitude"],
+    "ocean_proximity": housing["ocean_proximity"],
+    "MedHouseVal": housing["median_house_value"] / 100_000,
+})
+houses.shape</code></pre>
+<pre class="output">(20640, 10)</pre>
+  <p>Line by line: every key of the dictionary becomes a column; a division of two columns is done row by row (vectorised), so <code>AveRooms</code> is rooms per household for every district at once. The response is divided by 100,000, so its unit is <strong>100,000 dollars</strong> (a value of 2.54 means 254,000 dollars).</p>
+
+  <table class="tbl compact">
+    <thead><tr><th>Column</th><th>Meaning</th><th>Role</th></tr></thead>
+    <tbody>
+      <tr><th><code>MedInc</code></th><td>median income of the district, in tens of thousands of dollars</td><td>predictor</td></tr>
+      <tr><th><code>HouseAge</code></th><td>median age of the houses, years</td><td>predictor</td></tr>
+      <tr><th><code>AveRooms</code>, <code>AveBedrms</code>, <code>AveOccup</code></th><td>average rooms, bedrooms and occupants per household</td><td>predictors</td></tr>
+      <tr><th><code>Population</code></th><td>number of people in the district</td><td>predictor</td></tr>
+      <tr><th><code>Latitude</code>, <code>Longitude</code></th><td>position of the district</td><td>predictors</td></tr>
+      <tr><th><code>ocean_proximity</code></th><td>label: how close the district lies to the ocean (5 categories)</td><td>categorical predictor (needs one-hot)</td></tr>
+      <tr><th><code>MedHouseVal</code></th><td>median house value, units of 100,000 dollars</td><td><strong>response</strong></td></tr>
+    </tbody>
+  </table>
+
+<pre class="code" data-title="First look: head, missing values, categories"><code>houses.head(3)
+houses.isna().sum()[lambda counts: counts &gt; 0], houses["ocean_proximity"].value_counts()</code></pre>
+<pre class="output">   MedInc  HouseAge  AveRooms  AveBedrms  Population  AveOccup  Latitude  Longitude ocean_proximity  MedHouseVal
+0  8.3252      41.0  6.984127   1.023810       322.0  2.555556     37.88    -122.23        NEAR BAY        4.526
+1  8.3014      21.0  6.238137   0.971880      2401.0  2.109842     37.86    -122.22        NEAR BAY        3.585
+2  7.2574      52.0  8.288136   1.073446       496.0  2.802260     37.85    -122.24        NEAR BAY        3.521
+
+AveBedrms    207
+dtype: int64
+
+ocean_proximity
+&lt;1H OCEAN     9136
+INLAND         6551
+NEAR OCEAN     2658
+NEAR BAY       2290
+ISLAND            5
+Name: count, dtype: int64</pre>
+  <p>The cell does two things at once: <code>houses.isna().sum()</code> counts the gaps per column and the <code>[lambda counts: counts &gt; 0]</code> filter keeps only the columns that have any, so only <code>AveBedrms</code> (207 gaps) shows up. <code>value_counts()</code> shows that <code>ocean_proximity</code> is a label with five categories (<code>ISLAND</code> has only 5 districts). Exercise 3's preparation therefore has two jobs: fill the 207 gaps and one-hot encode the label <a class="sref" data-p="9"></a>.</p>
+  <pre class="code" data-title="Summary statistics: which numbers matter later"><code>houses.describe().T.round(2)</code></pre>
+  <pre class="output">             count     mean      std     min     25%      50%      75%       max
+MedInc       20640.0     3.87     1.90    0.50    2.56     3.53     4.74     15.00
+HouseAge     20640.0    28.64    12.59    1.00   18.00    29.00    37.00     52.00
+AveRooms     20640.0     5.43     2.47    0.85    4.44     5.23     6.05    141.91
+AveBedrms    20433.0     1.10     0.48    0.33    1.01     1.05     1.10     34.07
+Population   20640.0  1425.48  1132.46    3.00   787.00  1166.00  1725.00  35682.00
+AveOccup     20640.0     3.07    10.39    0.69    2.43     2.82     3.28   1243.33
+Latitude     20640.0    35.63     2.14   32.54   33.93    34.26    37.71     41.95
+Longitude    20640.0  -119.57     2.00 -124.35 -121.80  -118.49  -118.01   -114.31
+MedHouseVal  20640.0     2.07     1.15    0.15     1.20     1.80     2.65      5.00</pre>
+  <p>Look at the extremes: <code>AveOccup</code> has a mean of 3.07 but a maximum of 1,243 occupants per household, and <code>AveRooms</code> reaches 141.9. These are a handful of districts with a tiny number of households. They are harmless for a straight line but will wreck the polynomial models of section 6 and 7: the square or cube of 1,243 is astronomically large.</p>
+
+  <h3>The response is capped</h3>
+  <p>The notebook then draws the histogram of <code>MedHouseVal</code>, the scatter of value against income, and the Pearson correlation of every numeric predictor with the value:</p>
+  <table class="tbl compact num">
+    <thead><tr><th>Predictor</th><th class="num">Pearson r with MedHouseVal</th></tr></thead>
+    <tbody>
+      <tr><th>MedInc</th><td class="num hi">0.688</td></tr>
+      <tr><th>AveRooms</th><td class="num">0.152</td></tr>
+      <tr><th>HouseAge</th><td class="num">0.106</td></tr>
+      <tr><th>Latitude</th><td class="num">-0.144</td></tr>
+      <tr><th>Longitude</th><td class="num">-0.046</td></tr>
+      <tr><th>AveBedrms</th><td class="num">-0.047</td></tr>
+      <tr><th>Population</th><td class="num">-0.025</td></tr>
+      <tr><th>AveOccup</th><td class="num">-0.024</td></tr>
+    </tbody>
+  </table>
+  <div class="callout warn"><strong class="callout-title">The cap at 5.0</strong><p>Every value above 500,000 dollars is recorded as 500,001, so 965 districts sit exactly at 5.00001 and the response is <strong>capped</strong>. No model can learn what lies above the cap. This is why a straight line will later predict values above 5, and why a vertical straight edge appears in the residual plot (section 5). Median income has by far the strongest correlation with the value, about 0.69 <a class="sref" data-p="9"></a>.</p></div>
+
+  <details class="reveal">
+    <summary>Self-check: which column is the response, which is categorical, and which one has missing values?</summary>
+    <p>Response: <code>MedHouseVal</code> (in units of 100,000 dollars). Categorical: <code>ocean_proximity</code>. Missing values: <code>AveBedrms</code>, 207 of 20,640 rows.</p>
+  </details>
+
+  <div class="quiz" data-section="s1"></div>
+</section>
+
+<section id="s2">
+  <h2>Training, validation and test sets, and the scikit-learn interface</h2>
+  <p>A model is judged by how well it predicts rows it has never seen. The rows are therefore split into three sets with three roles <a class="sref" data-p="10-11"></a>:</p>
+  <div class="grid3">
+    <div class="card"><h4>Training set</h4><p>Fits the <strong>parameters</strong> of every candidate model. The textbook the student learns from.</p></div>
+    <div class="card"><h4>Validation set</h4><p>Compares the candidates and chooses their <strong>hyperparameters</strong> (degree, alpha). The practice exams that decide how to study.</p></div>
+    <div class="card"><h4>Test set</h4><p>Plays the role of future rows. Takes part in <strong>no decision</strong>; scores the chosen model <strong>once</strong>, at the very end. The final exam.</p></div>
+  </div>
+  <p>A student who has seen the final exam gets a high grade that says nothing about what they learned. In the same way a test score that was used to choose between models no longer measures performance on new data, because the choice itself was fitted to the test rows.</p>
+
+  <pre class="code" data-title="Two calls of train_test_split make 60 / 20 / 20"><code>X, y = houses.drop(columns="MedHouseVal"), houses["MedHouseVal"]
+X_dev, X_test, y_dev, y_test = train_test_split(X, y, test_size=0.2, random_state=SEED)
+X_train, X_valid, y_train, y_valid = train_test_split(X_dev, y_dev, test_size=0.25, random_state=SEED)
+len(X_train), len(X_valid), len(X_test)</code></pre>
+  <pre class="output">(12384, 4128, 4128)</pre>
+  <ol class="steps">
+    <li><code>X, y = ...</code>: <code>X</code> is the table without the response column, <code>y</code> is the response column alone.</li>
+    <li>First call, <code>test_size=0.2</code>: a fifth of the 20,640 rows (4,128) is held out as the <strong>test set</strong>. The rest, 16,512 rows, is the <strong>development set</strong> (<code>X_dev</code>, <code>y_dev</code>: training and validation together).</li>
+    <li>Second call on the development rows, <code>test_size=0.25</code>: a quarter of 16,512 is 4,128, the <strong>validation set</strong>; the remaining 12,384 rows are the <strong>training set</strong>.</li>
+    <li><code>random_state=SEED</code> fixes the shuffle, so a rerun gives the same split. The shuffle matters because the file may be ordered (for example by region); without it the test set would hold only one part of California.</li>
+  </ol>
+  <div class="formula">\[ 0.8 \times 0.75 = 0.60 \ \text{(train)}, \qquad 0.8 \times 0.25 = 0.20 \ \text{(validation)}, \qquad 0.20 \ \text{(test)} \]<span class="cap">The second <code>test_size</code> is a fraction of the <em>development</em> rows, not of all rows. To get a validation share v of the whole data after holding out test share t, use <code>test_size = v / (1 - t)</code>.</span></div>
+  <div class="callout warn"><strong class="callout-title">Pitfall: the second test_size</strong><p>Writing <code>test_size=0.2</code> in the second call would give a validation set of 0.2 &times; 16,512 = 3,303 rows (16% of all rows) and a training set of 64%. The notebook uses 0.25 precisely because 0.25 &times; 0.8 = 0.2.</p></div>
+
+  <div class="widget" id="w-split">
+    <div class="widget-title">Two-step split: choose the fractions</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>First call: test_size <input type="range" name="t" min="0.05" max="0.4" step="0.05" value="0.2"> <output data-for="t"></output></label>
+        <label>Second call: test_size <input type="range" name="v" min="0.05" max="0.5" step="0.05" value="0.25"> <output data-for="v"></output></label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="ntrain"></b><span>training rows</span></div>
+        <div class="stat"><b data-out="nvalid"></b><span>validation rows</span></div>
+        <div class="stat"><b data-out="ntest"></b><span>test rows</span></div>
+        <div class="stat"><b data-out="shares"></b><span>shares of all rows (train / valid / test)</span></div>
+      </div>
+      <p class="note">Set the sliders to 0.2 and 0.25 to get the notebook's 12,384 / 4,128 / 4,128. Then set the second slider to 0.2 and watch the validation share fall to 16% instead of 20%.</p>
+    </div>
+  </div>
+
+  <h3>The estimator interface</h3>
+  <p>Every model in scikit-learn is an object with the same few methods, the same interface that the preparation steps of Exercise 3 use <a class="sref" data-p="12-13"></a>.</p>
+  <table class="tbl">
+    <thead><tr><th>Member</th><th>Who has it</th><th>What it does</th></tr></thead>
+    <tbody>
+      <tr><th><code>Model(hyper=...)</code></th><td>all</td><td>Creates the object with its hyperparameters, e.g. <code>Ridge(alpha=1.0)</code>. Nothing is learned yet.</td></tr>
+      <tr><th><code>fit(X, y)</code></th><td>models and transformers (transformers ignore y)</td><td>Learns the parameters from the <em>training</em> rows and stores them in attributes ending with an underscore; returns the object itself.</td></tr>
+      <tr><th><code>predict(X)</code></th><td>models</td><td>Returns the predictions for any rows.</td></tr>
+      <tr><th><code>score(X, y)</code></th><td>models</td><td>Default score: R&sup2; for regressors (higher is better).</td></tr>
+      <tr><th><code>transform(X)</code></th><td>transformers (scaler, imputer, encoder, PolynomialFeatures)</td><td>Applies what <code>fit</code> learned. Never refits.</td></tr>
+      <tr><th><code>fit_transform(X)</code></th><td>transformers</td><td><code>fit</code> then <code>transform</code> in one call; for the <em>training</em> rows only.</td></tr>
+      <tr><th><code>coef_</code>, <code>intercept_</code></th><td>fitted linear models</td><td>Fitted coefficients (one per input column) and intercept.</td></tr>
+    </tbody>
+  </table>
+  <pre class="code" data-title="A toy model: three rows that follow y = 2x"><code>toy_X = pd.DataFrame({"x": [1, 2, 3]})
+toy = LinearRegression().fit(toy_X, [2, 4, 6])
+toy.coef_.round(3), toy.predict(pd.DataFrame({"x": [10]})).round(3)</code></pre>
+  <pre class="output">(array([2.]), array([20.]))</pre>
+  <p><code>LinearRegression()</code> creates the object, <code>.fit(toy_X, [2, 4, 6])</code> learns the slope 2 and returns the fitted object (so the call chains), <code>toy.coef_</code> holds <code>[2.]</code> (an array with one entry per column), and <code>predict</code> returns an array with one prediction, 20, for the new row <code>x = 10</code>. Every model of the exercise is used exactly like this, whatever happens inside <code>fit</code>.</p>
+
+  <h3>The preparation and the pipeline</h3>
+  <p>A model and its preparation are joined with <code>make_pipeline</code>, so that <code>fit</code> learns every statistic of the preparation <em>and</em> every parameter of the model from the training rows alone. This is what prevents leakage. The preparation of Exercise 3 is rebuilt for the housing columns:</p>
+  <pre class="code" data-title="The preparation: impute, standardise, one-hot"><code>numeric = ["MedInc", "HouseAge", "AveRooms", "AveBedrms", "Population", "AveOccup", "Latitude",
+           "Longitude"]
+preparation = ColumnTransformer([
+    ("numeric", make_pipeline(SimpleImputer(strategy="median"), StandardScaler()), numeric),
+    ("ocean", OneHotEncoder(handle_unknown="ignore", sparse_output=False), ["ocean_proximity"]),
+])
+preparation.fit_transform(X_train).shape</code></pre>
+  <pre class="output">(12384, 13)</pre>
+  <p>The 8 numeric columns are filled with the training median and standardised (mean 0, standard deviation 1); the label becomes 5 indicator columns (one per category), giving 8 + 5 = <strong>13 prepared columns</strong>. <code>handle_unknown="ignore"</code> encodes an unseen category as all zeros instead of raising an error; <code>sparse_output=False</code> returns an ordinary array. Because the numeric columns are standardised, <strong>the coefficients of the later models are directly comparable</strong>.</p>
+
+  <div class="callout exam"><strong class="callout-title">Exam trap: fit on the test set</strong><p><code>scaler.fit_transform(X_test)</code> or <code>preparation.fit(X)</code> on all rows leaks information from the validation/test rows into the model. Use <code>fit</code>/<code>fit_transform</code> on training rows and only <code>transform</code>/<code>predict</code> on validation and test rows; with a pipeline this is automatic.</p></div>
+
+  <div class="quiz" data-section="s2"></div>
+</section>
+
+<section id="s3">
+  <h2>The baseline and the metrics</h2>
+  <p>A model is worth something only if it beats a model that ignores the predictors. <code>DummyRegressor</code> is that model: with <code>strategy="mean"</code> it predicts the <strong>mean of the training responses</strong> for every district <a class="sref" data-p="17"></a>. Before it is run, we need the yardsticks.</p>
+
+  <h3>Five metrics</h3>
+  <p>A <strong>metric</strong> turns the errors \( y_i - \hat y_i \) of \( n \) predictions into one number <a class="sref" data-p="14"></a>.</p>
+  <div class="grid2">
+    <div class="formula">\[ \text{MAE} = \frac{1}{n}\sum_i |y_i-\hat y_i| \]<span class="cap">Typical size of an error, in the units of the response (here 100,000 dollars). Every unit of error costs the same.</span></div>
+    <div class="formula">\[ \text{MAPE} = \frac{1}{n}\sum_i \frac{|y_i-\hat y_i|}{|y_i|} \]<span class="cap">Error as a share of the value; unitless. Breaks down when some \( y_i \) is near 0.</span></div>
+    <div class="formula">\[ \text{MSE} = \frac{1}{n}\sum_i (y_i-\hat y_i)^2 \]<span class="cap">Squares the errors, so one large error weighs more than several small ones. Units: squared (100,000 dollars)&sup2;. It is the loss that least squares minimises.</span></div>
+    <div class="formula">\[ \text{RMSE} = \sqrt{\text{MSE}} \]<span class="cap">The same quantity back in the units of the response. Always at least as large as the MAE.</span></div>
+  </div>
+  <div class="formula">\[ R^2 = 1 - \frac{\sum_i (y_i-\hat y_i)^2}{\sum_i (y_i-\bar y)^2} = 1 - \frac{\text{RSS}}{\text{TSS}} \]<span class="cap">The share of the squared deviation from the mean that the model removes. Predicting the mean gives 0, a perfect model gives 1, a model worse than the mean gives a <strong>negative</strong> value.</span></div>
+  <table class="tbl compact">
+    <thead><tr><th>Metric</th><th>Units</th><th>Outlier sensitivity</th><th>Scoring name</th><th>Use it when</th></tr></thead>
+    <tbody>
+      <tr><th>MAE</th><td>those of y</td><td>low (linear in the error)</td><td><code>neg_mean_absolute_error</code></td><td>every dollar of error costs the same; "how far off is a typical prediction?"</td></tr>
+      <tr><th>RMSE</th><td>those of y</td><td>high (squares)</td><td><code>neg_root_mean_squared_error</code></td><td>large misses are the costly ones; report with MAE</td></tr>
+      <tr><th>MSE</th><td>y squared</td><td>very high</td><td><code>neg_mean_squared_error</code></td><td>it is the loss of least squares</td></tr>
+      <tr><th>MAPE</th><td>none (a share)</td><td>low, but huge for y near 0</td><td><code>neg_mean_absolute_percentage_error</code></td><td>error judged relative to the response, when no y is near 0</td></tr>
+      <tr><th>R&sup2;</th><td>none</td><td>high (it is built from squares)</td><td><code>r2</code></td><td>"how much better than the mean?" beside an error in units and the baseline</td></tr>
+    </tbody>
+  </table>
+
+  <h3>The metrics on four districts, checked by hand</h3>
+  <pre class="code" data-title="regression_scores: all five metrics in one Series"><code>def regression_scores(y_true: pd.Series, y_pred: np.ndarray) -&gt; pd.Series:
+    return pd.Series({"MAE": mean_absolute_error(y_true, y_pred),
+                      "MAPE": mean_absolute_percentage_error(y_true, y_pred),
+                      "MSE": mean_squared_error(y_true, y_pred),
+                      "RMSE": root_mean_squared_error(y_true, y_pred),
+                      "R2": r2_score(y_true, y_pred)})
+
+
+regression_scores(pd.Series([1.0, 2.0, 3.0, 4.0]), np.array([1.5, 2.0, 2.0, 6.0])).round(3)</code></pre>
+  <pre class="output">MAE     0.875
+MAPE    0.333
+MSE     1.312
+RMSE    1.146
+R2     -0.050
+dtype: float64</pre>
+  <p>The true values are 1, 2, 3, 4 and the predictions 1.5, 2, 2, 6, so the errors \( y - \hat y \) are \( -0.5, 0, 1, -2 \) in absolute value 0.5, 0, 1, 2. Every figure can be checked <a class="sref" data-p="15-16"></a>:</p>
+  <table class="tbl">
+    <thead><tr><th>Metric</th><th>Computation</th><th class="num">Value</th></tr></thead>
+    <tbody>
+      <tr><th>MAE</th><td>\( (0.5+0+1+2)/4 \)</td><td class="num">0.875</td></tr>
+      <tr><th>MAPE</th><td>\( (0.5/1 + 0/2 + 1/3 + 2/4)/4 \): a third of the value on average</td><td class="num">0.333</td></tr>
+      <tr><th>MSE</th><td>\( (0.25+0+1+4)/4 = 5.25/4 \); the single error of 2 contributes 4 of the 5.25</td><td class="num">1.3125</td></tr>
+      <tr><th>RMSE</th><td>\( \sqrt{1.3125} \), larger than the MAE because of that one big error</td><td class="num">1.146</td></tr>
+      <tr><th>R&sup2;</th><td>mean of y is 2.5, TSS \( = 1.5^2+0.5^2+0.5^2+1.5^2 = 5 \); RSS = 5.25; \( 1 - 5.25/5 \)</td><td class="num bad">-0.05</td></tr>
+    </tbody>
+  </table>
+  <div class="callout exam"><strong class="callout-title">Why R&sup2; is negative here</strong><p>The model's squared error (5.25) is larger than that of simply predicting the mean (5). R&sup2; is not "a squared correlation" in this sense: on held-out rows it has no lower bound. A negative R&sup2; says the model is worse than the baseline.</p></div>
+  <div class="callout warn"><strong class="callout-title">Printed 1.312, not 1.3125</strong><p><code>.round(3)</code> turns 1.3125 into 1.312 (a tie is rounded to the even last digit, so 1.3125 gives 1.312). Do not be thrown by it in an "interpret the output" question.</p></div>
+
+  <h3>The baseline</h3>
+  <pre class="code" data-title="DummyRegressor and the results table"><code>baseline = DummyRegressor(strategy="mean").fit(X_train, y_train)
+results = pd.DataFrame({"baseline": regression_scores(y_valid, baseline.predict(X_valid))}).T
+results.round(3)</code></pre>
+  <pre class="output">          MAE   MAPE    MSE   RMSE    R2
+baseline  0.929  0.628  1.375  1.172  -0.0</pre>
+  <ol class="steps">
+    <li><code>DummyRegressor(strategy="mean").fit(X_train, y_train)</code> only computes the training mean of <code>y_train</code> (2.07 in units of 100,000 dollars) and ignores <code>X_train</code> except for its length.</li>
+    <li><code>baseline.predict(X_valid)</code> returns that same number for each of the 4,128 validation rows.</li>
+    <li><code>regression_scores(y_valid, ...)</code> scores it on the <strong>validation</strong> rows. A one-key dictionary of Series becomes a DataFrame with a column per metric after <code>.T</code> (transpose), so each model is one row of <code>results</code>.</li>
+  </ol>
+  <p>The baseline misses a district by 0.929, i.e. about <strong>93,000 dollars</strong> on average, and its R&sup2; is 0 (printed as <code>-0.0</code>: a tiny negative number, because the validation mean differs slightly from the training mean). <strong>R&sup2; of the mean predictor is 0 by construction</strong> on the data it was computed on, and RMSE of the baseline is the standard deviation of the response (about 1.17 here). The models are compared by RMSE, because a large error on one district costs more than several small ones, and MAPE is reported beside it.</p>
+  <div class="callout tip"><strong class="callout-title">Other baselines</strong><p><code>DummyRegressor(strategy="median")</code> predicts the median; for a skewed response scored by MAE the median is the better baseline, because the median minimises the mean absolute error just as the mean minimises the mean squared error.</p></div>
+
+  <div class="widget" id="w-base">
+    <div class="widget-title">Baseline against fitted line, with a movable outlier</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Outlier value (y of the last point) <input type="range" name="out" min="-2" max="14" step="0.5" value="6"> <output data-for="out"></output></label>
+        <label><input type="checkbox" name="line" checked> show the fitted line</label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="bmae"></b><span>baseline MAE</span></div>
+        <div class="stat"><b data-out="brmse"></b><span>baseline RMSE</span></div>
+        <div class="stat"><b data-out="lmae"></b><span>line MAE</span></div>
+        <div class="stat"><b data-out="lrmse"></b><span>line RMSE</span></div>
+        <div class="stat"><b data-out="lr2"></b><span>line R&sup2;</span></div>
+        <div class="stat"><b data-out="rat"></b><span>RMSE / MAE of the line</span></div>
+      </div>
+      <p class="note">Twelve points follow a line; the last point (red) is yours. Drag the slider so the outlier is far from the line: RMSE and R&sup2; react much more than MAE, and the RMSE/MAE ratio grows. The dashed grey line is the mean baseline (R&sup2; = 0 on the same points). All metrics here are computed on the plotted points, as in the four-district example.</p>
+    </div>
+  </div>
+
+  <details class="reveal task">
+    <summary>Exam-style task: true values 3, 5, 7, 9; predictions 4, 5, 6, 12. Compute MAE, MSE, RMSE and R&sup2;.</summary>
+    <p>Errors: 1, 0, -1, -3 (absolute 1, 0, 1, 3). MAE = 5/4 = 1.25. MSE = (1+0+1+9)/4 = 11/4 = 2.75. RMSE = 1.658. Mean of y = 6; TSS = 9+1+1+9 = 20; RSS = 11; R&sup2; = 1 - 11/20 = 0.45. One error of 3 gives 9 of the 11, the "squaring punishes large errors" effect.</p>
+  </details>
+
+  <div class="quiz" data-section="s3"></div>
+</section>
+
+<section id="s4">
+  <h2>Simple linear regression and gradient descent</h2>
+  <p><strong>Linear regression</strong> assumes that the response changes by a fixed amount for each unit of a predictor. With one predictor the model is a straight line <a class="sref" data-p="18"></a>:</p>
+  <div class="formula">\[ \hat y = \beta_0 + \beta_1 x \]<span class="cap">Intercept \( \beta_0 \): the prediction at \( x=0 \). Slope \( \beta_1 \): the change in the prediction when \( x \) grows by one unit.</span></div>
+  <p>The <strong>residual</strong> of a row is \( e_i = y_i - \hat y_i \), the vertical distance from its point to the line. <strong>Least squares</strong> chooses the line with the smallest mean squared residual. Setting the derivatives of the MSE to zero gives a closed form:</p>
+  <div class="formula">\[ \hat\beta_1 = \frac{\sum_i (x_i-\bar x)(y_i-\bar y)}{\sum_i (x_i-\bar x)^2}, \qquad \hat\beta_0 = \bar y - \hat\beta_1 \bar x \]<span class="cap">The slope is the covariance of x and y divided by the variance of x (both without the 1/n). The line always passes through the point of means \( (\bar x, \bar y) \).</span></div>
+
+  <pre class="code" data-title="Least squares by hand against LinearRegression"><code>x = X_train["MedInc"].to_numpy()
+slope = np.sum((x - x.mean()) * (y_train - y_train.mean())) / np.sum((x - x.mean()) ** 2)
+intercept = y_train.mean() - slope * x.mean()
+simple = LinearRegression().fit(X_train[["MedInc"]], y_train)
+(round(intercept, 3), round(slope, 3)), (round(simple.intercept_, 3), round(simple.coef_[0], 3))</code></pre>
+  <pre class="output">((np.float64(0.445), np.float64(0.419)), (np.float64(0.445), np.float64(0.419)))</pre>
+  <ul>
+    <li>Line 1: <code>x</code> is the income column as a NumPy array (the formula needs plain arithmetic).</li>
+    <li>Lines 2-3: the two formulas written as code. <code>(x - x.mean())</code> subtracts the mean from every entry; the sum of the products divided by the sum of squares is the slope.</li>
+    <li>Line 4: the same line from <code>LinearRegression</code>. Note the double brackets <code>X_train[["MedInc"]]</code>: scikit-learn wants a 2-D table (rows by columns), not a 1-D Series. With single brackets you get an error "Expected 2D array".</li>
+    <li>Last line: both give intercept 0.445 and slope 0.419. <code>simple.coef_</code> is an array, hence <code>coef_[0]</code> for the single slope.</li>
+  </ul>
+  <div class="callout example"><strong class="callout-title">Reading the line</strong><p>Income is in tens of thousands of dollars, the value in 100,000 dollars. Each additional 10,000 dollars of median income goes with about 0.419 &times; 100,000 = <strong>42,000 dollars</strong> more in median house value. For a district with income 5 (50,000 dollars) the line predicts \( 0.445 + 0.419 \times 5 = 2.54 \), about <strong>254,000 dollars</strong> <a class="sref" data-p="19-20"></a>.</p></div>
+  <div class="callout warn"><strong class="callout-title">Association, not effect</strong><p>The coefficient describes an association between districts. It does not say what would happen to a house value if somebody's income were raised.</p></div>
+  <p>The notebook draws 25 training districts with the line and each residual as a vertical segment: least squares picks the line for which the sum of the squared lengths of these segments is as small as possible. On the validation rows the simple model scores RMSE 0.846 and R&sup2; 0.480, against RMSE 1.172 and R&sup2; 0 for the baseline.</p>
+
+  <h3>Gradient descent</h3>
+  <p>A closed form exists for least squares but not for most models. <strong>Gradient descent</strong> finds the minimum of a loss by repeated small steps downhill. The gradient is the vector of derivatives of the loss; it points uphill, so each step moves the coefficients <em>against</em> it <a class="sref" data-p="21"></a>:</p>
+  <div class="formula">\[ \beta \leftarrow \beta - \eta\,\nabla L(\beta), \qquad \frac{\partial L}{\partial \beta_0} = -\frac{2}{n}\sum_i e_i, \qquad \frac{\partial L}{\partial \beta_1} = -\frac{2}{n}\sum_i x_i e_i \]<span class="cap">\( L \) is the MSE, \( e_i = y_i - \beta_0 - \beta_1 x_i \) the current residuals, \( \eta \) the learning rate. Because of the minus sign in the derivatives, "minus the gradient" becomes "plus \( \eta \cdot 2 \cdot \) mean residual".</span></div>
+  <p>Picture standing on a hillside in fog: you cannot see the valley but you can feel the slope underfoot. Repeated small steps in the steepest downhill direction lead to the bottom. The loss is the height, the coefficients are the position, and the gradient is the slope.</p>
+  <p>The <strong>learning rate</strong> \( \eta \) sets the size of a step. Too small wastes steps; too large overshoots and diverges. The predictor is <strong>standardised first</strong>, so that one learning rate suits both coefficients.</p>
+  <pre class="code" data-title="Gradient descent in NumPy: 60 steps, learning rate 0.1"><code>z = (x - x.mean()) / x.std()
+b0, b1, eta = 0.0, 0.0, 0.1
+history = []
+for _ in range(60):
+    residual = y_train.to_numpy() - (b0 + b1 * z)
+    b0 = b0 + eta * 2 * residual.mean()
+    b1 = b1 + eta * 2 * (z * residual).mean()
+    history.append((residual ** 2).mean())
+round(float(b0), 3), round(float(b1), 3)</code></pre>
+  <pre class="output">(2.07, 0.796)</pre>
+  <pre class="code"><code>round(float(intercept + slope * x.mean()), 3), round(float(slope * x.std()), 3)</code></pre>
+  <pre class="output">(2.07, 0.796)</pre>
+  <ol class="steps">
+    <li><code>z</code> is the standardised income (mean 0, standard deviation 1); the start is the flat line \( b_0 = b_1 = 0 \).</li>
+    <li>Each pass computes the <code>residual</code> of the current line for all training rows at once.</li>
+    <li>Both coefficients are updated from the <em>same</em> residual: \( b_0 \) by \( \eta \cdot 2 \cdot \overline{e} \), \( b_1 \) by \( \eta \cdot 2 \cdot \overline{z e} \). <code>history</code> records the training MSE of the line before the update.</li>
+    <li>After 60 steps \( b_0 = 2.07 \) and \( b_1 = 0.796 \). The second cell shows what the closed form says for the standardised predictor: the intercept is the <strong>mean value</strong> \( \bar y = 2.07 \) (at \( z = 0 \) the income is average) and the slope is <strong>change per standard deviation of income</strong> \( \hat\beta_1 \cdot s_x = 0.419 \times 1.899 = 0.796 \). Gradient descent and the formula agree.</li>
+  </ol>
+  <div class="callout example"><strong class="callout-title">One step by hand</strong><p>Start \( b_0 = b_1 = 0 \): the residuals are the values \( y \) themselves, so \( \overline{e} = \bar y = 2.070 \) and the first step gives \( b_0 = 0 + 0.1 \cdot 2 \cdot 2.070 = 0.414 \). For the slope, \( \overline{z e} = \overline{zy} = 0.7956 \) (the covariance of z and y), so \( b_1 = 0.1 \cdot 2 \cdot 0.7956 = 0.159 \). The training MSE at the start is \( \overline{y^2} = 5.615 \); after 60 steps it has flattened at the least-squares minimum, 0.697.</p></div>
+
+  <h4>Three learning rates</h4>
+  <table class="tbl num">
+    <thead><tr><th>Learning rate \( \eta \)</th><th class="num">b0 after 60 steps</th><th class="num">b1 after 60 steps</th><th class="num">training MSE after 60 steps</th><th>Verdict</th></tr></thead>
+    <tbody>
+      <tr><th>0.01</th><td class="num">1.454</td><td class="num">0.559</td><td class="num">1.151</td><td class="bad">still far from the bottom: too small</td></tr>
+      <tr><th>0.1</th><td class="num">2.070</td><td class="num">0.796</td><td class="num">0.697</td><td class="good">arrives quickly</td></tr>
+      <tr><th>1.05</th><td class="num">-628.2</td><td class="num">-241.4</td><td class="num">376,807</td><td class="bad">overshoots further at every step: diverges</td></tr>
+    </tbody>
+  </table>
+  <p>Why exactly 1? For a standardised predictor the MSE is a perfectly round bowl: each coefficient's distance to the minimum is multiplied by \( 1 - 2\eta \) at every step. So \( \eta = 0.1 \) shrinks the distance by 0.8 per step (after 60 steps \( 0.8^{60} \approx 10^{-6} \)); \( \eta = 0.5 \) lands on the minimum in one step; \( \eta = 1 \) jumps to the mirror point forever (factor \( -1 \)); \( \eta = 1.05 \) has factor \( -1.1 \), so the distance grows by 10% each step. This is why the notebook shows 1.05 and not 1.5.</p>
+  <div class="callout warn"><strong class="callout-title">Unscaled features break gradient descent</strong><p>Run the same loop on the raw income <code>x</code> with \( \eta = 0.1 \) and the training MSE reaches about \( 10^{55} \) (it diverges): the raw income has mean 3.9, so the bowl is a long narrow valley, and a step size that suits the steep direction is far too big. With \( \eta = 0.01 \) it no longer diverges but after 60 steps it is still at MSE 0.71 (slope 0.476, intercept 0.171, far from 0.419 and 0.445). Standardising makes the valley round, so one learning rate works for every coefficient. The same reason makes scaling a precondition for penalties (section 8).</p></div>
+
+  <div class="widget" id="w-gd">
+    <div class="widget-title">Gradient descent: learning rate and standardisation</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>log<sub>10</sub> of learning rate \( \eta \) <input type="range" name="eta" min="-3" max="0.1" step="0.05" value="-1"> <output data-for="eta"></output></label>
+        <label>Steps <input type="range" name="steps" min="1" max="100" step="1" value="40"> <output data-for="steps"></output></label>
+        <label><input type="checkbox" name="std" checked> standardise the predictor</label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="plot-host2"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="eta"></b><span>learning rate</span></div>
+        <div class="stat"><b data-out="b0"></b><span>b0 now</span></div>
+        <div class="stat"><b data-out="b1"></b><span>b1 now</span></div>
+        <div class="stat"><b data-out="mse"></b><span>training MSE now (minimum <span data-out="min"></span>)</span></div>
+        <div class="stat"><b data-out="verdict"></b><span>verdict</span></div>
+      </div>
+      <p class="note">The slider is on a log scale (from 0.001 to 1.26). With the box ticked, learning rates up to 0.9 converge, 0.5 in one step, above 1 it diverges. Untick the box: the same data in raw units diverge already above about 0.05 and converge very slowly below it. The data are a small synthetic income/value cloud with slope about 0.42, like the notebook's.</p>
+    </div>
+  </div>
+
+  <div class="callout tip"><strong class="callout-title">API you must know: the simple model</strong>
+  <table class="tbl compact">
+    <thead><tr><th>Call</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td><code>LinearRegression().fit(X[["col"]], y)</code></td><td>least squares; X must be 2-D</td></tr>
+      <tr><td><code>m.intercept_</code>, <code>m.coef_</code></td><td>\( \hat\beta_0 \) (scalar) and \( \hat\beta_1 \) (array of length 1)</td></tr>
+      <tr><td><code>m.predict(X_new)</code></td><td>\( \hat\beta_0 + \hat\beta_1 x \) for every row</td></tr>
+      <tr><td><code>m.score(X, y)</code></td><td>R&sup2; on the given rows</td></tr>
+    </tbody>
+  </table></div>
+
+  <div class="quiz" data-section="s4"></div>
+</section>
+
+<section id="s5">
+  <h2>Multiple linear regression, coefficients and residual diagnostics</h2>
+  <p><strong>Multiple linear regression</strong> uses several predictors at once <a class="sref" data-p="24"></a>:</p>
+  <div class="formula">\[ \hat y = \beta_0 + \beta_1 x_1 + \beta_2 x_2 + \dots + \beta_p x_p \]<span class="cap">Least squares again chooses the coefficients with the smallest training MSE (the closed form is a matrix formula; <code>LinearRegression</code> solves it for you).</span></div>
+  <p>The notebook fits two versions and adds both to the <code>results</code> table: the first uses the eight numeric columns <em>as they are</em> (only the gaps are filled), the second uses the full preparation, which standardises and adds the ocean proximity.</p>
+  <pre class="code" data-title="Two multiple regressions and the results so far"><code>results.loc["simple linear"] = regression_scores(y_valid, simple.predict(X_valid[["MedInc"]]))
+fill_only = ColumnTransformer([("numeric", SimpleImputer(strategy="median"), numeric)])
+raw_linear = make_pipeline(fill_only, LinearRegression()).fit(X_train, y_train)
+results.loc["multiple linear, 8 columns"] = regression_scores(y_valid, raw_linear.predict(X_valid))
+linear = make_pipeline(preparation, LinearRegression()).fit(X_train, y_train)
+results.loc["multiple linear, prepared"] = regression_scores(y_valid, linear.predict(X_valid))
+results.round(3)</code></pre>
+  <pre class="output">                              MAE   MAPE    MSE   RMSE     R2
+baseline                    0.929  0.628  1.375  1.172 -0.000
+simple linear               0.632  0.387  0.715  0.846  0.480
+multiple linear, 8 columns  0.531  0.312  0.522  0.723  0.620
+multiple linear, prepared   0.522  0.295  0.510  0.714  0.629</pre>
+  <ul>
+    <li><code>results.loc["name"] = Series</code> adds a row; the Series index (MAE, MAPE, ...) matches the columns.</li>
+    <li><code>fill_only</code> is a <code>ColumnTransformer</code> that only imputes the 8 numeric columns; the label column is dropped (columns not listed are removed by default).</li>
+    <li><code>make_pipeline(prep, LinearRegression()).fit(X_train, y_train)</code> fits the preparation on the training rows, transforms them, and fits the regression on the result. <code>predict(X_valid)</code> pushes raw validation rows through the same fitted steps.</li>
+  </ul>
+  <p>The validation RMSE falls from 0.846 (income alone) to 0.723 (eight columns) and to 0.714 (with the ocean proximity). For a plain linear regression, standardising does not change the predictions; the small gain from 0.723 to 0.714 comes from the extra ocean-proximity columns.</p>
+
+  <h3>Reading the coefficients</h3>
+  <p>Inside a pipeline the steps are indexed: <code>linear[0]</code> is the fitted preparation and <code>linear[-1]</code> is the fitted model <a class="sref" data-p="25"></a>.</p>
+  <pre class="code" data-title="Coefficients of the prepared linear model"><code>coefficients = pd.Series(linear[-1].coef_, index=linear[0].get_feature_names_out())
+coefficients.round(3)</code></pre>
+  <pre class="output">numeric__MedInc                      0.788
+numeric__HouseAge                    0.107
+numeric__AveRooms                   -0.197
+numeric__AveBedrms                   0.241
+numeric__Population                 -0.001
+numeric__AveOccup                   -0.040
+numeric__Latitude                   -0.500
+numeric__Longitude                  -0.511
+ocean__ocean_proximity_&lt;1H OCEAN    -0.343
+ocean__ocean_proximity_INLAND       -0.754
+ocean__ocean_proximity_ISLAND        1.672
+ocean__ocean_proximity_NEAR BAY     -0.321
+ocean__ocean_proximity_NEAR OCEAN   -0.255
+dtype: float64</pre>
+  <p><code>coef_</code> is a bare array in the order of the prepared columns, so <code>get_feature_names_out()</code> supplies the names (the prefix <code>numeric__</code> / <code>ocean__</code> is the name of the transformer). The intercept is 2.529.</p>
+  <div class="callout key"><strong class="callout-title">How to interpret a coefficient</strong>
+    <p>The numeric columns are standardised, so a coefficient is <strong>the change in the predicted value (in 100,000 dollars) per standard deviation of its column, with all other columns held fixed</strong>. <code>MedInc</code> 0.788: one standard deviation more income (about 19,000 dollars) goes with 78,800 dollars more predicted value, other columns fixed. Because all numeric columns have the same unit (standard deviations), the sizes are comparable: income, latitude and longitude matter most. The intercept 2.529 is the prediction for a district that is average in every numeric column and has every ocean indicator equal to 0 (the notebook calls this the reference category; since a real district has exactly one indicator equal to 1, its category's coefficient is added on top).</p></div>
+  <div class="callout warn"><strong class="callout-title">&quot;Held fixed&quot; changes the sign</strong><p><code>AveRooms</code> has a <em>negative</em> coefficient (-0.197), although more rooms go with higher values on their own (its correlation with the value is +0.152). At a fixed income and a fixed number of bedrooms, more rooms mean something else (e.g. a sparse, rural district). A multiple-regression coefficient is not the same as a one-predictor slope. The large negative <code>Latitude</code> and <code>Longitude</code> coefficients say that location matters a great deal once the other columns are fixed: further north or further east is worth less.</p></div>
+  <div class="callout warn"><strong class="callout-title">Pitfall: the dummy trap, and ISLAND</strong><p>The five one-hot columns sum to 1 in every row, so together with the intercept they are redundant, and the five coefficients are not individually meaningful; only their differences are. <code>ISLAND</code> has 1.672 because it has only 5 districts in the whole file: a coefficient estimated from very few rows is unreliable. (Plain <code>LinearRegression</code> still returns a solution because it uses the minimum-norm one.)</p></div>
+
+  <h3>One prediction, column by column</h3>
+  <pre class="code" data-title="Contributions of the first validation district"><code>row = X_valid.iloc[[0]]
+contributions = pd.Series(linear[0].transform(row)[0] * linear[-1].coef_,
+                          index=linear[0].get_feature_names_out())
+large = contributions[contributions.abs() &gt; 0.05]
+intercept_now = linear[-1].intercept_
+totals = pd.Series({"intercept": intercept_now, "sum of all": intercept_now + contributions.sum(),
+                    "prediction": linear.predict(row)[0]})
+pd.concat([large, totals]).round(3)</code></pre>
+  <pre class="output">numeric__MedInc                 -0.363
+numeric__HouseAge               -0.091
+numeric__AveRooms                0.063
+numeric__Latitude               -0.406
+numeric__Longitude               0.258
+ocean__ocean_proximity_INLAND   -0.754
+intercept                        2.529
+sum of all                       1.256
+prediction                       1.256
+dtype: float64</pre>
+  <p><code>X_valid.iloc[[0]]</code> (double brackets) keeps the row as a one-row table. <code>linear[0].transform(row)[0]</code> is its 13 prepared values; multiplying element-wise by <code>coef_</code> gives one <strong>contribution</strong> per column. A prediction is the intercept plus all contributions: \( 2.529 + (\text{sum of 13 contributions}) = 1.256 \), identical to <code>linear.predict(row)</code> (about 126,000 dollars). The district is inland (-0.754), its income is below average (3.0 against a mean of 3.87: -0.363) and its latitude (37.35) lowers it further (-0.406).</p>
+
+  <h3>Residual diagnostics</h3>
+  <p>A residual is observed minus predicted, \( e = y - \hat y \). The pattern of the residuals shows where a model goes wrong <a class="sref" data-p="28"></a>:</p>
+  <pre class="code" data-title="Residual plot and normal Q-Q plot on the validation rows (axis labels abbreviated)"><code>predicted = linear.predict(X_valid)
+residuals = y_valid - predicted
+fig, axes = plt.subplots(1, 2, figsize=(11, 3.6))
+axes[0].scatter(predicted, residuals, s=3, alpha=0.4, color=PALETTE[0])
+axes[0].axhline(0, color=INK)
+...
+(theoretical, ordered), (qq_slope, qq_intercept, _) = stats.probplot(residuals, dist="norm")
+axes[1].scatter(theoretical, ordered, s=3, color=PALETTE[0])
+axes[1].axline((0, qq_intercept), slope=qq_slope, color=PALETTE[1])</code></pre>
+  <p>Left: residuals against predictions, with a horizontal line at 0. Right: a normal Q-Q plot (<code>stats.probplot</code> returns the theoretical and ordered values and the fitted line), as in Exercise 2. Healthy residuals form an even band around 0 and the Q-Q points follow the line.</p>
+  <div class="tabs">
+    <div class="tab" data-tab="Even band (good)"><figure class="fig"><svg viewBox="0 0 300 170" width="300" role="img" aria-label="Residuals: even band"><line x1="34" y1="144" x2="292" y2="144" stroke="var(--ink-3)"/><line x1="34" y1="10" x2="34" y2="144" stroke="var(--ink-3)"/><line x1="34" y1="77.0" x2="292" y2="77.0" stroke="var(--ink)" stroke-width="1.2"/><circle cx="59.0" cy="79.4" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="67.4" cy="98.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="67.8" cy="43.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="73.9" cy="82.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="79.8" cy="58.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="88.2" cy="91.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="89.1" cy="81.4" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="89.8" cy="107.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="92.8" cy="111.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="98.7" cy="94.4" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="99.7" cy="78.4" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="100.3" cy="62.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="102.5" cy="33.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="103.4" cy="95.4" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="110.3" cy="59.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="112.1" cy="87.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="119.3" cy="79.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="128.5" cy="103.5" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="128.9" cy="103.4" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="131.6" cy="90.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="133.4" cy="98.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="134.9" cy="77.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="135.0" cy="89.6" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="136.3" cy="54.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="138.5" cy="74.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="139.2" cy="74.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="147.0" cy="56.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="147.2" cy="67.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="153.9" cy="77.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="157.6" cy="78.6" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="157.8" cy="79.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="161.1" cy="57.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="161.6" cy="63.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="162.5" cy="70.5" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="162.9" cy="62.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="163.1" cy="86.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="165.6" cy="67.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="168.0" cy="102.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="171.4" cy="52.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="173.0" cy="75.4" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="181.6" cy="73.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="187.4" cy="66.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="187.7" cy="77.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="190.6" cy="81.5" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="195.1" cy="55.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="200.6" cy="74.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="202.9" cy="93.4" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="206.7" cy="69.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="209.5" cy="107.5" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="217.4" cy="47.4" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="224.4" cy="80.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="228.3" cy="76.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="228.6" cy="36.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="231.5" cy="38.6" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="232.7" cy="74.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="235.7" cy="65.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="247.4" cy="57.5" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="248.5" cy="46.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="250.2" cy="79.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="254.3" cy="74.6" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="254.5" cy="55.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="257.2" cy="72.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="257.8" cy="63.5" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="260.4" cy="66.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="260.6" cy="97.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="262.7" cy="92.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="263.5" cy="124.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="263.6" cy="81.6" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="266.5" cy="53.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="267.1" cy="96.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="268.0" cy="55.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="269.5" cy="59.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="270.3" cy="78.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="271.1" cy="77.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="272.9" cy="75.5" r="2.2" fill="var(--c1)" opacity=".6"/><text x="163.0" y="162" text-anchor="middle" font-size="10">predicted value</text><text x="10" y="77.0" font-size="10" text-anchor="middle" transform="rotate(-90 10 77.0)">residual</text></svg><figcaption>Constant-width band around 0, no structure: the model captures the pattern; the remaining error looks like noise.</figcaption></figure></div>
+    <div class="tab" data-tab="Curve"><figure class="fig"><svg viewBox="0 0 300 170" width="300" role="img" aria-label="Residuals: curve"><line x1="34" y1="144" x2="292" y2="144" stroke="var(--ink-3)"/><line x1="34" y1="10" x2="34" y2="144" stroke="var(--ink-3)"/><line x1="34" y1="77.0" x2="292" y2="77.0" stroke="var(--ink)" stroke-width="1.2"/><circle cx="59.0" cy="63.4" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="67.4" cy="66.4" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="67.8" cy="64.5" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="73.9" cy="63.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="79.8" cy="67.5" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="88.2" cy="90.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="89.1" cy="75.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="89.8" cy="91.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="92.8" cy="87.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="98.7" cy="86.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="99.7" cy="91.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="100.3" cy="92.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="102.5" cy="90.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="103.4" cy="99.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="110.3" cy="104.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="112.1" cy="100.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="119.3" cy="92.5" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="128.5" cy="107.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="128.9" cy="87.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="131.6" cy="105.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="133.4" cy="137.6" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="134.9" cy="112.6" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="135.0" cy="91.5" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="136.3" cy="108.5" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="138.5" cy="113.6" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="139.2" cy="118.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="147.0" cy="97.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="147.2" cy="101.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="153.9" cy="105.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="157.6" cy="108.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="157.8" cy="97.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="161.1" cy="104.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="161.6" cy="124.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="162.5" cy="104.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="162.9" cy="110.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="163.1" cy="113.5" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="165.6" cy="104.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="168.0" cy="112.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="171.4" cy="141.5" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="173.0" cy="96.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="181.6" cy="100.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="187.4" cy="110.5" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="187.7" cy="112.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="190.6" cy="106.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="195.1" cy="119.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="200.6" cy="101.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="202.9" cy="106.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="206.7" cy="105.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="209.5" cy="110.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="217.4" cy="103.5" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="224.4" cy="81.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="228.3" cy="76.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="228.6" cy="84.4" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="231.5" cy="87.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="232.7" cy="95.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="235.7" cy="77.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="247.4" cy="58.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="248.5" cy="89.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="250.2" cy="60.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="254.3" cy="89.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="254.5" cy="71.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="257.2" cy="61.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="257.8" cy="78.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="260.4" cy="77.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="260.6" cy="59.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="262.7" cy="50.6" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="263.5" cy="63.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="263.6" cy="44.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="266.5" cy="63.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="267.1" cy="36.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="268.0" cy="52.4" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="269.5" cy="49.6" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="270.3" cy="44.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="271.1" cy="46.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="272.9" cy="29.4" r="2.2" fill="var(--c1)" opacity=".6"/><text x="163.0" y="162" text-anchor="middle" font-size="10">predicted value</text><text x="10" y="77.0" font-size="10" text-anchor="middle" transform="rotate(-90 10 77.0)">residual</text></svg><figcaption>Residuals bend: positive at both ends and negative in the middle (or the reverse). The model misses a bend; add polynomial terms or a transformation.</figcaption></figure></div>
+    <div class="tab" data-tab="Fan"><figure class="fig"><svg viewBox="0 0 300 170" width="300" role="img" aria-label="Residuals: fan"><line x1="34" y1="144" x2="292" y2="144" stroke="var(--ink-3)"/><line x1="34" y1="10" x2="34" y2="144" stroke="var(--ink-3)"/><line x1="34" y1="77.0" x2="292" y2="77.0" stroke="var(--ink)" stroke-width="1.2"/><circle cx="59.0" cy="61.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="67.4" cy="72.4" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="67.8" cy="78.4" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="73.9" cy="88.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="79.8" cy="84.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="88.2" cy="76.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="89.1" cy="78.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="89.8" cy="77.5" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="92.8" cy="76.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="98.7" cy="70.5" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="99.7" cy="95.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="100.3" cy="90.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="102.5" cy="61.6" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="103.4" cy="65.4" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="110.3" cy="85.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="112.1" cy="57.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="119.3" cy="88.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="128.5" cy="81.4" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="128.9" cy="109.4" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="131.6" cy="61.6" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="133.4" cy="77.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="134.9" cy="57.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="135.0" cy="63.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="136.3" cy="75.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="138.5" cy="73.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="139.2" cy="53.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="147.0" cy="80.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="147.2" cy="79.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="153.9" cy="75.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="157.6" cy="58.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="157.8" cy="56.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="161.1" cy="33.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="161.6" cy="78.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="162.5" cy="47.6" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="162.9" cy="91.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="163.1" cy="62.5" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="165.6" cy="73.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="168.0" cy="35.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="171.4" cy="61.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="173.0" cy="86.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="181.6" cy="61.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="187.4" cy="66.6" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="187.7" cy="84.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="190.6" cy="83.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="195.1" cy="101.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="202.9" cy="71.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="206.7" cy="46.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="209.5" cy="110.4" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="217.4" cy="109.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="224.4" cy="80.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="228.3" cy="80.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="228.6" cy="49.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="231.5" cy="108.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="232.7" cy="57.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="235.7" cy="23.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="247.4" cy="107.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="248.5" cy="42.6" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="250.2" cy="109.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="254.3" cy="62.4" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="254.5" cy="61.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="257.2" cy="10.5" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="257.8" cy="100.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="260.4" cy="68.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="260.6" cy="35.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="262.7" cy="119.6" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="263.5" cy="75.4" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="263.6" cy="108.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="266.5" cy="102.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="267.1" cy="48.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="268.0" cy="47.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="270.3" cy="21.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="271.1" cy="24.4" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="272.9" cy="81.6" r="2.2" fill="var(--c1)" opacity=".6"/><text x="163.0" y="162" text-anchor="middle" font-size="10">predicted value</text><text x="10" y="77.0" font-size="10" text-anchor="middle" transform="rotate(-90 10 77.0)">residual</text></svg><figcaption>The spread widens with the prediction (heteroscedasticity): errors grow with the value. Consider modelling the logarithm of the response or using relative-error metrics.</figcaption></figure></div>
+    <div class="tab" data-tab="Straight edge (cap)"><figure class="fig"><svg viewBox="0 0 300 170" width="300" role="img" aria-label="Residuals: capped edge"><line x1="34" y1="144" x2="292" y2="144" stroke="var(--ink-3)"/><line x1="34" y1="10" x2="34" y2="144" stroke="var(--ink-3)"/><line x1="34" y1="77.0" x2="292" y2="77.0" stroke="var(--ink)" stroke-width="1.2"/><circle cx="184.8" cy="71.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="119.6" cy="70.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="280.3" cy="89.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="174.3" cy="61.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="167.3" cy="111.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="92.1" cy="70.5" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="165.8" cy="53.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="279.0" cy="115.6" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="166.5" cy="100.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="237.5" cy="74.6" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="268.6" cy="72.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="77.5" cy="85.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="219.9" cy="64.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="106.4" cy="67.5" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="182.0" cy="99.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="253.1" cy="74.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="150.9" cy="98.6" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="225.6" cy="114.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="136.0" cy="121.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="200.2" cy="53.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="228.1" cy="76.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="188.5" cy="50.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="144.0" cy="103.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="229.7" cy="80.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="105.5" cy="66.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="145.1" cy="76.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="239.3" cy="63.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="180.4" cy="70.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="96.4" cy="86.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="217.0" cy="120.5" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="265.9" cy="92.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="112.4" cy="39.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="266.6" cy="70.4" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="77.9" cy="45.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="274.0" cy="85.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="202.7" cy="77.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="130.3" cy="90.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="111.0" cy="65.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="167.2" cy="71.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="166.2" cy="63.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="181.5" cy="48.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="183.8" cy="89.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="94.9" cy="58.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="128.3" cy="101.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="106.9" cy="50.6" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="246.2" cy="81.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="108.1" cy="74.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="214.6" cy="70.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="95.2" cy="39.6" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="211.8" cy="73.4" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="166.7" cy="82.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="180.8" cy="96.6" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="231.4" cy="67.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="141.0" cy="89.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="220.6" cy="82.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="265.6" cy="73.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="229.0" cy="60.6" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="200.7" cy="87.1" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="219.5" cy="59.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="261.2" cy="69.0" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="82.2" cy="102.7" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="282.3" cy="74.5" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="173.5" cy="46.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="261.5" cy="84.6" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="88.9" cy="60.4" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="135.5" cy="100.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="192.1" cy="65.9" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="194.4" cy="79.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="271.0" cy="71.5" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="142.2" cy="91.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="126.2" cy="89.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="207.9" cy="81.8" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="110.6" cy="87.2" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="265.4" cy="85.3" r="2.2" fill="var(--c1)" opacity=".6"/><circle cx="125.0" cy="77.0" r="2.2" fill="var(--c1)" opacity=".6"/><text x="163.0" y="162" text-anchor="middle" font-size="10">predicted value</text><text x="10" y="77.0" font-size="10" text-anchor="middle" transform="rotate(-90 10 77.0)">residual</text></svg><figcaption>A sharp diagonal upper edge: rows whose response is capped at 5.0 have residual 5.0 minus the prediction, so they lie on a straight line. This is the pattern in the housing residual plot.</figcaption></figure></div>
+  </div>
+  <div class="callout example"><strong class="callout-title">What the housing residuals show</strong><p>(1) A straight edge runs down the right of the plot: the districts capped at 5.0, whose residual can only be 5.0 minus the prediction. (2) Some predictions fall below 0 (3 districts) or above 5 (37 districts), which no true value can do. (3) The Q-Q plot leaves its line at both ends, so large errors are more common than a normal error allows (heavy tails). A straight plane through the predictors misses part of the pattern, which motivates polynomial features <a class="sref" data-p="28"></a>.</p></div>
+
+  <details class="reveal task">
+    <summary>Exam-style task: the residuals-against-predictions plot shows a U shape. What does it mean and what do you try?</summary>
+    <p>The linear model systematically over-predicts in some range and under-predicts in another: the relationship has curvature the straight plane cannot follow (underfitting, high bias). Try polynomial features (degree 2), interactions, or transform a predictor/the response; then compare validation RMSE, not training RMSE.</p>
+  </details>
+
+  <div class="callout tip"><strong class="callout-title">API you must know: multiple regression</strong>
+  <table class="tbl compact"><thead><tr><th>Call</th><th>Meaning</th></tr></thead><tbody>
+    <tr><td><code>pipe[0]</code>, <code>pipe[-1]</code>, <code>pipe[1]</code></td><td>first step, last step (the model), second step of a fitted pipeline</td></tr>
+    <tr><td><code>prep.get_feature_names_out()</code></td><td>names of the prepared columns, in the order of <code>coef_</code></td></tr>
+    <tr><td><code>results.loc["name"] = Series</code></td><td>add one candidate's scores as a row</td></tr>
+    <tr><td><code>X.iloc[[0]]</code> vs <code>X.iloc[0]</code></td><td>one-row table (2-D) vs a Series; <code>predict</code> needs the first</td></tr>
+  </tbody></table></div>
+
+  <div class="quiz" data-section="s5"></div>
+</section>
+
+<section id="s6">
+  <h2>Polynomial features, overfitting and underfitting</h2>
+  <p>A straight line cannot follow a curve. <code>PolynomialFeatures</code> adds the powers of the columns, \( x^2, x^3, \dots \), and the products of pairs (and triples, ...) of columns, such as \( x_1 x_2 \), as <em>new columns</em>; a linear model on them fits a curved surface. The model is still <strong>linear in its coefficients</strong>, so least squares fits it exactly as before <a class="sref" data-p="31-32"></a>.</p>
+  <pre class="code" data-title="Powers and products of two columns"><code>toy_poly = PolynomialFeatures(degree=2, include_bias=False).fit(pd.DataFrame({"a": [2], "b": [3]}))
+list(toy_poly.get_feature_names_out()), toy_poly.transform(pd.DataFrame({"a": [2], "b": [3]}))[0]</code></pre>
+  <pre class="output">(['a', 'b', 'a^2', 'a b', 'b^2'], array([2., 3., 4., 6., 9.]))</pre>
+  <p>For \( a = 2 \), \( b = 3 \), degree 2 gives \( a, b, a^2 = 4, ab = 6, b^2 = 9 \). The product \( ab \) is an <strong>interaction</strong>: it lets the effect of one column depend on the value of the other (for example the effect of income depending on the location). With <code>include_bias=True</code> (the default) a leading column of ones is added as well, which is useless for <code>LinearRegression</code> because it fits its own intercept: that is why the notebook passes <code>include_bias=False</code>.</p>
+
+  <h3>How many columns?</h3>
+  <p>For \( p \) input columns and degree \( d \), the number of output columns (including the column of ones) is the number of monomials of degree at most \( d \):</p>
+  <div class="formula">\[ \binom{p+d}{d} \qquad\text{(with the bias column; subtract 1 for } \texttt{include\_bias=False}\text{)} \]<span class="cap">Degree 2 for p columns: 1 (ones) + p (the columns) + p (squares) + p(p-1)/2 (products of two different columns).</span></div>
+  <pre class="code"><code>PolynomialFeatures(degree=2).fit(X_train[numeric].fillna(0)).n_output_features_</code></pre>
+  <pre class="output">45</pre>
+  <p>For the 8 numeric columns and degree 2: 1 + 8 + 8 + 28 = \( \binom{10}{2} = 45 \) <a class="sref" data-p="31"></a>. (<code>fillna(0)</code> is needed only because <code>PolynomialFeatures</code> cannot take gaps; only the number of columns is asked for here.) After the full preparation there are <strong>13 columns</strong>, so the number of columns for degrees 1 to 4 is \( \binom{13+d}{d} - 1 \):</p>
+  <table class="tbl num compact">
+    <thead><tr><th>degree</th><th class="num">columns (13 inputs, no bias)</th><th>Formula</th></tr></thead>
+    <tbody>
+      <tr><th>1</th><td class="num">13</td><td>\( \binom{14}{1}-1 \)</td></tr>
+      <tr><th>2</th><td class="num">104</td><td>\( \binom{15}{2}-1 = 105-1 \)</td></tr>
+      <tr><th>3</th><td class="num">559</td><td>\( \binom{16}{3}-1 = 560-1 \)</td></tr>
+      <tr><th>4</th><td class="num">2,379</td><td>\( \binom{17}{4}-1 = 2380-1 \)</td></tr>
+    </tbody>
+  </table>
+  <div class="callout warn"><strong class="callout-title">Columns explode</strong><p>Degree 4 on 13 columns gives 2,379 columns for 12,384 training rows: the model has almost as many coefficients as it has rows to learn them from. This is why more flexibility eventually hurts, and why a penalty (section 8) is needed.</p></div>
+
+  <h3>Choosing the degree on the validation set</h3>
+  <p>The degree is a hyperparameter, so it is chosen on the validation set <a class="sref" data-p="33-34"></a>.</p>
+  <pre class="code" data-title="Degree 1 to 4: fit on train, score on train and validation"><code>rows = []
+for degree in range(1, 5):
+    model = make_pipeline(preparation, PolynomialFeatures(degree, include_bias=False), LinearRegression())
+    model.fit(X_train, y_train)
+    rows.append({"degree": degree, "columns": model[1].n_output_features_,
+                 "training RMSE": root_mean_squared_error(y_train, model.predict(X_train)),
+                 "validation RMSE": root_mean_squared_error(y_valid, model.predict(X_valid)),
+                 "validation MAPE": mean_absolute_percentage_error(y_valid, model.predict(X_valid))})
+degrees = pd.DataFrame(rows).set_index("degree")
+degrees.round(3)</code></pre>
+  <pre class="output">        columns  training RMSE  validation RMSE  validation MAPE
+degree                                                          
+1            13          0.713            0.714            0.295
+2           104          0.627            0.641            0.253
+3           559          0.543            1.150            0.234
+4          2379          0.720            1.944            0.340
+</pre>
+  <p>Read the table across the whole row:</p>
+  <ul>
+    <li>The <strong>training RMSE</strong> falls from degree 1 to degree 3 (0.713, 0.627, 0.543): more columns can always fit the training rows at least as well. At degree 4 it rises again to 0.720, which a least-squares fit should never do on the training rows: the 2,379 columns contain enormous powers of the extreme districts, so the numerical solution is no longer accurate. Do not trust degree 4 at all.</li>
+    <li>The <strong>validation RMSE</strong> is lowest at <strong>degree 2</strong> (0.641), then jumps to 1.150 at degree 3 (worse than the straight line at 0.714) and to 1.944 at degree 4. This is overfitting.</li>
+    <li>The <strong>validation MAPE</strong> keeps improving up to degree 3 (0.295, 0.253, 0.234) and only degree 4 is worse (0.340): <em>the two metrics disagree</em> <a class="sref" data-p="35"></a>.</li>
+  </ul>
+  <p>Why they disagree: a few districts with extreme averages (hundreds of occupants per household) get wild predictions from the high powers. Those few errors barely move an <em>average percentage</em> but dominate a <em>squared</em> error. This is outlier sensitivity again: choose the metric that matches the cost of an error, and here RMSE was chosen. Degree 2 has the lowest validation RMSE, and its validation scores join the results table:</p>
+  <pre class="code" data-title="The candidates so far"><code>best_poly = make_pipeline(preparation, PolynomialFeatures(2, include_bias=False), LinearRegression())
+best_poly.fit(X_train, y_train)
+results.loc["polynomial, degree 2"] = regression_scores(y_valid, best_poly.predict(X_valid))
+results.round(3)</code></pre>
+  <pre class="output">                              MAE   MAPE    MSE   RMSE     R2
+baseline                    0.929  0.628  1.375  1.172 -0.000
+simple linear               0.632  0.387  0.715  0.846  0.480
+multiple linear, 8 columns  0.531  0.312  0.522  0.723  0.620
+multiple linear, prepared   0.522  0.295  0.510  0.714  0.629
+polynomial, degree 2        0.446  0.253  0.411  0.641  0.701</pre>
+  <p>Degree 2 has the lowest validation RMSE so far, 0.641, against 0.714 for the straight line on the prepared columns <a class="sref" data-p="38"></a>.</p>
+
+  <h3>Overfitting and underfitting</h3>
+  <p>The training error falls with every degree, because a more flexible model fits its training rows at least as closely. <strong>Overfitting</strong> is a model so flexible that it learns the noise of its training rows along with the pattern, and so predicts new rows worse. <strong>Underfitting</strong> is a model too rigid to follow the pattern (a straight line through a curve). The expected error on new data splits into three parts <a class="sref" data-p="36"></a>:</p>
+  <table class="tbl">
+    <thead><tr><th>Part of the error</th><th>What it is</th><th>As flexibility grows</th></tr></thead>
+    <tbody>
+      <tr><th>Bias</th><td>systematic error of a model too simple for the pattern</td><td class="good">falls</td></tr>
+      <tr><th>Variance</th><td>how much the fit changes from one training sample to another</td><td class="bad">grows</td></tr>
+      <tr><th>Noise</th><td>the error that no model can remove</td><td>stays</td></tr>
+    </tbody>
+  </table>
+  <p>The training error only ever falls, so it <strong>cannot</strong> find the balance between bias and variance. Only held-out rows reveal it. The classic picture uses 15 noisy points from a sine curve: a line misses the curve (underfitting), a cubic follows it, a polynomial of degree 12 passes close to every point and swings wildly between them (overfitting) <a class="sref" data-p="37"></a>.</p>
+
+  <div class="widget" id="w-poly">
+    <div class="widget-title">Polynomial degree: training and validation error</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Degree <input type="range" name="deg" min="1" max="12" step="1" value="3"> <output data-for="deg"></output></label>
+        <label>Training points <input type="range" name="n" min="10" max="60" step="5" value="15"> <output data-for="n"></output></label>
+        <button class="btn small" type="button" data-action="redraw">New noise</button>
+      </div>
+      <div class="plot-host"></div>
+      <div class="plot-host2"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="trn"></b><span>training RMSE</span></div>
+        <div class="stat"><b data-out="val"></b><span>validation RMSE</span></div>
+        <div class="stat"><b data-out="cols"></b><span>columns (1 input, no bias)</span></div>
+        <div class="stat"><b data-out="diag"></b><span>diagnosis</span></div>
+      </div>
+      <p class="note">Top: the sine curve (grey), the noisy training points and the fitted polynomial. Bottom: training RMSE (blue) and validation RMSE (orange) for every degree; the marker is the current degree. Raise the degree: the training error falls all the way, the validation error has a minimum and then climbs. With more training points the high degrees overfit less. (A fresh set of noise gives a different curve but the same shape.)</p>
+    </div>
+  </div>
+
+  <div class="callout key"><strong class="callout-title">Exam pattern: reading a train/validation table</strong>
+    <ul>
+      <li>Both errors high and close together: <strong>underfitting</strong> (high bias). Add flexibility.</li>
+      <li>Training error low, validation error much higher: <strong>overfitting</strong> (high variance). Reduce flexibility, add a penalty or more data.</li>
+      <li>Pick the hyperparameter with the lowest <em>validation</em> error (not training error), then report the test error once.</li>
+    </ul>
+  </div>
+  <div class="callout tip"><strong class="callout-title">API you must know: polynomial features</strong>
+  <table class="tbl compact"><thead><tr><th>Call</th><th>Meaning</th></tr></thead><tbody>
+    <tr><td><code>PolynomialFeatures(degree=d)</code></td><td>every power and product up to degree d</td></tr>
+    <tr><td><code>include_bias=False</code></td><td>omit the column of ones (the linear model fits its own intercept)</td></tr>
+    <tr><td><code>interaction_only=True</code></td><td>only products of different columns, no squares</td></tr>
+    <tr><td><code>.n_output_features_</code>, <code>.get_feature_names_out()</code></td><td>number and names of the new columns</td></tr>
+    <tr><td>a scaler after the powers, then a penalty</td><td>keeps many large columns stable, as for degree 3 (section 8)</td></tr>
+  </tbody></table></div>
+
+  <div class="quiz" data-section="s6"></div>
+</section>
+
+<section id="s7">
+  <h2>Cross-validation</h2>
+  <p>The validation set of 4,128 districts gives <em>one</em> score, and another split would give a slightly different one. <strong>k-fold cross-validation</strong> reuses the rows instead <a class="sref" data-p="39"></a>:</p>
+  <ol class="steps">
+    <li>Cut the rows into <strong>k parts of (nearly) equal size</strong>, called folds.</li>
+    <li>Hold each fold out in turn: fit a model on the other \( k-1 \) folds and score it on the held-out fold.</li>
+    <li>Average the \( k \) scores (and look at their spread).</li>
+  </ol>
+  <p>Every row is held out exactly once, and the spread of the \( k \) scores shows how much a score moves with the split. With 5 folds each model is fitted 5 times, each time on 80% of the development rows. The cross-validation runs on the <strong>development rows</strong> (training + validation), so the test rows stay untouched.</p>
+  <div class="formula">\[ \text{CV score} = \frac{1}{k}\sum_{j=1}^{k} \text{score}_j, \qquad \text{cost: } k \text{ fits per candidate} \]<span class="cap">The price of cross-validation is k times the fitting time of one validation split.</span></div>
+
+  <pre class="code" data-title="KFold: the folds of the development rows"><code>folds = KFold(n_splits=5, shuffle=True, random_state=SEED)
+[(len(fit_rows), len(held_out_rows)) for fit_rows, held_out_rows in folds.split(X_dev)]</code></pre>
+  <pre class="output">[(13209, 3303), (13209, 3303), (13210, 3302), (13210, 3302), (13210, 3302)]</pre>
+  <p><code>KFold</code> only <em>defines</em> the splits; <code>.split(X_dev)</code> yields, for each fold, the positions of the fitting rows and of the held-out rows. The 16,512 development rows do not divide by 5 exactly, so the first two folds hold 3,303 rows and the others 3,302 (the first \( n \bmod k \) folds get one extra row). <code>shuffle=True</code> with <code>random_state</code> mixes the rows in the same way on every run; without <code>shuffle=True</code> the folds are consecutive blocks of the file, which is dangerous if the file is ordered <a class="sref" data-p="40"></a>.</p>
+
+  <div class="widget" id="w-kfold">
+    <div class="widget-title">k-fold cross-validation, one fold at a time</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Folds k <input type="range" name="k" min="2" max="10" step="1" value="5"> <output data-for="k"></output></label>
+        <label>Held-out fold <input type="range" name="f" min="1" max="10" step="1" value="1"> <output data-for="f"></output></label>
+        <label><input type="checkbox" name="shuf" checked> shuffle=True</label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="sizes"></b><span>fitting rows / held-out rows</span></div>
+        <div class="stat"><b data-out="score"></b><span>RMSE on this fold</span></div>
+        <div class="stat"><b data-out="all"></b><span>all folds</span></div>
+        <div class="stat"><b data-out="ms"></b><span>mean &plusmn; std</span></div>
+      </div>
+      <p class="note">Forty synthetic rows with a trend are drawn as cells; the dark cells are held out. Move the fold slider: every cell is held out exactly once. Untick shuffle: the folds become blocks, and on data with a trend each block is a different region, so the fold scores spread out. The mean &plusmn; std of the k scores is what you report.</p>
+    </div>
+  </div>
+
+  <h3>cross_val_score and the minus sign</h3>
+  <pre class="code" data-title="cross_val_score on the degree-2 pipeline"><code>fold_rmse = -cross_val_score(best_poly, X_dev, y_dev, cv=folds, scoring="neg_root_mean_squared_error")
+fold_rmse.round(3), round(fold_rmse.mean(), 3), round(fold_rmse.std(), 3)</code></pre>
+  <pre class="output">(array([0.639, 0.64 , 9.879, 1.949, 1.201]), np.float64(2.861), np.float64(3.542))</pre>
+  <ol class="steps">
+    <li><code>cross_val_score(model, X, y, cv=folds, scoring=...)</code> clones the (pipeline) model, fits it on each fitting part, scores it on each held-out part and returns <strong>one score per fold</strong> (an array of length 5). The pipeline is refitted <em>inside</em> every fold, so the preparation never sees the held-out rows.</li>
+    <li>Scikit-learn <strong>always maximises</strong> a score, so every error is reported <strong>negated</strong>: <code>neg_root_mean_squared_error</code> returns \( -\text{RMSE} \) (-0.639 means RMSE 0.639; "greater is better" holds for all scorers). The leading minus in <code>-cross_val_score(...)</code> turns it back into an error.</li>
+    <li>Report <strong>mean &plusmn; std</strong>: 2.861 &plusmn; 3.542. The standard deviation is larger than the mean, a warning sign by itself. (<code>.std()</code> on a NumPy array divides by \( n \), not \( n-1 \).)</li>
+  </ol>
+  <p>Two folds score like the validation set (0.639, 0.640), and the other three score far worse, one of them with an RMSE of almost 10. Those folds hold a few districts with extreme averages (hundreds of occupants per household); the squares and products of those values send their predictions far off. The single validation split had hidden how fragile the degree-2 model is, which is why a choice should rest on several splits <a class="sref" data-p="41"></a>.</p>
+  <div class="callout exam"><strong class="callout-title">Why cross-validate on X_dev and not on all rows</strong><p>The test rows must stay untouched. Cross-validation is a replacement for the <em>validation</em> set, so it runs on training + validation (the development rows). Using the full table inside <code>cross_val_score</code> and then reporting a test score would make the test score optimistic.</p></div>
+
+  <h3>cross_validate: several metrics at once</h3>
+  <pre class="code" data-title="cross_validate with a dictionary of scorers"><code>scoring = {"RMSE": "neg_root_mean_squared_error", "MAE": "neg_mean_absolute_error", "R2": "r2"}
+fold_scores = cross_validate(best_poly, X_dev, y_dev, cv=folds, scoring=scoring, return_train_score=True)
+pd.DataFrame(fold_scores).round(3)</code></pre>
+  <pre class="output">   fit_time  score_time  test_RMSE  train_RMSE  test_MAE  train_MAE  test_R2  train_R2
+0     1.135       0.016     -0.639      -0.627    -0.442     -0.449    0.704     0.705
+1     1.257       0.029     -0.640      -0.622    -0.459     -0.443    0.693     0.712
+2     1.525       0.072     -9.879      -0.621    -0.627     -0.443  -70.022     0.711
+3     1.113       0.033     -1.949      -0.614    -0.482     -0.442   -1.922     0.721
+4     0.909       0.021     -1.201      -0.626    -0.460     -0.448   -0.092     0.709</pre>
+  <p>Look at fold 2: training RMSE 0.621 but held-out RMSE 9.879, and held-out R&sup2; = -70: a model <em>far</em> worse than the mean. Its MAE, 0.627, is only moderately bad: the outlier-sensitive metrics (RMSE, R&sup2;) explode while MAE barely notices. The training columns are almost constant (0.61-0.63), so the model looks fine until it meets the extreme districts.</p>
+  <p><code>cross_validate</code> returns a dictionary, with a key for every metric: <code>test_RMSE</code>, <code>test_MAE</code>, <code>test_R2</code> (the held-out scores; "test" here means "the held-out fold", not the final test set), the same with <code>train_</code> because of <code>return_train_score=True</code>, and <code>fit_time</code> / <code>score_time</code>. The error scores are negative as before. Comparing <code>train_</code> and <code>test_</code> columns is the cross-validated version of the overfitting picture: a big gap means variance. The times vary from run to run; the scores do not.</p>
+
+  <div class="callout tip"><strong class="callout-title">API you must know: cross-validation</strong>
+  <table class="tbl compact"><thead><tr><th>Call</th><th>Returns</th></tr></thead><tbody>
+    <tr><td><code>KFold(n_splits=5, shuffle=True, random_state=SEED)</code></td><td>splitter; <code>.split(X)</code> yields (fit_idx, held_out_idx)</td></tr>
+    <tr><td><code>cross_val_score(model, X, y, cv=, scoring=)</code></td><td>one score per fold (array)</td></tr>
+    <tr><td><code>cross_validate(..., scoring=[...] or {...}, return_train_score=True)</code></td><td>dict: <code>test_*</code>, <code>train_*</code>, <code>fit_time</code>, <code>score_time</code></td></tr>
+    <tr><td><code>cross_val_predict(model, X, y, cv=)</code></td><td>a held-out prediction for every row (for residual plots)</td></tr>
+    <tr><td><code>cv=5</code> (an int)</td><td>unshuffled folds (for regressors); pass a <code>KFold</code> to control shuffling and the seed</td></tr>
+  </tbody></table></div>
+
+  <details class="reveal task">
+    <summary>Exam-style task: five fold RMSEs are 0.60, 0.70, 0.65, 0.55, 0.75. Report the cross-validated RMSE; what does <code>cross_val_score</code> with <code>neg_root_mean_squared_error</code> return?</summary>
+    <p>Mean = 3.25/5 = 0.65. Deviations: -0.05, 0.05, 0, -0.10, 0.10; squares sum to 0.025, so std (divide by 5) = \( \sqrt{0.005} = 0.071 \) (with \( n-1 \): 0.079). Report 0.65 &plusmn; 0.07. The function returns the array [-0.60, -0.70, -0.65, -0.55, -0.75]: negative, because scikit-learn maximises scores.</p>
+  </details>
+
+  <div class="quiz" data-section="s7"></div>
+</section>
+
+<section id="s8">
+  <h2>Regularization: ridge, lasso, elastic net and the path</h2>
+  <p>Least squares picks the coefficients that make the <em>training</em> error as small as possible, and nothing stops it from using very large coefficients to shave a little off that error. With many columns, as polynomial features create, those coefficients swing wildly and the predictions with them, as the RMSE of degree 3 showed. <strong>Regularization</strong> adds a penalty that grows with the size of the coefficients to the quantity being minimised <a class="sref" data-p="44"></a>:</p>
+  <div class="formula">\[ \text{training error} + \lambda \times \text{size of the coefficients} \]<span class="cap">The model balances fitting the training rows against keeping the coefficients small; \( \lambda \ge 0 \) sets the balance. In scikit-learn \( \lambda \) is called <code>alpha</code>.</span></div>
+  <ul>
+    <li>\( \lambda = 0 \): ordinary least squares. Very large \( \lambda \): every coefficient is 0 and the model predicts the mean.</li>
+    <li>The penalty trades a little <strong>bias</strong> for less <strong>variance</strong>.</li>
+    <li>The intercept is <strong>not</strong> penalised.</li>
+  </ul>
+  <table class="tbl">
+    <thead><tr><th>Model</th><th>Penalty</th><th>Effect</th><th>scikit-learn</th></tr></thead>
+    <tbody>
+      <tr><th>Ridge</th><td>\( \lambda\sum_j \beta_j^2 \)</td><td>shrinks every coefficient towards 0, sets none exactly to 0</td><td><code>Ridge(alpha=)</code>, <code>RidgeCV(alphas=)</code></td></tr>
+      <tr><th>Lasso</th><td>\( \lambda\sum_j |\beta_j| \)</td><td>sets some coefficients exactly to 0: it also <strong>selects columns</strong> (least absolute shrinkage and selection operator)</td><td><code>Lasso(alpha=)</code>, <code>LassoCV(alphas=, cv=, max_iter=)</code></td></tr>
+      <tr><th>Elastic net</th><td>a mix: share \( \rho \) of the lasso penalty, \( 1-\rho \) of ridge</td><td>both</td><td><code>ElasticNetCV(l1_ratio=[...], alphas=, cv=)</code>; \( \rho \) is <code>l1_ratio</code></td></tr>
+    </tbody>
+  </table>
+  <div class="callout warn"><strong class="callout-title">alpha is not comparable between models</strong><p>Scikit-learn scales the data term differently for each model: the lasso and elastic net divide the squared error by \( 2n \), ridge does not. That is why the chosen ridge <code>alpha</code> below is 1778 while the lasso <code>alpha</code> is 0.0046. Compare models by validation error, never by the value of <code>alpha</code>.</p></div>
+
+  <h3>Ridge shrinks the coefficients</h3>
+  <pre class="code" data-title="Ridge at four strengths on the 13 prepared columns"><code>shrinking = {}
+for strength in [0.1, 100, 1000, 10000]:
+    ridge_now = make_pipeline(preparation, Ridge(alpha=strength)).fit(X_train, y_train)
+    kept = ridge_now[-1].coef_[[0, 1, 6]].round(3)
+    shrinking[strength] = dict(zip(["MedInc", "HouseAge", "Latitude"], kept))
+    error = root_mean_squared_error(y_valid, ridge_now.predict(X_valid))
+    shrinking[strength]["validation RMSE"] = round(error, 3)
+pd.DataFrame(shrinking)</code></pre>
+  <pre class="output">                   0.1      100.0    1000.0   10000.0
+MedInc            0.788    0.772    0.689    0.417
+HouseAge          0.107    0.110    0.118    0.079
+Latitude         -0.500   -0.420   -0.233   -0.087
+validation RMSE   0.714    0.717    0.731    0.852</pre>
+  <p>The loop fits ridge four times; <code>coef_[[0, 1, 6]]</code> picks the coefficients of the columns at positions 0, 1 and 6 (<code>MedInc</code>, <code>HouseAge</code>, <code>Latitude</code>); a dictionary per strength becomes one column of the table <a class="sref" data-p="45-46"></a>. As <code>alpha</code> grows the coefficients shrink towards 0, the latitude fastest (it is correlated with the longitude, so its job can be taken over), and the median income keeps more than half of its size (0.417 of 0.788) even at <code>alpha=10000</code>. Not every coefficient shrinks steadily: <code>HouseAge</code> first <em>grows</em> a little (0.107 to 0.118) while the correlated columns give way. A penalty decides how much total size the coefficients may have and gives it to the columns that reduce the error most. The validation RMSE barely moves at first (0.714, 0.717) and grows once the penalty removes real signal as well as noise (0.852).</p>
+
+  <h3>Scaling as a precondition</h3>
+  <p>A penalty treats every coefficient alike, but the <em>size</em> of a coefficient depends on the units of its column. The lasso with <code>alpha=1.0</code> on the eight <em>raw</em> columns shows what goes wrong <a class="sref" data-p="47"></a>:</p>
+  <pre class="code" data-title="Lasso on unscaled columns"><code>raw_lasso = make_pipeline(fill_only, Lasso(alpha=1.0)).fit(X_train, y_train)
+pd.Series(raw_lasso[-1].coef_, index=numeric).round(4)</code></pre>
+  <pre class="output">MedInc        0.1464
+HouseAge      0.0056
+AveRooms      0.0000
+AveBedrms     0.0000
+Population   -0.0000
+AveOccup     -0.0000
+Latitude     -0.0000
+Longitude    -0.0000
+dtype: float64</pre>
+  <p>The lasso keeps only <code>MedInc</code> and <code>HouseAge</code> and removes the location entirely, although latitude and longitude carry a lot of signal (their standardised coefficients were -0.50 and -0.51). A column measured in large numbers (population in thousands) needs only a tiny coefficient to matter, so the penalty hardly touches it, while a column in small units needs a large coefficient and is penalised heavily. The units, not the usefulness, decide who survives. With standardised columns every coefficient is measured per standard deviation and the penalty compares like with like. (<code>-0.0000</code> is a negative zero or a value too small to show: either way the coefficient is zero or negligible, so do not read a sign into it.)</p>
+  <div class="callout exam"><strong class="callout-title">Rule</strong><p>Always standardise the predictors before ridge, lasso or elastic net (and before gradient descent). Put the scaler <em>inside</em> the pipeline so that it is fitted on the training rows only. Plain least squares does not need it: its predictions do not change with units.</p></div>
+
+  <h3>Taming degree 3</h3>
+  <p>Degree 3 overfit badly (validation RMSE 1.150). Its 559 columns are standardised, and <code>RidgeCV</code>, <code>LassoCV</code> and <code>ElasticNetCV</code> choose the penalty by cross-validation on the training rows: they try every value in <code>alphas</code>, score each by cross-validation, and <strong>refit the best one on all the training rows</strong> <a class="sref" data-p="48"></a>. <code>max_iter</code> and <code>tol</code> limit the steps the lasso may take, because it has no closed form and is fitted step by step (coordinate descent).</p>
+  <pre class="code" data-title="The cubic pipeline with three penalised models"><code>def cubic(model: object) -&gt; object:
+    return make_pipeline(preparation, PolynomialFeatures(3, include_bias=False), StandardScaler(), model)
+
+
+ridge = cubic(RidgeCV(alphas=np.logspace(-2, 4, 25))).fit(X_train, y_train)
+lasso = cubic(LassoCV(alphas=np.logspace(-4, 0, 13), cv=folds, max_iter=5000, tol=1e-3))
+lasso.fit(X_train, y_train)
+elastic = cubic(ElasticNetCV(l1_ratio=[0.5, 0.8], alphas=np.logspace(-4, 0, 13), cv=folds,
+                             max_iter=5000, tol=1e-3))
+elastic.fit(X_train, y_train)
+cubic_ols = cubic(LinearRegression()).fit(X_train, y_train)</code></pre>
+  <ol class="steps">
+    <li>The pipeline has four steps: <code>preparation</code> (13 columns), <code>PolynomialFeatures(3, include_bias=False)</code> (559 columns), <code>StandardScaler()</code> (the powers and products have wildly different scales, so they are standardised <em>again</em>), then the model. This is the course's standard recipe: <strong>make_pipeline(PolynomialFeatures, StandardScaler, Ridge/Lasso)</strong>.</li>
+    <li><code>np.logspace(-2, 4, 25)</code> gives 25 values from \( 10^{-2} \) to \( 10^{4} \) evenly spaced on a log scale; <code>np.logspace(-4, 0, 13)</code> gives 13 values from 0.0001 to 1. Penalty strengths span orders of magnitude, so they are searched on a log grid.</li>
+    <li><code>RidgeCV</code> is efficient (leave-one-out by default); <code>LassoCV</code> and <code>ElasticNetCV</code> use the <code>folds</code> object (<code>cv=folds</code>). <code>ElasticNetCV</code> also searches <code>l1_ratio</code> over [0.5, 0.8].</li>
+    <li><code>cubic_ols</code> is the same pipeline with no penalty: the control that shows what the penalty bought.</li>
+  </ol>
+  <pre class="code" data-title="Validation scores of the four cubic models"><code>for name, model in [("degree 3, least squares", cubic_ols), ("degree 3, ridge", ridge),
+                    ("degree 3, lasso", lasso), ("degree 3, elastic net", elastic)]:
+    results.loc[name] = regression_scores(y_valid, model.predict(X_valid))
+results.round(3).tail(4)</code></pre>
+  <pre class="output">                           MAE   MAPE    MSE   RMSE     R2
+degree 3, least squares  0.412  0.230  1.242  1.114  0.097
+degree 3, ridge          0.437  0.249  0.375  0.613  0.727
+degree 3, lasso          0.425  0.239  0.353  0.594  0.744
+degree 3, elastic net    0.422  0.237  0.349  0.591  0.746</pre>
+  <p>Least squares on the 559 columns has an R&sup2; near 0 (0.097) on the validation rows, even though its MAE (0.412) looks fine: a few wild predictions dominate the squared error. The penalties bring R&sup2; above 0.7 and RMSE down to about 0.6 <a class="sref" data-p="49"></a>. <strong>The penalty turns the worst model into the best linear one.</strong></p>
+  <pre class="code" data-title="What the cross-validation chose"><code>pd.DataFrame({"alpha": [ridge[-1].alpha_, lasso[-1].alpha_, elastic[-1].alpha_],
+              "l1_ratio": [np.nan, 1, elastic[-1].l1_ratio_],
+              "zero coefficients": [(m[-1].coef_ == 0).sum() for m in (ridge, lasso, elastic)]},
+             index=["ridge", "lasso", "elastic net"])</code></pre>
+  <pre class="output">                   alpha  l1_ratio  zero coefficients
+ridge        1778.279410       NaN                  1
+lasso           0.004642       1.0                433
+elastic net     0.004642       0.8                419</pre>
+  <ul>
+    <li>The fitted attribute <code>alpha_</code> (with underscore) is the strength the cross-validation chose; <code>l1_ratio_</code> is the chosen mix. The lasso is the elastic net with <code>l1_ratio = 1</code>, hence the constant 1 typed in for it. <code>pipe[-1]</code> is the fitted model at the end of the pipeline.</li>
+    <li><code>(m[-1].coef_ == 0).sum()</code> counts the exact zeros: a Boolean array summed counts the <code>True</code>s. <strong>Number of non-zero coefficients = 559 minus this</strong>: the lasso keeps 559 - 433 = <strong>126</strong> powers and products, the elastic net 559 - 419 = 140; ridge keeps essentially all.</li>
+    <li>Of the 559 columns, <strong>120 are 0 on every row</strong> of the training data: a district lies in one ocean category only, so a product of two different categories (for instance <code>INLAND</code> &times; <code>NEAR BAY</code>) is always 0, and no model can use such a column. Ridge gives those 120 columns coefficients of size below 1e-6 (exactly 0 for only 1 of them in our run; the slide prints 2, a numerical detail: <em>ridge never zeroes a useful column</em>) and keeps every other column; the lasso zeroes 433 coefficients, so it keeps 126 powers and products and ignores the rest <a class="sref" data-p="50"></a>.</li>
+  </ul>
+  <div class="callout key"><strong class="callout-title">Ridge versus lasso in one sentence</strong><p>Ridge <em>shrinks</em> (all coefficients become small, none exactly 0, good with many related columns); lasso <em>selects</em> (many coefficients exactly 0, a sparse and readable model); elastic net does both (good for groups of related columns).</p></div>
+
+  <h3>Why the lasso sets coefficients to zero</h3>
+  <p>For one coefficient \( \beta \), the ridge penalty \( \lambda\beta^2 \) has slope \( 2\lambda\beta \), which vanishes as \( \beta \to 0 \): ridge pushes a small coefficient only gently and never quite to 0. The lasso penalty \( \lambda|\beta| \) has the <em>same</em> slope \( \lambda \) however small \( \beta \) is, so it keeps pushing until a coefficient that contributes little reaches 0 and stays there <a class="sref" data-p="51"></a>.</p>
+  <p>A penalty can also be read as a <strong>budget</strong>: the coefficients must stay inside a region, and the solution is the point of that region with the smallest training error. For two coefficients the ridge region \( \beta_1^2+\beta_2^2 \le t \) is a <strong>disc</strong> and the lasso region \( |\beta_1|+|\beta_2| \le t \) is a <strong>diamond</strong> with corners on the axes. The contours of the training error spread out from the least-squares solution (2, 0.4), and the first point where they touch the region is the solution. A diamond is often touched at a corner, where one coefficient is exactly 0; a disc has no corners.</p>
+  <div class="grid2">
+    <figure class="fig"><svg viewBox="0 0 380 290" width="380" role="img" aria-label="lasso constraint region and error contours"><line x1="10" y1="191" x2="366" y2="191" stroke="var(--line)"/><line x1="116" y1="282" x2="116" y2="38" stroke="var(--line)"/><path d="M309.2,160.2 L308.2,157.3 L307.0,154.6 L305.6,152.0 L304.1,149.6 L302.5,147.4 L300.8,145.2 L299.0,143.3 L297.2,141.5 L295.3,139.8 L293.4,138.2 L291.5,136.7 L289.6,135.4 L287.6,134.1 L285.6,132.9 L283.6,131.8 L281.5,130.8 L279.4,129.9 L277.3,129.0 L275.1,128.2 L272.9,127.5 L270.6,126.9 L268.3,126.3 L265.9,125.9 L263.4,125.5 L260.8,125.2 L258.2,125.1 L255.5,125.1 L252.7,125.3 L249.9,125.7 L247.1,126.2 L244.2,127.0 L241.4,128.1 L238.6,129.4 L235.9,131.0 L233.4,132.9 L231.2,135.1 L229.2,137.6 L227.5,140.3 L226.3,143.2 L225.4,146.3 L225.0,149.4 L224.9,152.6 L225.2,155.7 L225.8,158.7 L226.6,161.7 L227.8,164.5 L229.1,167.1 L230.5,169.6 L232.1,172.0 L233.7,174.2 L235.5,176.2 L237.3,178.1 L239.1,179.8 L241.0,181.5 L242.9,183.0 L244.8,184.4 L246.8,185.7 L248.8,187.0 L250.8,188.1 L252.8,189.2 L254.9,190.1 L257.0,191.0 L259.1,191.9 L261.3,192.6 L263.6,193.3 L265.9,193.9 L268.3,194.4 L270.7,194.8 L273.2,195.1 L275.8,195.3 L278.5,195.3 L281.2,195.2 L284.0,195.0 L286.9,194.5 L289.7,193.8 L292.6,192.9 L295.4,191.7 L298.1,190.3 L300.7,188.5 L303.1,186.5 L305.2,184.1 L307.0,181.5 L308.5,178.7 L309.6,175.7 L310.2,172.6 L310.5,169.5 L310.4,166.3 L309.9,163.2 L309.2,160.2Z" fill="none" stroke="var(--ink-3)" stroke-width="0.9" opacity=".9"/><path d="M343.5,160.2 L341.6,155.0 L339.4,150.0 L336.9,145.3 L334.1,140.9 L331.2,136.7 L328.1,132.9 L324.8,129.3 L321.5,126.0 L318.1,122.9 L314.7,120.0 L311.2,117.3 L307.6,114.8 L304.0,112.5 L300.4,110.3 L296.7,108.3 L293.0,106.5 L289.1,104.8 L285.3,103.2 L281.3,101.8 L277.2,100.5 L273.1,99.3 L268.8,98.3 L264.4,97.5 L259.8,96.8 L255.2,96.4 L250.4,96.1 L245.5,96.2 L240.4,96.5 L235.3,97.2 L230.1,98.2 L224.8,99.6 L219.6,101.6 L214.6,104.0 L209.7,106.9 L205.1,110.4 L201.0,114.4 L197.4,118.9 L194.4,123.9 L192.1,129.2 L190.5,134.7 L189.7,140.5 L189.5,146.2 L190.1,151.9 L191.2,157.5 L192.8,162.9 L194.8,168.0 L197.2,172.9 L199.8,177.4 L202.7,181.7 L205.7,185.7 L208.9,189.4 L212.2,192.8 L215.5,196.1 L219.0,199.0 L222.4,201.8 L226.0,204.4 L229.5,206.8 L233.1,209.0 L236.8,211.1 L240.5,213.0 L244.3,214.8 L248.2,216.5 L252.1,218.0 L256.1,219.4 L260.2,220.6 L264.4,221.7 L268.8,222.6 L273.2,223.3 L277.8,223.9 L282.6,224.2 L287.4,224.3 L292.4,224.1 L297.5,223.7 L302.7,222.8 L307.9,221.6 L313.1,219.9 L318.3,217.7 L323.3,215.1 L328.0,211.9 L332.4,208.1 L336.2,203.8 L339.6,199.1 L342.2,194.0 L344.1,188.5 L345.4,182.9 L345.8,177.1 L345.6,171.4 L344.8,165.7 L343.5,160.2Z" fill="none" stroke="var(--ink-3)" stroke-width="0.9" opacity=".9"/><path d="M359.9,160.2 L357.7,153.8 L355.0,147.8 L351.9,142.0 L348.5,136.7 L344.9,131.6 L341.1,127.0 L337.2,122.6 L333.2,118.6 L329.0,114.8 L324.8,111.3 L320.6,108.0 L316.3,105.0 L311.9,102.2 L307.5,99.5 L303.0,97.1 L298.4,94.9 L293.8,92.8 L289.1,90.8 L284.2,89.1 L279.3,87.5 L274.2,86.1 L269.0,84.9 L263.7,83.9 L258.1,83.1 L252.5,82.5 L246.6,82.3 L240.6,82.3 L234.5,82.7 L228.2,83.5 L221.9,84.8 L215.5,86.5 L209.2,88.8 L203.1,91.8 L197.1,95.4 L191.6,99.6 L186.6,104.5 L182.2,110.0 L178.5,116.0 L175.7,122.5 L173.8,129.2 L172.8,136.2 L172.6,143.2 L173.2,150.1 L174.6,156.9 L176.5,163.5 L179.0,169.7 L181.9,175.6 L185.1,181.1 L188.6,186.3 L192.3,191.2 L196.2,195.7 L200.2,199.9 L204.3,203.8 L208.4,207.4 L212.6,210.8 L216.9,214.0 L221.3,216.9 L225.7,219.6 L230.1,222.1 L234.7,224.5 L239.3,226.7 L243.9,228.7 L248.7,230.5 L253.6,232.2 L258.6,233.7 L263.7,235.0 L269.0,236.1 L274.4,237.0 L280.0,237.7 L285.8,238.1 L291.7,238.2 L297.8,238.0 L304.0,237.4 L310.3,236.4 L316.6,234.9 L323.0,232.8 L329.3,230.2 L335.3,227.0 L341.1,223.0 L346.4,218.5 L351.1,213.3 L355.1,207.5 L358.3,201.3 L360.7,194.6 L362.2,187.8 L362.8,180.8 L362.5,173.8 L361.5,166.9 L359.9,160.2Z" fill="none" stroke="var(--warn)" stroke-width="1.6" opacity=".9"/><path d="M374.9,160.2 L372.3,152.8 L369.2,145.7 L365.6,139.1 L361.7,132.8 L357.5,127.0 L353.1,121.6 L348.5,116.5 L343.8,111.8 L339.0,107.4 L334.1,103.3 L329.2,99.5 L324.2,96.0 L319.1,92.7 L313.9,89.7 L308.7,86.9 L303.4,84.2 L298.0,81.8 L292.5,79.6 L286.9,77.5 L281.2,75.7 L275.3,74.1 L269.2,72.7 L263.0,71.5 L256.6,70.6 L250.0,69.9 L243.2,69.6 L236.3,69.7 L229.1,70.1 L221.8,71.0 L214.5,72.5 L207.1,74.5 L199.7,77.3 L192.5,80.7 L185.7,84.8 L179.2,89.7 L173.4,95.4 L168.3,101.8 L164.1,108.8 L160.8,116.3 L158.6,124.2 L157.4,132.3 L157.2,140.4 L157.9,148.5 L159.5,156.4 L161.7,164.0 L164.6,171.2 L167.9,178.1 L171.7,184.5 L175.8,190.6 L180.1,196.2 L184.6,201.5 L189.2,206.3 L193.9,210.9 L198.8,215.1 L203.7,219.0 L208.7,222.7 L213.7,226.1 L218.8,229.3 L224.0,232.2 L229.3,234.9 L234.6,237.4 L240.1,239.8 L245.6,241.9 L251.3,243.8 L257.1,245.6 L263.1,247.1 L269.2,248.4 L275.5,249.5 L282.0,250.2 L288.7,250.7 L295.6,250.9 L302.7,250.6 L309.9,249.9 L317.2,248.7 L324.6,247.0 L332.0,244.6 L339.3,241.6 L346.3,237.8 L353.0,233.3 L359.2,228.0 L364.6,221.9 L369.3,215.2 L373.1,207.9 L375.8,200.2 L377.5,192.2 L378.2,184.1 L377.9,176.0 L376.8,168.0 L374.9,160.2Z" fill="none" stroke="var(--ink-3)" stroke-width="0.9" opacity=".9"/><path d="M191.9,190.7 L183.4,182.1 L176.4,175.1 L170.4,169.1 L165.0,163.7 L160.0,158.6 L155.2,153.8 L150.4,149.0 L145.5,144.1 L140.4,138.9 L134.7,133.2 L128.2,126.7 L120.6,119.1 L111.6,119.1 L104.0,126.7 L97.5,133.2 L91.9,138.9 L86.7,144.1 L81.8,149.0 L77.0,153.8 L72.2,158.6 L67.2,163.7 L61.8,169.1 L55.8,175.1 L48.8,182.1 L40.3,190.7 L48.8,199.2 L55.8,206.2 L61.8,212.3 L67.2,217.7 L72.2,222.7 L77.0,227.5 L81.8,232.3 L86.7,237.2 L91.9,242.4 L97.5,248.1 L104.0,254.6 L111.6,262.3 L120.6,262.3 L128.2,254.6 L134.7,248.1 L140.4,242.4 L145.5,237.2 L150.4,232.3 L155.2,227.5 L160.0,222.7 L165.0,217.7 L170.4,212.3 L176.4,206.2 L183.4,199.2 L191.9,190.7Z" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.5" opacity=".85"/><circle cx="267.7" cy="160.2" r="4" fill="var(--ink)"/><text x="268" y="151" font-size="10" text-anchor="middle" dx="0">least squares (2, 0.4)</text><circle cx="191.9" cy="190.7" r="4.5" fill="var(--bad)"/><text x="192" y="209" font-size="10" text-anchor="middle">penalised (1.00, 0.00)</text><text x="366.2105263157894" y="203" font-size="10" text-anchor="end">b1</text><text x="120" y="46" font-size="10">b2</text></svg><figcaption><strong>Lasso</strong>, \( |b_1|+|b_2| \le 1 \): the solution sits on the corner (1, 0), so \( b_2 = 0 \) and the second column is dropped.</figcaption></figure>
+    <figure class="fig"><svg viewBox="0 0 380 290" width="380" role="img" aria-label="ridge constraint region and error contours"><line x1="10" y1="191" x2="366" y2="191" stroke="var(--line)"/><line x1="116" y1="282" x2="116" y2="38" stroke="var(--line)"/><path d="M309.2,160.2 L308.2,157.3 L307.0,154.6 L305.6,152.0 L304.1,149.6 L302.5,147.4 L300.8,145.2 L299.0,143.3 L297.2,141.5 L295.3,139.8 L293.4,138.2 L291.5,136.7 L289.6,135.4 L287.6,134.1 L285.6,132.9 L283.6,131.8 L281.5,130.8 L279.4,129.9 L277.3,129.0 L275.1,128.2 L272.9,127.5 L270.6,126.9 L268.3,126.3 L265.9,125.9 L263.4,125.5 L260.8,125.2 L258.2,125.1 L255.5,125.1 L252.7,125.3 L249.9,125.7 L247.1,126.2 L244.2,127.0 L241.4,128.1 L238.6,129.4 L235.9,131.0 L233.4,132.9 L231.2,135.1 L229.2,137.6 L227.5,140.3 L226.3,143.2 L225.4,146.3 L225.0,149.4 L224.9,152.6 L225.2,155.7 L225.8,158.7 L226.6,161.7 L227.8,164.5 L229.1,167.1 L230.5,169.6 L232.1,172.0 L233.7,174.2 L235.5,176.2 L237.3,178.1 L239.1,179.8 L241.0,181.5 L242.9,183.0 L244.8,184.4 L246.8,185.7 L248.8,187.0 L250.8,188.1 L252.8,189.2 L254.9,190.1 L257.0,191.0 L259.1,191.9 L261.3,192.6 L263.6,193.3 L265.9,193.9 L268.3,194.4 L270.7,194.8 L273.2,195.1 L275.8,195.3 L278.5,195.3 L281.2,195.2 L284.0,195.0 L286.9,194.5 L289.7,193.8 L292.6,192.9 L295.4,191.7 L298.1,190.3 L300.7,188.5 L303.1,186.5 L305.2,184.1 L307.0,181.5 L308.5,178.7 L309.6,175.7 L310.2,172.6 L310.5,169.5 L310.4,166.3 L309.9,163.2 L309.2,160.2Z" fill="none" stroke="var(--ink-3)" stroke-width="0.9" opacity=".9"/><path d="M343.5,160.2 L341.6,155.0 L339.4,150.0 L336.9,145.3 L334.1,140.9 L331.2,136.7 L328.1,132.9 L324.8,129.3 L321.5,126.0 L318.1,122.9 L314.7,120.0 L311.2,117.3 L307.6,114.8 L304.0,112.5 L300.4,110.3 L296.7,108.3 L293.0,106.5 L289.1,104.8 L285.3,103.2 L281.3,101.8 L277.2,100.5 L273.1,99.3 L268.8,98.3 L264.4,97.5 L259.8,96.8 L255.2,96.4 L250.4,96.1 L245.5,96.2 L240.4,96.5 L235.3,97.2 L230.1,98.2 L224.8,99.6 L219.6,101.6 L214.6,104.0 L209.7,106.9 L205.1,110.4 L201.0,114.4 L197.4,118.9 L194.4,123.9 L192.1,129.2 L190.5,134.7 L189.7,140.5 L189.5,146.2 L190.1,151.9 L191.2,157.5 L192.8,162.9 L194.8,168.0 L197.2,172.9 L199.8,177.4 L202.7,181.7 L205.7,185.7 L208.9,189.4 L212.2,192.8 L215.5,196.1 L219.0,199.0 L222.4,201.8 L226.0,204.4 L229.5,206.8 L233.1,209.0 L236.8,211.1 L240.5,213.0 L244.3,214.8 L248.2,216.5 L252.1,218.0 L256.1,219.4 L260.2,220.6 L264.4,221.7 L268.8,222.6 L273.2,223.3 L277.8,223.9 L282.6,224.2 L287.4,224.3 L292.4,224.1 L297.5,223.7 L302.7,222.8 L307.9,221.6 L313.1,219.9 L318.3,217.7 L323.3,215.1 L328.0,211.9 L332.4,208.1 L336.2,203.8 L339.6,199.1 L342.2,194.0 L344.1,188.5 L345.4,182.9 L345.8,177.1 L345.6,171.4 L344.8,165.7 L343.5,160.2Z" fill="none" stroke="var(--ink-3)" stroke-width="0.9" opacity=".9"/><path d="M349.5,160.2 L347.6,154.6 L345.2,149.2 L342.4,144.1 L339.5,139.3 L336.3,134.9 L332.9,130.7 L329.4,126.8 L325.8,123.2 L322.1,119.9 L318.4,116.8 L314.6,113.9 L310.8,111.2 L306.9,108.7 L303.0,106.4 L299.0,104.2 L295.0,102.2 L290.9,100.3 L286.7,98.6 L282.4,97.1 L278.0,95.7 L273.5,94.4 L268.9,93.4 L264.1,92.5 L259.2,91.8 L254.2,91.3 L249.0,91.0 L243.7,91.1 L238.2,91.4 L232.7,92.1 L227.1,93.2 L221.4,94.8 L215.8,96.9 L210.3,99.5 L205.1,102.6 L200.1,106.4 L195.7,110.7 L191.8,115.6 L188.6,121.0 L186.1,126.7 L184.4,132.7 L183.5,138.9 L183.3,145.1 L183.9,151.3 L185.0,157.3 L186.8,163.1 L189.0,168.6 L191.5,173.9 L194.4,178.8 L197.5,183.4 L200.8,187.7 L204.2,191.7 L207.8,195.4 L211.4,198.9 L215.1,202.1 L218.8,205.1 L222.6,207.9 L226.5,210.5 L230.4,212.9 L234.3,215.2 L238.4,217.3 L242.4,219.2 L246.6,221.0 L250.8,222.6 L255.2,224.1 L259.6,225.4 L264.2,226.6 L268.9,227.6 L273.7,228.4 L278.6,229.0 L283.8,229.3 L289.0,229.4 L294.4,229.2 L299.9,228.7 L305.5,227.8 L311.1,226.5 L316.8,224.7 L322.3,222.3 L327.7,219.5 L332.8,216.0 L337.5,211.9 L341.7,207.3 L345.3,202.2 L348.2,196.7 L350.3,190.8 L351.6,184.7 L352.1,178.4 L351.9,172.2 L351.0,166.1 L349.5,160.2Z" fill="none" stroke="var(--warn)" stroke-width="1.6" opacity=".9"/><path d="M374.9,160.2 L372.3,152.8 L369.2,145.7 L365.6,139.1 L361.7,132.8 L357.5,127.0 L353.1,121.6 L348.5,116.5 L343.8,111.8 L339.0,107.4 L334.1,103.3 L329.2,99.5 L324.2,96.0 L319.1,92.7 L313.9,89.7 L308.7,86.9 L303.4,84.2 L298.0,81.8 L292.5,79.6 L286.9,77.5 L281.2,75.7 L275.3,74.1 L269.2,72.7 L263.0,71.5 L256.6,70.6 L250.0,69.9 L243.2,69.6 L236.3,69.7 L229.1,70.1 L221.8,71.0 L214.5,72.5 L207.1,74.5 L199.7,77.3 L192.5,80.7 L185.7,84.8 L179.2,89.7 L173.4,95.4 L168.3,101.8 L164.1,108.8 L160.8,116.3 L158.6,124.2 L157.4,132.3 L157.2,140.4 L157.9,148.5 L159.5,156.4 L161.7,164.0 L164.6,171.2 L167.9,178.1 L171.7,184.5 L175.8,190.6 L180.1,196.2 L184.6,201.5 L189.2,206.3 L193.9,210.9 L198.8,215.1 L203.7,219.0 L208.7,222.7 L213.7,226.1 L218.8,229.3 L224.0,232.2 L229.3,234.9 L234.6,237.4 L240.1,239.8 L245.6,241.9 L251.3,243.8 L257.1,245.6 L263.1,247.1 L269.2,248.4 L275.5,249.5 L282.0,250.2 L288.7,250.7 L295.6,250.9 L302.7,250.6 L309.9,249.9 L317.2,248.7 L324.6,247.0 L332.0,244.6 L339.3,241.6 L346.3,237.8 L353.0,233.3 L359.2,228.0 L364.6,221.9 L369.3,215.2 L373.1,207.9 L375.8,200.2 L377.5,192.2 L378.2,184.1 L377.9,176.0 L376.8,168.0 L374.9,160.2Z" fill="none" stroke="var(--ink-3)" stroke-width="0.9" opacity=".9"/><path d="M191.9,190.7 L191.3,181.1 L189.5,171.7 L186.6,162.6 L182.5,154.0 L177.4,145.9 L171.4,138.6 L164.4,132.0 L156.7,126.4 L148.4,121.8 L139.5,118.3 L130.3,115.9 L120.9,114.7 L111.3,114.7 L101.9,115.9 L92.7,118.3 L83.8,121.8 L75.5,126.4 L67.8,132.0 L60.9,138.6 L54.8,145.9 L49.7,154.0 L45.6,162.6 L42.7,171.7 L40.9,181.1 L40.3,190.7 L40.9,200.2 L42.7,209.6 L45.6,218.7 L49.7,227.3 L54.8,235.4 L60.9,242.8 L67.8,249.3 L75.5,254.9 L83.8,259.5 L92.7,263.1 L101.9,265.4 L111.3,266.6 L120.9,266.6 L130.3,265.4 L139.5,263.1 L148.4,259.5 L156.7,254.9 L164.4,249.3 L171.4,242.8 L177.4,235.4 L182.5,227.3 L186.6,218.7 L189.5,209.6 L191.3,200.2 L191.9,190.7Z" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.5" opacity=".85"/><circle cx="267.7" cy="160.2" r="4" fill="var(--ink)"/><text x="268" y="151" font-size="10" text-anchor="middle" dx="0">least squares (2, 0.4)</text><circle cx="187.2" cy="164.2" r="4.5" fill="var(--bad)"/><text x="187" y="180" font-size="10" text-anchor="middle">penalised (0.94, 0.35)</text><text x="366.2105263157894" y="203" font-size="10" text-anchor="end">b1</text><text x="120" y="46" font-size="10">b2</text></svg><figcaption><strong>Ridge</strong>, \( b_1^2+b_2^2 \le 1 \): the solution (0.94, 0.35) keeps both coefficients and only shrinks them.</figcaption></figure>
+  </div>
+
+  <div class="widget" id="w-reg">
+    <div class="widget-title">Ridge against lasso: coefficients as the penalty grows</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>log10(alpha) <input type="range" name="la" min="-3" max="1.5" step="0.05" value="-1"> <output data-for="la"></output></label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="alpha"></b><span>alpha</span></div>
+        <div class="stat"><b data-out="nzr"></b><span>non-zero coefficients, ridge (of 8)</span></div>
+        <div class="stat"><b data-out="nzl"></b><span>non-zero coefficients, lasso (of 8)</span></div>
+        <div class="stat"><b data-out="vr"></b><span>validation RMSE, ridge / lasso</span></div>
+      </div>
+      <p class="note">Synthetic data: 8 standardised predictors (x1 and x2 strongly related and both useful, x4 useful, x7 weak, the other four pure noise) and 150 training rows. Bars are coefficients, left ridge (blue), right lasso (orange). Move alpha up: ridge bars shrink smoothly and never vanish, lasso bars reach exactly zero one after another, the noise columns first. At very large alpha both predict the mean. The validation RMSE is best at a moderate alpha and worse at both ends.</p>
+    </div>
+  </div>
+
+  <h3>The regularisation path</h3>
+  <p>The <strong>path</strong> of a penalty draws every coefficient against \( \lambda \). <code>lasso_path</code> computes the lasso coefficients on the 13 prepared columns for a sequence of 100 penalties, from the smallest one that sets <em>every</em> coefficient to zero down to a thousandth of it <a class="sref" data-p="52"></a>.</p>
+  <pre class="code" data-title="lasso_path on the prepared training columns"><code>prepared = preparation.fit_transform(X_train)
+names = preparation.get_feature_names_out()
+path_alphas, path, _ = lasso_path(prepared, y_train - y_train.mean())
+...
+ax.set(xscale="log", xlabel="alpha", ylabel="Coefficient", title="The lasso path")</code></pre>
+  <p><code>lasso_path(X, y)</code> returns three things: the grid of alphas (decreasing), a coefficient array of shape (columns, alphas), and the duality gaps (ignored with <code>_</code>). The response is centred (<code>y_train - y_train.mean()</code>) because the path function does not fit an intercept. Each curve in the plot is one row of <code>path</code>, against <code>path_alphas</code> on a log axis.</p>
+  <figure class="fig"><svg viewBox="0 0 520 230" width="520" role="img" aria-label="Lasso path"><line x1="44" y1="196" x2="510" y2="196" stroke="var(--ink-3)"/><line x1="44" y1="10" x2="44" y2="196" stroke="var(--ink-3)"/><line x1="44" y1="121.8" x2="510" y2="121.8" stroke="var(--line)"/><polyline points="510.0,121.8 500.6,107.9 491.2,95.8 481.8,85.3 472.3,76.2 462.9,68.2 453.5,61.3 444.1,55.3 434.7,50.0 425.3,45.5 415.9,41.5 406.4,38.7 397.0,36.2 387.6,34.1 378.2,32.2 368.8,30.6 359.4,29.3 350.0,28.4 340.5,27.6 331.1,26.9 321.7,26.4 312.3,26.0 302.9,25.7 293.5,25.3 284.1,25.4 274.6,25.4 265.2,25.5 255.8,25.6 246.4,25.6 237.0,25.7 227.6,25.7 218.2,24.8 208.7,23.7 199.3,22.7 189.9,21.8 180.5,21.1 171.1,20.4 161.7,19.9 152.3,19.4 142.8,18.9 133.4,18.6 124.0,18.2 114.6,17.9 105.2,17.7 95.8,17.5 86.4,17.3 76.9,17.1 67.5,17.0 58.1,16.9 48.7,16.8" fill="none" stroke="var(--c1)" stroke-width="2.2" opacity="1"/><polyline points="510.0,121.8 500.6,121.8 491.2,121.8 481.8,121.8 472.3,121.8 462.9,121.8 453.5,121.8 444.1,121.8 434.7,121.8 425.3,121.8 415.9,121.8 406.4,119.4 397.0,117.0 387.6,114.9 378.2,113.0 368.8,111.4 359.4,110.1 350.0,109.0 340.5,108.0 331.1,107.2 321.7,106.6 312.3,106.2 302.9,105.9 293.5,105.6 284.1,105.6 274.6,105.7 265.2,105.9 255.8,106.1 246.4,106.2 237.0,106.4 227.6,106.5 218.2,106.6 208.7,106.7 199.3,106.8 189.9,106.8 180.5,106.9 171.1,107.0 161.7,107.0 152.3,107.1 142.8,107.1 133.4,107.1 124.0,107.1 114.6,107.2 105.2,107.2 95.8,107.2 86.4,107.2 76.9,107.2 67.5,107.3 58.1,107.3 48.7,107.3" fill="none" stroke="var(--ink-3)" stroke-width="1" opacity="0.5"/><polyline points="510.0,121.8 500.6,121.8 491.2,121.8 481.8,121.8 472.3,121.8 462.9,121.8 453.5,121.8 444.1,121.8 434.7,121.8 425.3,121.8 415.9,121.8 406.4,121.8 397.0,121.8 387.6,121.8 378.2,121.8 368.8,121.8 359.4,121.8 350.0,121.8 340.5,121.8 331.1,121.8 321.7,121.8 312.3,121.8 302.9,121.8 293.5,121.8 284.1,121.8 274.6,121.8 265.2,121.8 255.8,121.8 246.4,121.8 237.0,121.8 227.6,121.8 218.2,124.2 208.7,127.3 199.3,130.0 189.9,132.4 180.5,134.5 171.1,136.3 161.7,137.8 152.3,139.2 142.8,140.4 133.4,141.4 124.0,142.3 114.6,143.1 105.2,143.8 95.8,144.4 86.4,144.9 76.9,145.3 67.5,145.7 58.1,146.0 48.7,146.3" fill="none" stroke="var(--ink-3)" stroke-width="1" opacity="0.5"/><polyline points="510.0,121.8 500.6,121.8 491.2,121.8 481.8,121.8 472.3,121.8 462.9,121.8 453.5,121.8 444.1,121.8 434.7,121.8 425.3,121.8 415.9,121.8 406.4,121.8 397.0,121.8 387.6,121.8 378.2,121.8 368.8,121.8 359.4,121.8 350.0,121.8 340.5,121.8 331.1,121.8 321.7,121.8 312.3,121.8 302.9,121.8 293.5,121.5 284.1,120.3 274.6,119.2 265.2,118.4 255.8,117.6 246.4,116.9 237.0,116.4 227.6,115.8 218.2,113.4 208.7,110.2 199.3,107.5 189.9,105.1 180.5,103.1 171.1,101.3 161.7,99.7 152.3,98.4 142.8,97.2 133.4,96.2 124.0,95.3 114.6,94.5 105.2,93.8 95.8,93.2 86.4,92.7 76.9,92.3 67.5,91.9 58.1,91.6 48.7,91.3" fill="none" stroke="var(--ink-3)" stroke-width="1" opacity="0.5"/><polyline points="510.0,121.8 500.6,121.8 491.2,121.8 481.8,121.8 472.3,121.8 462.9,121.8 453.5,121.8 444.1,121.8 434.7,121.8 425.3,121.8 415.9,121.8 406.4,121.8 397.0,121.8 387.6,121.8 378.2,121.8 368.8,121.8 359.4,121.8 350.0,121.8 340.5,121.8 331.1,121.8 321.7,121.8 312.3,121.8 302.9,121.8 293.5,121.8 284.1,121.8 274.6,121.8 265.2,121.8 255.8,121.8 246.4,121.8 237.0,121.8 227.6,121.8 218.2,121.8 208.7,121.8 199.3,121.8 189.9,121.8 180.5,121.8 171.1,121.8 161.7,121.8 152.3,121.8 142.8,121.8 133.4,121.8 124.0,121.8 114.6,121.8 105.2,121.8 95.8,121.8 86.4,121.8 76.9,121.8 67.5,121.8 58.1,121.8 48.7,121.8" fill="none" stroke="var(--ink-3)" stroke-width="1" opacity="0.5"/><polyline points="510.0,121.8 500.6,121.8 491.2,121.8 481.8,121.8 472.3,121.8 462.9,121.8 453.5,121.8 444.1,121.8 434.7,121.8 425.3,121.8 415.9,121.8 406.4,121.8 397.0,121.8 387.6,121.8 378.2,121.8 368.8,121.8 359.4,121.8 350.0,121.8 340.5,121.8 331.1,121.8 321.7,121.8 312.3,121.8 302.9,122.4 293.5,123.0 284.1,123.5 274.6,124.0 265.2,124.3 255.8,124.7 246.4,124.9 237.0,125.2 227.6,125.4 218.2,125.6 208.7,125.8 199.3,126.0 189.9,126.2 180.5,126.3 171.1,126.4 161.7,126.5 152.3,126.6 142.8,126.7 133.4,126.7 124.0,126.8 114.6,126.8 105.2,126.9 95.8,126.9 86.4,127.0 76.9,127.0 67.5,127.0 58.1,127.0 48.7,127.1" fill="none" stroke="var(--ink-3)" stroke-width="1" opacity="0.5"/><polyline points="510.0,121.8 500.6,121.8 491.2,121.8 481.8,121.8 472.3,121.8 462.9,121.8 453.5,121.8 444.1,121.8 434.7,121.8 425.3,121.8 415.9,121.8 406.4,121.8 397.0,121.8 387.6,121.8 378.2,121.8 368.8,121.8 359.4,121.8 350.0,121.8 340.5,121.8 331.1,121.8 321.7,121.8 312.3,121.8 302.9,121.8 293.5,122.0 284.1,131.9 274.6,140.4 265.2,147.3 255.8,153.3 246.4,158.5 237.0,163.0 227.6,166.9 218.2,170.0 208.7,172.5 199.3,174.7 189.9,176.6 180.5,178.2 171.1,179.6 161.7,180.9 152.3,182.0 142.8,182.9 133.4,183.8 124.0,184.5 114.6,185.1 105.2,185.6 95.8,186.1 86.4,186.5 76.9,186.9 67.5,187.2 58.1,187.5 48.7,187.7" fill="none" stroke="var(--c3)" stroke-width="2.2" opacity="1"/><polyline points="510.0,121.8 500.6,121.8 491.2,121.8 481.8,121.8 472.3,121.8 462.9,121.8 453.5,121.8 444.1,121.8 434.7,121.8 425.3,121.8 415.9,121.8 406.4,121.8 397.0,121.8 387.6,121.8 378.2,121.8 368.8,121.8 359.4,121.8 350.0,121.8 340.5,121.8 331.1,121.8 321.7,122.9 312.3,124.2 302.9,125.4 293.5,126.5 284.1,136.3 274.6,144.4 265.2,150.8 255.8,156.4 246.4,161.3 237.0,165.5 227.6,169.1 218.2,172.1 208.7,174.5 199.3,176.6 189.9,178.4 180.5,180.0 171.1,181.4 161.7,182.6 152.3,183.6 142.8,184.6 133.4,185.4 124.0,186.1 114.6,186.7 105.2,187.2 95.8,187.6 86.4,188.0 76.9,188.4 67.5,188.7 58.1,189.0 48.7,189.2" fill="none" stroke="var(--c2)" stroke-width="2.2" opacity="1"/><polyline points="510.0,121.8 500.6,121.8 491.2,121.8 481.8,121.8 472.3,121.8 462.9,121.8 453.5,121.8 444.1,121.8 434.7,121.8 425.3,121.8 415.9,121.8 406.4,121.8 397.0,121.8 387.6,121.8 378.2,121.8 368.8,121.8 359.4,120.5 350.0,117.4 340.5,114.7 331.1,112.3 321.7,109.9 312.3,107.6 302.9,105.6 293.5,103.8 284.1,104.0 274.6,104.1 265.2,104.1 255.8,104.2 246.4,104.3 237.0,104.3 227.6,104.4 218.2,104.6 208.7,104.8 199.3,105.0 189.9,105.1 180.5,105.3 171.1,105.4 161.7,105.5 152.3,105.6 142.8,105.7 133.4,105.8 124.0,105.9 114.6,105.9 105.2,106.0 95.8,106.0 86.4,106.0 76.9,106.1 67.5,106.1 58.1,106.1 48.7,106.1" fill="none" stroke="var(--ink-3)" stroke-width="1" opacity="0.5"/><polyline points="510.0,121.8 500.6,121.8 491.2,121.8 481.8,121.8 472.3,121.8 462.9,121.8 453.5,121.8 444.1,121.8 434.7,121.8 425.3,121.8 415.9,121.8 406.4,129.8 397.0,137.5 387.6,144.2 378.2,150.1 368.8,155.1 359.4,159.6 350.0,163.6 340.5,167.1 331.1,170.1 321.7,172.9 312.3,175.4 302.9,177.6 293.5,179.5 284.1,177.2 274.6,175.2 265.2,173.8 255.8,172.5 246.4,171.4 237.0,170.5 227.6,169.7 218.2,168.7 208.7,167.7 199.3,166.9 189.9,166.1 180.5,165.5 171.1,164.9 161.7,164.4 152.3,164.0 142.8,163.6 133.4,163.3 124.0,163.0 114.6,162.8 105.2,162.6 95.8,162.4 86.4,162.2 76.9,162.1 67.5,162.0 58.1,161.9 48.7,161.8" fill="none" stroke="var(--ink-3)" stroke-width="1" opacity="0.5"/><polyline points="510.0,121.8 500.6,121.8 491.2,121.8 481.8,121.8 472.3,121.8 462.9,121.8 453.5,121.8 444.1,121.8 434.7,121.8 425.3,121.8 415.9,121.8 406.4,121.8 397.0,121.8 387.6,121.8 378.2,121.8 368.8,121.8 359.4,121.8 350.0,121.8 340.5,121.8 331.1,121.8 321.7,121.8 312.3,121.8 302.9,121.8 293.5,121.8 284.1,121.8 274.6,121.8 265.2,121.8 255.8,121.8 246.4,121.8 237.0,121.8 227.6,121.8 218.2,121.8 208.7,121.8 199.3,121.8 189.9,121.8 180.5,121.8 171.1,121.8 161.7,121.8 152.3,121.8 142.8,121.8 133.4,121.8 124.0,121.8 114.6,121.8 105.2,121.8 95.8,121.8 86.4,121.8 76.9,121.8 67.5,121.8 58.1,121.8 48.7,121.8" fill="none" stroke="var(--ink-3)" stroke-width="1" opacity="0.5"/><polyline points="510.0,121.8 500.6,121.8 491.2,121.8 481.8,121.8 472.3,121.8 462.9,121.8 453.5,121.8 444.1,121.8 434.7,121.8 425.3,121.8 415.9,121.8 406.4,121.8 397.0,121.8 387.6,121.8 378.2,121.8 368.8,121.8 359.4,121.8 350.0,121.8 340.5,121.8 331.1,121.8 321.7,121.8 312.3,121.8 302.9,121.8 293.5,121.8 284.1,121.8 274.6,121.0 265.2,118.5 255.8,116.3 246.4,114.4 237.0,112.7 227.6,111.3 218.2,110.2 208.7,109.3 199.3,108.5 189.9,107.8 180.5,107.3 171.1,106.7 161.7,106.3 152.3,105.9 142.8,105.6 133.4,105.3 124.0,105.0 114.6,104.8 105.2,104.6 95.8,104.4 86.4,104.3 76.9,104.2 67.5,104.1 58.1,104.0 48.7,103.9" fill="none" stroke="var(--ink-3)" stroke-width="1" opacity="0.5"/><polyline points="510.0,121.8 500.6,121.8 491.2,121.8 481.8,121.8 472.3,121.8 462.9,121.8 453.5,121.8 444.1,121.8 434.7,121.8 425.3,121.8 415.9,121.8 406.4,121.8 397.0,121.8 387.6,121.8 378.2,121.8 368.8,121.8 359.4,121.8 350.0,121.8 340.5,121.8 331.1,121.8 321.7,121.8 312.3,116.7 302.9,110.9 293.5,105.8 284.1,104.5 274.6,103.2 265.2,102.0 255.8,100.9 246.4,100.0 237.0,99.2 227.6,98.5 218.2,98.0 208.7,97.5 199.3,97.1 189.9,96.8 180.5,96.5 171.1,96.2 161.7,96.0 152.3,95.8 142.8,95.6 133.4,95.5 124.0,95.3 114.6,95.2 105.2,95.1 95.8,95.0 86.4,95.0 76.9,94.9 67.5,94.8 58.1,94.8 48.7,94.8" fill="none" stroke="var(--ink-3)" stroke-width="1" opacity="0.5"/><text x="59" y="209" font-size="10" text-anchor="middle">10^-3</text><text x="215" y="209" font-size="10" text-anchor="middle">10^-2</text><text x="370" y="209" font-size="10" text-anchor="middle">10^-1</text><text x="277.0" y="224" font-size="11" text-anchor="middle">alpha (log scale; strong penalty on the right)</text><text x="12" y="103.0" font-size="11" text-anchor="middle" transform="rotate(-90 12 103.0)">coefficient</text><text x="50" y="11" font-size="10" fill="var(--c1)">MedInc</text><text x="50" y="172" font-size="10" fill="var(--c3)">Latitude</text><text x="50" y="184" font-size="10" fill="var(--c2)">Longitude</text></svg><figcaption>The lasso path on the 13 prepared columns. Right: all coefficients zero. MedInc (blue) enters first; Latitude (green) and Longitude (orange) enter late and grow large and negative together; the grey curves are the other columns.</figcaption></figure>
+  <p>Read from the right (large alpha), the path starts with every coefficient at zero, where the model predicts the mean, and lets columns in as the penalty weakens. The median income enters first, because it carries most of the value. The latitude and the longitude enter late and then grow large and negative together, the same pattern the coefficients of section 5 showed: at a fixed income, districts further north or further east are worth less.</p>
+
+  <div class="callout tip"><strong class="callout-title">API you must know: penalised models</strong>
+  <table class="tbl compact"><thead><tr><th>Call</th><th>When it is the right choice</th></tr></thead><tbody>
+    <tr><td><code>Ridge(alpha=)</code>, <code>RidgeCV(alphas=)</code></td><td>shrink every coefficient; many related columns</td></tr>
+    <tr><td><code>Lasso(alpha=)</code>, <code>LassoCV(alphas=, cv=, max_iter=)</code></td><td>some coefficients exactly 0; a sparse model</td></tr>
+    <tr><td><code>ElasticNetCV(l1_ratio=[...], alphas=, cv=)</code></td><td>mix of both; groups of related columns</td></tr>
+    <tr><td><code>lasso_path(X, y)</code></td><td>coefficients for every penalty, for a path plot</td></tr>
+    <tr><td><code>m.alpha_</code>, <code>m.l1_ratio_</code>, <code>m.coef_</code></td><td>chosen strength, chosen mix, fitted coefficients (after a <code>*CV</code> fit)</td></tr>
+    <tr><td><code>np.logspace(a, b, n)</code></td><td>n values from \( 10^a \) to \( 10^b \), evenly spaced in the exponent</td></tr>
+  </tbody></table></div>
+
+  <div class="quiz" data-section="s8"></div>
+</section>
+
+<section id="s9">
+  <h2>Choosing the model, one test, and the exam checklist</h2>
+  <p>The candidates are compared on their <strong>validation</strong> scores, which come from the training and validation rows only <a class="sref" data-p="53"></a>.</p>
+  <pre class="code" data-title="The full results table, sorted by validation RMSE"><code>results.sort_values("RMSE").round(3)</code></pre>
+  <pre class="output">                              MAE   MAPE    MSE   RMSE     R2
+degree 3, elastic net       0.422  0.237  0.349  0.591  0.746
+degree 3, lasso             0.425  0.239  0.353  0.594  0.744
+degree 3, ridge             0.437  0.249  0.375  0.613  0.727
+polynomial, degree 2        0.446  0.253  0.411  0.641  0.701
+multiple linear, prepared   0.522  0.295  0.510  0.714  0.629
+multiple linear, 8 columns  0.531  0.312  0.522  0.723  0.620
+simple linear               0.632  0.387  0.715  0.846  0.480
+degree 3, least squares     0.412  0.230  1.242  1.114  0.097
+baseline                    0.929  0.628  1.375  1.172 -0.000</pre>
+  <ul>
+    <li>Every model beats the baseline, but <strong>degree 3 by least squares</strong> only just: its RMSE (1.114) is within 0.06 of the baseline's (1.172) and its R&sup2; is 0.097, although its MAE (0.412) and MAPE (0.230) are the best of all rows. The metrics disagree because a few wild predictions dominate the squared error.</li>
+    <li>Each step of the story is visible: straight lines (0.71-0.85) &rarr; curvature (0.641) &rarr; overfitting (1.114) &rarr; the penalty rescues it (0.59-0.61).</li>
+    <li>The elastic net and the lasso on the degree-3 features have the lowest validation RMSE, within 0.004 of each other. <strong>The choice is the lasso</strong>: it is as accurate as the elastic net, it has <em>one hyperparameter fewer</em> (no <code>l1_ratio</code>), and its many zero coefficients make it simpler to read. A difference of 0.004 in RMSE is well inside the noise of a single validation split.</li>
+  </ul>
+
+  <h3>One test</h3>
+  <p>The chosen model is <strong>refitted on the development rows</strong> (training and validation together), because more rows give a better fit, and the test set is used <strong>once</strong> <a class="sref" data-p="54"></a>. (After this refit the lasso keeps 128 non-zero coefficients; the strength chosen by cross-validation is again 0.004642.)</p>
+  <pre class="code" data-title="Refit on train + validation, score on the test rows once"><code>final = lasso.fit(X_dev, y_dev)
+test_baseline = DummyRegressor().fit(X_dev, y_dev)
+pd.DataFrame({"baseline": regression_scores(y_test, test_baseline.predict(X_test)),
+              "lasso, degree 3": regression_scores(y_test, final.predict(X_test))}).T.round(3)</code></pre>
+  <pre class="output">                  MAE   MAPE    MSE   RMSE    R2
+baseline        0.902  0.621  1.293  1.137 -0.00
+lasso, degree 3 0.426  0.240  0.401  0.633  0.69</pre>
+  <ol class="steps">
+    <li><code>lasso.fit(X_dev, y_dev)</code> refits the whole pipeline (preparation, polynomial, scaler, LassoCV) on the 16,512 development rows. <code>LassoCV</code> runs its cross-validation again on those rows and picks the strength again. <code>fit</code> returns the same object, so <code>final</code> and <code>lasso</code> are one and the same pipeline.</li>
+    <li>The baseline is refitted on the same rows, so the comparison is fair (its mean is the development mean).</li>
+    <li>Both are scored on <code>X_test</code>, rows that took no part in any decision.</li>
+  </ol>
+  <p>On the test districts the lasso removes about seven tenths of the squared deviation that the mean leaves (R&sup2; = 0.69), and its typical error (MAE 0.426) is about <strong>43,000 dollars</strong> against about 90,000 for the baseline. The test RMSE (0.633) is a little higher than the validation RMSE (0.594), as an honest estimate of new data usually is: the validation score was the one the choice was made on. <strong>Nothing may be changed after this step</strong>, because a model revised to improve its test score would make the test score optimistic.</p>
+  <div class="callout exam"><strong class="callout-title">Workflow in six lines</strong>
+    <ol class="steps">
+      <li>Split off the test set once (<code>train_test_split</code>); never touch it again until the end.</li>
+      <li>Compare candidates by validation score or cross-validation on the development rows; always include the <code>DummyRegressor</code> baseline.</li>
+      <li>Put preparation, scaling and the model into one pipeline so that every statistic comes from the fitting rows only.</li>
+      <li>Choose hyperparameters (degree, alpha, l1_ratio) on validation / cross-validation, never on the test set.</li>
+      <li>Refit the chosen model on train + validation.</li>
+      <li>Score on the test rows once and report that number, with the baseline beside it.</li>
+    </ol>
+  </div>
+
+  <h3>Summary of the exercise</h3>
+  <ul>
+    <li>Every model was judged on rows it never saw: a validation set or cross-validation chose, and the test set measured once.</li>
+    <li>Every model was compared with a baseline that ignores the predictors, by metrics chosen for the cost of each error.</li>
+    <li>Linear regression was fitted by a formula and by gradient descent, and its coefficients were read with the other columns held fixed.</li>
+    <li>Residual plots showed where a straight plane misses, and polynomial features added curvature until they overfit.</li>
+    <li>Regularization tamed the overfitting model, the penalty was chosen by cross-validation, the lasso selected its columns, and scaling came first.</li>
+  </ul>
+
+  <h3>Choosing a metric (reference)</h3>
+  <table class="tbl compact">
+    <thead><tr><th>The question</th><th>Report</th></tr></thead>
+    <tbody>
+      <tr><td>How many dollars is a typical prediction off?</td><td>MAE</td></tr>
+      <tr><td>Are large misses the costly ones?</td><td>RMSE, with MAE beside it</td></tr>
+      <tr><td>Is an error judged relative to the size of the response?</td><td>MAPE, when no response is near 0</td></tr>
+      <tr><td>How much better than the mean is the model?</td><td>R&sup2;, beside an error in units and the <code>DummyRegressor</code> baseline</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Exam checklist</h3>
+  <div class="grid2">
+    <div class="card"><h4>Can you compute?</h4><ul>
+      <li>MAE, MSE, RMSE, R&sup2; from a short list of true and predicted values</li>
+      <li>Slope and intercept from sums (closed form), prediction at a given x</li>
+      <li>One gradient-descent step</li>
+      <li>The number of polynomial columns, \( \binom{p+d}{d} \)</li>
+      <li>Mean and std of fold scores, the non-zero count of a lasso</li>
+    </ul></div>
+    <div class="card"><h4>Can you explain?</h4><ul>
+      <li>Roles of train / validation / test; why the test is used once</li>
+      <li>Why R&sup2; of the baseline is 0 and when it is negative</li>
+      <li>Why RMSE &ge; MAE and which is more outlier-sensitive</li>
+      <li>Why the polynomial validation RMSE has a minimum</li>
+      <li>Why the lasso gives zeros and ridge does not; why scale first</li>
+      <li>Why <code>neg_</code> scores are negative</li>
+    </ul></div>
+  </div>
+
+  <details class="reveal task">
+    <summary>Exam-style task: a lasso on 300 polynomial columns reports 35 coefficients equal to 0 and a validation RMSE of 0.80 (baseline 1.20). Interpret.</summary>
+    <p>Non-zero coefficients: 300 - 35 = 265, so the lasso has removed only about 12% of the columns: the chosen alpha is small, and the model is still flexible. R&sup2; on validation is roughly \( 1 - (0.80/1.20)^2 = 0.56 \) if the baseline RMSE is that of the mean predictor on the same rows, i.e. the model removes 56% of the squared deviation. To judge over/underfitting compare with the training RMSE; the test set is used only once, after the choice.</p>
+  </details>
+
+  <div class="quiz" data-section="s9"></div>
+</section>
+
+</main>
+<script src="../assets/manifest.js"></script>
+<script src="../assets/app.js"></script>
+<script>
+VNP.onReady(function () {
+  const S = VNP.stats;
+  const SVGNS = 'http://www.w3.org/2000/svg';
+  function lsq(X, y, ridge) { // normal equations with Gaussian elimination; X rows of features
+    const p = X[0].length, A = [], b = new Array(p).fill(0);
+    for (let i = 0; i < p; i++) A.push(new Array(p).fill(0));
+    for (let r = 0; r < X.length; r++) for (let i = 0; i < p; i++) { b[i] += X[r][i] * y[r]; for (let j = 0; j < p; j++) A[i][j] += X[r][i] * X[r][j]; }
+    for (let i = 0; i < p; i++) A[i][i] += ridge || 1e-9;
+    for (let c = 0; c < p; c++) {
+      let m = c; for (let r = c + 1; r < p; r++) if (Math.abs(A[r][c]) > Math.abs(A[m][c])) m = r;
+      [A[c], A[m]] = [A[m], A[c]]; [b[c], b[m]] = [b[m], b[c]];
+      const d = A[c][c] || 1e-12;
+      for (let r = c + 1; r < p; r++) { const f = A[r][c] / d; for (let k = c; k < p; k++) A[r][k] -= f * A[c][k]; b[r] -= f * b[c]; }
+    }
+    const w = new Array(p).fill(0);
+    for (let i = p - 1; i >= 0; i--) { let s = b[i]; for (let k = i + 1; k < p; k++) s -= A[i][k] * w[k]; w[i] = s / (A[i][i] || 1e-12); }
+    return w;
+  }
+
+  // 1. split
+  VNP.widget('#w-split', function (v, el) {
+    const N = 20640, nTest = Math.ceil(v.t * N), nDev = N - nTest, nValid = Math.ceil(v.v * nDev), nTrain = nDev - nValid;
+    const W = 640, sc = (W - 20) / N, parts = [[nTrain, 'var(--c1)', 'training'], [nValid, 'var(--c5)', 'validation'], [nTest, 'var(--c2)', 'test']];
+    let x = 10, s = '<svg viewBox="0 0 640 90" width="640" role="img" aria-label="Split of the rows">';
+    parts.forEach(function (p) { const w = Math.max(p[0] * sc, 0); s += '<rect x="' + x + '" y="10" width="' + w + '" height="34" fill="' + p[1] + '" opacity=".85"/><text x="' + (x + w / 2) + '" y="62" text-anchor="middle" font-size="12">' + p[2] + '</text><text x="' + (x + w / 2) + '" y="78" text-anchor="middle" font-size="11">' + p[0].toLocaleString('en-US') + '</text>'; x += w; });
+    el.querySelector('.plot-host').innerHTML = s + '</svg>';
+    const f = function (n) { return Math.round(100 * n / N) + '%'; };
+    VNP.out(el, { ntrain: nTrain.toLocaleString('en-US'), nvalid: nValid.toLocaleString('en-US'), ntest: nTest.toLocaleString('en-US'), shares: f(nTrain) + ' / ' + f(nValid) + ' / ' + f(nTest) });
+  });
+
+  // 2. baseline and outlier
+  (function () {
+    const rnd = S.rng(11), xs = [], ys = [];
+    for (let i = 0; i < 12; i++) { xs.push(1 + i); ys.push(1 + 0.6 * (1 + i) + 0.6 * S.randn(rnd)); }
+    const plot = VNP.plot(document.querySelector('#w-base .plot-host'), { w: 640, h: 300, x: [0, 13], y: [-3, 15], xlabel: 'x', ylabel: 'y', xticks: 6, yticks: 6 });
+    VNP.widget('#w-base', function (v, el) {
+      const X = xs.concat([6.5]), Y = ys.concat([v.out]), n = X.length;
+      const mx = S.mean(X), my = S.mean(Y);
+      let sxy = 0, sxx = 0; for (let i = 0; i < n; i++) { sxy += (X[i] - mx) * (Y[i] - my); sxx += (X[i] - mx) ** 2; }
+      const b1 = sxx ? sxy / sxx : 0, b0 = my - b1 * mx;
+      let lmae = 0, lmse = 0, bmae = 0, bmse = 0, tss = 0;
+      for (let i = 0; i < n; i++) { const e = Y[i] - (b0 + b1 * X[i]), d = Y[i] - my; lmae += Math.abs(e); lmse += e * e; bmae += Math.abs(d); bmse += d * d; tss += d * d; }
+      lmae /= n; bmae /= n; lmse /= n; bmse /= n;
+      plot.clear();
+      plot.hline(my, { color: 'var(--ink-3)', label: 'mean baseline' });
+      if (v.line) plot.line([[0, b0], [13, b0 + 13 * b1]], { color: 'var(--c1)', width: 2 });
+      plot.dots(X.map(function (a, i) { return [a, Y[i]]; }), { r: 4, color: function (p, i) { return i === n - 1 ? 'var(--bad)' : 'var(--c1)'; } });
+      const lr = Math.sqrt(lmse);
+      VNP.out(el, { bmae: bmae, brmse: Math.sqrt(bmse), lmae: lmae, lrmse: lr, lr2: tss ? 1 - n * lmse / tss : 0, rat: lmae ? lr / lmae : 0 }, 3);
+    });
+  })();
+
+  // 3. gradient descent
+  (function () {
+    const rnd = S.rng(5), n = 200, xs = [], ys = [];
+    for (let i = 0; i < n; i++) { const x = Math.max(0.5, 3.9 + 1.9 * S.randn(rnd)); xs.push(x); ys.push(0.45 + 0.42 * x + 0.8 * S.randn(rnd)); }
+    const mx = S.mean(xs), sx = S.sd(xs, 0), zs = xs.map(function (a) { return (a - mx) / sx; }), my = S.mean(ys);
+    const ols = S.linreg(xs, ys), minMse = ols.mse;
+    const p1 = VNP.plot(document.querySelector('#w-gd .plot-host'), { w: 640, h: 240, x: [0, 10], y: [0, 7], xlabel: 'x (raw income)', ylabel: 'y', xticks: 6, yticks: 4 });
+    const p2 = VNP.plot(document.querySelector('#w-gd .plot-host2'), { w: 640, h: 200, x: [0, 100], y: [-0.3, 4], xlabel: 'iteration', ylabel: 'log10 training MSE', xticks: 5, yticks: 4 });
+    VNP.widget('#w-gd', function (v, el) {
+      const eta = Math.pow(10, v.eta), F = v.std ? zs : xs;
+      let b0 = 0, b1 = 0; const hist = [];
+      for (let t = 0; t <= 100; t++) {
+        let s0 = 0, s1 = 0, ss = 0;
+        for (let i = 0; i < n; i++) { const e = ys[i] - (b0 + b1 * F[i]); s0 += e; s1 += F[i] * e; ss += e * e; }
+        const mse = ss / n; hist.push(mse);
+        if (t === v.steps) break;
+        if (!isFinite(mse) || mse > 1e12) { b0 = NaN; break; }
+        b0 += eta * 2 * s0 / n; b1 += eta * 2 * s1 / n;
+      }
+      const cur = hist[Math.min(v.steps, hist.length - 1)];
+      p1.clear(); p1.dots(xs.map(function (a, i) { return [a, ys[i]]; }), { r: 2, color: 'var(--c1)', opacity: .35 });
+      p1.line([[0, ols.intercept], [10, ols.intercept + 10 * ols.slope]], { color: 'var(--ink-3)', dash: '5 4' });
+      if (isFinite(cur) && isFinite(b0) && cur < 1e6) {
+        const f = function (x) { return v.std ? b0 + b1 * (x - mx) / sx : b0 + b1 * x; };
+        p1.line([[0, f(0)], [10, f(10)]], { color: 'var(--c2)', width: 2.5 });
+      }
+      p2.clear();
+      p2.line(hist.slice(0, v.steps + 1).map(function (m, t) { return [t, Math.min(4, Math.max(-0.3, Math.log10(isFinite(m) ? m : 1e9)))]; }), { color: 'var(--c3)', width: 2 });
+      p2.hline(Math.log10(minMse), { color: 'var(--ink-3)', label: 'minimum' });
+      const bad = !isFinite(cur) || cur > hist[0] * 1.5, done = isFinite(cur) && cur < minMse * 1.02;
+      VNP.out(el, { eta: eta.toPrecision(3), b0: isFinite(b0) ? b0.toFixed(3) : 'diverged', b1: isFinite(b0) ? b1.toFixed(3) : 'diverged', mse: isFinite(cur) ? (cur > 1e6 ? cur.toExponential(1) : cur.toFixed(3)) : 'overflow', min: minMse.toFixed(3), verdict: bad ? 'diverges' : done ? 'converged' : 'too slow so far' });
+    });
+  })();
+
+  // 4. polynomial degree
+  (function () {
+    const p1 = VNP.plot(document.querySelector('#w-poly .plot-host'), { w: 640, h: 250, x: [0, 1], y: [-2, 2], xlabel: 'x', ylabel: 'y', xticks: 5, yticks: 4 });
+    const p2 = VNP.plot(document.querySelector('#w-poly .plot-host2'), { w: 640, h: 190, x: [1, 12], y: [0, 1.2], xlabel: 'degree', ylabel: 'RMSE', xticks: 11, yticks: 4 });
+    let seed = 2026;
+    const basis = function (x, d) { const t = 2 * x - 1, r = []; for (let k = 0; k <= d; k++) r.push(Math.cos(k * Math.acos(Math.max(-1, Math.min(1, t))))); return r; };
+    function data(n, sd) { const r = S.rng(sd), x = [], y = []; for (let i = 0; i < n; i++) { x.push(r()); } x.sort(function (a, b) { return a - b; }); for (let i = 0; i < n; i++) y.push(Math.sin(2 * Math.PI * x[i]) + 0.25 * S.randn(r)); return { x: x, y: y }; }
+    const val = data(300, 99);
+    VNP.widget('#w-poly', function (v, el, action) {
+      if (action === 'redraw') seed = Math.floor(Math.random() * 1e6);
+      const tr = data(v.n, seed);
+      const rm = function (w, d, D) { let s = 0; for (let i = 0; i < D.x.length; i++) { const b = basis(D.x[i], d); let p = 0; for (let k = 0; k <= d; k++) p += w[k] * b[k]; s += (D.y[i] - p) ** 2; } return Math.sqrt(s / D.x.length); };
+      const fits = [], tre = [], vae = [];
+      for (let d = 1; d <= 12; d++) { const w = lsq(tr.x.map(function (x) { return basis(x, d); }), tr.y, 1e-9); fits.push(w); tre.push(rm(w, d, tr)); vae.push(rm(w, d, val)); }
+      const d = v.deg, w = fits[d - 1];
+      p1.clear(); p1.fn(function (x) { return Math.sin(2 * Math.PI * x); }, { from: 0, to: 1, color: 'var(--line)', width: 4 });
+      p1.dots(tr.x.map(function (x, i) { return [x, tr.y[i]]; }), { r: 3.5, color: 'var(--c1)' });
+      p1.line(S.linspace(0, 1, 200).map(function (x) { const b = basis(x, d); let p = 0; for (let k = 0; k <= d; k++) p += w[k] * b[k]; return [x, Math.max(-2, Math.min(2, p))]; }), { color: 'var(--c2)', width: 2.5 });
+      p2.clear();
+      p2.line(tre.map(function (e, i) { return [i + 1, Math.min(1.2, e)]; }), { color: 'var(--c1)', width: 2 });
+      p2.line(vae.map(function (e, i) { return [i + 1, Math.min(1.2, e)]; }), { color: 'var(--c2)', width: 2 });
+      p2.vline(d, { color: 'var(--ink-3)' });
+      let best = 0; vae.forEach(function (e, i) { if (e < vae[best]) best = i; });
+      VNP.out(el, { trn: tre[d - 1], val: vae[d - 1], cols: d, diag: d < best + 1 ? 'underfitting side' : d === best + 1 ? 'best validation' : 'overfitting side' }, 3);
+    });
+  })();
+
+  // 5. k-fold
+  (function () {
+    const n = 40, rnd = S.rng(3), xs = [], ys = [];
+    for (let i = 0; i < n; i++) { xs.push(i / (n - 1)); ys.push(2 + 4 * (i / (n - 1)) ** 2 * 1.2 + 0.4 * S.randn(rnd)); }
+    const perm = S.shuffle(S.range(0, n, 1), S.rng(8));
+    VNP.widget('#w-kfold', function (v, el) {
+      const k = v.k, f = Math.min(v.f, k), order = v.shuf ? perm : S.range(0, n, 1);
+      const fold = new Array(n); let pos = 0;
+      for (let j = 0; j < k; j++) { const sz = Math.floor(n / k) + (j < n % k ? 1 : 0); for (let t = 0; t < sz; t++) fold[order[pos++]] = j; }
+      const scores = [];
+      for (let j = 0; j < k; j++) {
+        const tx = [], ty = [], hx = [], hy = [];
+        for (let i = 0; i < n; i++) { if (fold[i] === j) { hx.push(xs[i]); hy.push(ys[i]); } else { tx.push(xs[i]); ty.push(ys[i]); } }
+        const mx = S.mean(tx), my = S.mean(ty); let sxy = 0, sxx = 0;
+        for (let i = 0; i < tx.length; i++) { sxy += (tx[i] - mx) * (ty[i] - my); sxx += (tx[i] - mx) ** 2; }
+        const b1 = sxx ? sxy / sxx : 0, b0 = my - b1 * mx; let s = 0;
+        for (let i = 0; i < hx.length; i++) s += (hy[i] - (b0 + b1 * hx[i])) ** 2;
+        scores.push(hx.length ? Math.sqrt(s / hx.length) : 0);
+      }
+      let s = '<svg viewBox="0 0 640 110" width="640" role="img" aria-label="Rows coloured by fold">', cw = 30;
+      for (let i = 0; i < n; i++) { const r = Math.floor(i / 20), c = i % 20, held = fold[i] === f - 1; s += '<rect x="' + (10 + c * cw) + '" y="' + (8 + r * 50) + '" width="' + (cw - 3) + '" height="40" rx="3" fill="' + (held ? 'var(--ink)' : 'var(--c1)') + '" opacity="' + (held ? 1 : 0.35) + '"/><text x="' + (10 + c * cw + (cw - 3) / 2) + '" y="' + (33 + r * 50) + '" text-anchor="middle" font-size="9" fill="' + (held ? 'var(--surface)' : 'var(--ink)') + '">' + fold[i] + '</text>'; }
+      el.querySelector('.plot-host').innerHTML = s + '</svg>';
+      const nh = fold.filter(function (a) { return a === f - 1; }).length;
+      VNP.out(el, { sizes: (n - nh) + ' / ' + nh, score: scores[f - 1].toFixed(3), all: scores.map(function (a) { return a.toFixed(2); }).join(', '), ms: S.mean(scores).toFixed(3) + ' ± ' + S.sd(scores, 0).toFixed(3) });
+    });
+  })();
+
+  // 6. ridge versus lasso
+  (function () {
+    const p = 8, n = 150, nv = 1000, rnd = S.rng(21);
+    function make(m) {
+      const X = [], y = [];
+      for (let i = 0; i < m; i++) { const z = []; for (let j = 0; j < p; j++) z.push(S.randn(rnd)); z[1] = 0.85 * z[0] + 0.53 * z[1]; X.push(z); }
+      return X;
+    }
+    const beta = [2.0, 1.6, 0, 1.2, 0, 0, 0.5, 0], Xt = make(n), Xv = make(nv);
+    const gen = function (X) { return X.map(function (z) { let s = 0; for (let j = 0; j < p; j++) s += beta[j] * z[j]; return s + 1.0 * S.randn(rnd); }); };
+    const yt0 = gen(Xt), yv = gen(Xv), my = S.mean(yt0), yt = yt0.map(function (a) { return a - my; });
+    const mu = [], sd = [];
+    for (let j = 0; j < p; j++) { const c = Xt.map(function (r) { return r[j]; }); mu.push(S.mean(c)); sd.push(S.sd(c, 0)); }
+    const Zt = Xt.map(function (r) { return r.map(function (a, j) { return (a - mu[j]) / sd[j]; }); });
+    const Zv = Xv.map(function (r) { return r.map(function (a, j) { return (a - mu[j]) / sd[j]; }); });
+    const rmse = function (w) { let s = 0; for (let i = 0; i < nv; i++) { let q = my; for (let j = 0; j < p; j++) q += w[j] * Zv[i][j]; s += (yv[i] - q) ** 2; } return Math.sqrt(s / nv); };
+    const plot = VNP.plot(document.querySelector('#w-reg .plot-host'), { w: 640, h: 280, x: [0, 8], y: [-0.5, 3.2], xlabel: 'column x1 ... x8 (ridge blue, lasso orange)', ylabel: 'coefficient', xticks: [], yticks: 5 });
+    VNP.widget('#w-reg', function (v, el) {
+      const a = Math.pow(10, v.la);
+      // ridge: (Z'Z/n + a I) w = Z'y/n
+      const A = []; for (let i = 0; i < p; i++) { A.push([]); for (let j = 0; j < p; j++) { let s = 0; for (let r = 0; r < n; r++) s += Zt[r][i] * Zt[r][j]; A[i].push(s / n + (i === j ? a : 0)); } }
+      const bb = []; for (let i = 0; i < p; i++) { let s = 0; for (let r = 0; r < n; r++) s += Zt[r][i] * yt[r]; bb.push(s / n); }
+      const wr = (function () { const M = A.map(function (r, i) { return r.concat([bb[i]]); }); for (let c = 0; c < p; c++) { let m = c; for (let r = c + 1; r < p; r++) if (Math.abs(M[r][c]) > Math.abs(M[m][c])) m = r; const t = M[c]; M[c] = M[m]; M[m] = t; for (let r = 0; r < p; r++) if (r !== c) { const f = M[r][c] / M[c][c]; for (let k = c; k <= p; k++) M[r][k] -= f * M[c][k]; } } return M.map(function (r, i) { return r[p] / r[i]; }); })();
+      // lasso: coordinate descent, objective 1/(2n)||y - Zw||^2 + a|w|_1
+      const wl = new Array(p).fill(0), res = yt.slice();
+      for (let it = 0; it < 300; it++) {
+        for (let j = 0; j < p; j++) {
+          let rho = 0; for (let r = 0; r < n; r++) rho += Zt[r][j] * (res[r] + Zt[r][j] * wl[j]); rho /= n;
+          const nw = Math.sign(rho) * Math.max(Math.abs(rho) - a, 0);
+          if (nw !== wl[j]) { const d = nw - wl[j]; for (let r = 0; r < n; r++) res[r] -= d * Zt[r][j]; wl[j] = nw; }
+        }
+      }
+      plot.clear(); plot.hline(0, { color: 'var(--ink-3)' });
+      for (let j = 0; j < p; j++) {
+        plot.bars([[j + 0.08, j + 0.48, wr[j]]], { color: 'var(--c1)', base: 0 });
+        plot.bars([[j + 0.52, j + 0.92, wl[j]]], { color: 'var(--c2)', base: 0 });
+        plot.text(j + 0.5, -0.35, 'x' + (j + 1), { anchor: 'middle', size: 11 });
+      }
+      const nzl = wl.filter(function (w) { return Math.abs(w) > 1e-10; }).length;
+      VNP.out(el, { alpha: a.toPrecision(3), nzr: wr.filter(function (w) { return Math.abs(w) > 1e-10; }).length, nzl: nzl, vr: rmse(wr).toFixed(3) + ' / ' + rmse(wl).toFixed(3) });
+    });
+  })();
+});
+</script>
+</body>
+</html>

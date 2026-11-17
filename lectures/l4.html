@@ -1,0 +1,1261 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>L4 · Supervised learning I: regression — I2DS exam prep</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-page="l4">
+<main class="page">
+
+<header class="page-head">
+  <p class="eyebrow">Lecture 4</p>
+  <h1>Supervised learning I: regression</h1>
+  <p class="lede">Predicting a numerical response from examples: how a learning algorithm is described, how we measure its error on unseen data, how least squares and gradient descent fit a line, why flexible models overfit, and how ridge, lasso and cross-validation keep them honest.</p>
+</header>
+
+<div class="callout key">
+  <strong class="callout-title">What you must know for the exam</strong>
+  <ul>
+    <li>Describe any learning algorithm by <strong>representation + evaluation + optimisation</strong>; tell the response from the predictors, and <em>prediction</em> from <em>estimation</em>.</li>
+    <li>Compute a <strong>kNN regression</strong> prediction by hand, explain what k does, and choose k on a validation set.</li>
+    <li>Compute <strong>residuals, MSE, RMSE, MAE and R²</strong> from a small table; read R² against the mean-model baseline.</li>
+    <li>Fit a simple linear regression by hand (<span>\(\bar x,\bar y, S_{xy}, S_{xx}\)</span>), state the normal equations, and do one or two <strong>gradient-descent</strong> steps with a given learning rate.</li>
+    <li>Explain <strong>under- and overfitting</strong>, bias and variance, and why test error is U-shaped in flexibility.</li>
+    <li>Write the <strong>ridge</strong> and <strong>lasso</strong> objectives, say what &lambda; does, why we standardise first, why the lasso gives exact zeros, and choose &lambda; by k-fold cross-validation without leakage.</li>
+    <li>Run the regression workflow (touch the test set once) and interpret a coefficient with &ldquo;holding the others fixed&rdquo;, as an association, not a cause.</li>
+  </ul>
+</div>
+
+<section id="s1">
+  <h2>Learning from data and the regression problem</h2>
+
+  <h3>Regression in everyday words</h3>
+  <p><strong>Regression</strong> is the supervised-learning task whose answer is a <em>number</em>: the price of a flat from its area, location and age; units sold from advertising budgets; an exam score from hours studied; tomorrow&rsquo;s electricity use from temperature and weekday. The pipeline is always the same: examples with known answers go into a <em>learning algorithm</em>, which produces a <em>model</em> \(\hat f\) (a rule); the rule is then used to produce a prediction \(\hat y\) for a new case <a class="sref" data-p="5"></a>.</p>
+  <p>If the answer is a category (spam / not spam) the task is <strong>classification</strong>, the subject of Lecture 5. Both are <strong>supervised</strong>: the model learns from rows whose correct answer is known, then answers for new rows.</p>
+
+  <h3>Vocabulary, with the running Advertising example</h3>
+  <p>All through this lecture we use the <strong>Advertising</strong> data: <em>n</em> = 200 markets, <em>p</em> = 3 predictors (TV, radio and newspaper budgets in thousand $), response = sales in thousand units. Mean sales are 14.02 and TV shows the strongest association with sales <a class="sref" data-p="9"></a>. Learn the table below; its examples are exam material <a class="sref" data-p="6"></a>.</p>
+  <table class="tbl">
+    <thead><tr><th>Term</th><th>Meaning</th><th>Example: Advertising data</th></tr></thead>
+    <tbody>
+      <tr><th>Observation (row)</th><td>One case in the data</td><td>One market</td></tr>
+      <tr><th>Response \(y\)</th><td>The number we want to predict (outcome, dependent variable)</td><td>Sales, in thousand units</td></tr>
+      <tr><th>Predictor \(x\)</th><td>A variable used to predict \(y\) (feature, covariate)</td><td>TV budget, in thousand $</td></tr>
+      <tr><th>Model \(\hat f\)</th><td>The rule learned from the data</td><td>\(\hat y = 7.03 + 0.0475\cdot TV\)</td></tr>
+      <tr><th>Prediction \(\hat y\)</th><td>The model&rsquo;s answer for one input</td><td>TV = 100 &rarr; \(\hat y = 11.79\)</td></tr>
+      <tr><th>Residual \(e = y-\hat y\)</th><td>Actual minus predicted: the error on one row</td><td>\(y=13.00,\ \hat y=11.79 \Rightarrow e = 1.21\)</td></tr>
+      <tr><th>Coefficient \(\beta\)</th><td>A number inside the model, <em>learned</em> from the data</td><td>slope \(\beta_1 = 0.0475\)</td></tr>
+      <tr><th>Hyperparameter</th><td>A setting chosen by <em>us</em> before fitting</td><td>\(k\) in kNN, \(\lambda\) in ridge and lasso</td></tr>
+      <tr><th>Training / test data</th><td>Rows used to learn / rows kept aside to check</td><td>150 / 50 markets</td></tr>
+    </tbody>
+  </table>
+  <div class="callout warn"><strong class="callout-title">Coefficient vs hyperparameter</strong><p>A coefficient is <em>fitted</em> by the algorithm (the slope 0.0475). A hyperparameter is <em>set by you</em> and controls how the fitting is done (k, &lambda;, the polynomial degree). You never read a hyperparameter off the training data by minimising training error: that would always pick the most flexible model.</p></div>
+
+  <p>The data form an \(n\times p\) matrix \(X\) and a response vector \(\mathbf y\) of length \(n\). Each <em>row</em> is one market, so rows are the units of analysis <a class="sref" data-p="9"></a>.</p>
+
+  <h3>Representation + evaluation + optimisation</h3>
+  <p>Every learning algorithm, however fancy, is built from three components <a class="sref" data-p="7"></a>:</p>
+  <div class="grid3">
+    <div class="card"><h4>Representation</h4><p>The <strong>family of models</strong> searched: linear models, instances (kNN), decision trees and rules, neural networks, ensembles.</p><p><span class="chip">this lecture: \(\hat y=\beta_0+\beta_1x\)</span></p></div>
+    <div class="card"><h4>Evaluation</h4><p>The <strong>score</strong> that ranks models: squared error, accuracy / precision / recall, likelihood, margin, entropy, cost or utility.</p><p><span class="chip">this lecture: mean squared error</span></p></div>
+    <div class="card"><h4>Optimisation</h4><p>The <strong>search</strong> for the best model: grid search, closed-form solution, gradient descent, greedy search, linear programming.</p><p><span class="chip">this lecture: closed form, gradient descent</span></p></div>
+  </div>
+  <p>This is a useful exam reflex: given an unfamiliar method, ask <em>what family of functions is it?</em>, <em>what number does it minimise?</em>, <em>how does it search?</em>. Linear regression = line family + squared error + (closed form <em>or</em> gradient descent). kNN = stored instances + squared error (to choose k) + no real optimisation at all.</p>
+  <div class="callout tip"><strong class="callout-title">Linear vs non-linear (slide 8)</strong><p>A linear model has a straight boundary or surface; kNN has a flexible one. The slide&rsquo;s classification picture shows training accuracy 0.89 (linear) vs 0.95 (kNN), but the slide itself warns that these training scores do <em>not</em> prove kNN predicts better on new data. Flexibility always helps the training score.</p></div>
+
+  <h3>The true model and the statistical model</h3>
+  <p>We assume the response is generated as \(Y = f(X) + \varepsilon\), where \(f\) is an <strong>unknown</strong> function and \(\varepsilon\) is noise. For squared-error prediction, \(f(X) = E[Y\mid X]\) and \(E[\varepsilon\mid X]=0\): the error records deviations from the conditional mean. A <strong>statistical model</strong> \(\hat f\) is an <em>estimate</em> of \(f\) computed from the sample <a class="sref" data-p="10"></a>. Regression is the task of estimating \(f\) when \(Y\) is numerical. The slide compares three estimates of \(f\) on one sample: the mean (constant), a straight line and a kNN curve. They differ in <em>flexibility</em>, not in the data they use.</p>
+
+  <h3>Prediction versus estimation</h3>
+  <div class="grid2">
+    <div class="card"><h4>Prediction</h4><p>Goal: an <strong>accurate \(\hat y=\hat f(x)\) for a new input</strong>. Example: the sales expected in a market with a given TV budget.</p><p>Accuracy does not require an interpretable model, so flexible models (kNN, boosted trees) are fine. Success = error on <em>unseen</em> data. The evaluation must match deployment (time, market coverage, cost of errors).</p></div>
+    <div class="card"><h4>Estimation (inference)</h4><p>Goal: <strong>estimate model parameters and quantify their uncertainty</strong>. Example: the change in sales associated with one more thousand dollars of radio.</p><p>A linear coefficient is a <em>conditional association</em> under the model; it is not automatically a causal effect. Inference needs valid assumptions and calibrated uncertainty, not merely small standard errors.</p></div>
+  </div>
+  <div class="callout exam"><strong class="callout-title">Exam trap</strong><p>&ldquo;The radio slope is 0.189, so spending more on radio <em>causes</em> 189 more units.&rdquo; Wrong: it is an association, conditional on the other predictors in the model.</p></div>
+
+  <details class="reveal">
+    <summary>Self-check: classify each variable (Advertising data) as response or predictor, and say whether the task is prediction or estimation.</summary>
+    <p>Sales is the response (&ldquo;outcome&rdquo;, dependent variable); TV, radio and newspaper are predictors (features, covariates). Forecasting next month&rsquo;s sales for a planned budget is <em>prediction</em>; asking &ldquo;how much extra sales does one more thousand dollars of radio go with, with TV fixed?&rdquo; is <em>estimation</em>.</p>
+  </details>
+
+  <div class="quiz" data-section="s1"></div>
+</section>
+
+<section id="s2">
+  <h2>The k-nearest-neighbour method</h2>
+
+  <h3>kNN in plain words: ask the most similar neighbours</h3>
+  <p>A flat of 62 m&sup2; is for sale. What is a fair price? Compare its size with every flat sold recently, take the <em>k</em> most similar ones, and average their prices <a class="sref" data-p="13"></a>.</p>
+  <div class="callout example"><strong class="callout-title">Worked example: the 62 m&sup2; flat, k = 3</strong>
+    <p>Sold flats (size &rarr; price, thousand EUR): 48 &rarr; 70, 52 &rarr; 78, 58 &rarr; 85, 60 &rarr; 90, 65 &rarr; 98, 70 &rarr; 110, 74 &rarr; 115 (the slide marks the three nearest: 60, 65 and 58 m&sup2;, which lie 2, 3 and 4 m&sup2; away).</p>
+    <p>\(\hat y = (90 + 98 + 85)/3 = 273/3 = 91\) thousand EUR.</p></div>
+  <ul>
+    <li><strong>kNN learns no equation</strong>: it remembers the training rows and decides only when a question arrives (a &ldquo;lazy&rdquo;, instance-based method).</li>
+    <li><strong>Small k</strong> follows single neighbours: very flexible, noisy. <strong>Large k</strong> averages many: smooth. <strong>k = n</strong> (all rows) gives the plain mean.</li>
+    <li>Predictors must be on <strong>comparable scales</strong>: 1 m&sup2; and 1 EUR cannot be compared directly, so they are standardised.</li>
+  </ul>
+
+  <h3>The algorithm</h3>
+  <ol class="steps">
+    <li><strong>Query.</strong> The new predictor vector \(x_q\) whose response is required.</li>
+    <li><strong>Distances.</strong> Compute the (usually Euclidean) distance from the query to every training row: \(d(a,b)=\sqrt{(a_1-b_1)^2+(a_2-b_2)^2+\dots}\).</li>
+    <li><strong>Neighbours.</strong> Sort and keep the \(k\) smallest: the neighbourhood \(N_k(x_q)\).</li>
+    <li><strong>Combine.</strong> Classification: majority vote. Regression: the <strong>mean</strong> of the \(k\) responses.</li>
+  </ol>
+  <div class="formula">
+    \[ \hat y(x_q) = \frac{1}{k}\sum_{i\in N_k(x_q)} y_i \]
+    <span class="cap">kNN regression: the average response of the k nearest training points.</span>
+  </div>
+  <p>Classification version (slide 14): an unknown film lies 18.9, 19.2 and 20.5 from three romances; with k = 3 all three neighbours are romances, so it is classified as a romance <a class="sref" data-p="14"></a>. This Euclidean implementation needs numeric features, handling of missing values and comparable scales: without scaling, a feature with a large numerical range dominates the distance, and the scaling statistics must be fitted on training rows only.</p>
+
+  <div class="callout example"><strong class="callout-title">Worked example: kNN regression for one query (slide 15)</strong>
+    <p>Eight training markets (TV budget &rarr; sales); the query is a market with TV budget \(x_q = 174\). The three nearest budgets are 202 (distance 28, sales 10.90), 223 (distance 49, sales 17.35) and 120 (distance 54, sales 12.75).</p>
+    <ul>
+      <li>k = 1: nearest budget 202, distance 28, so \(\hat y = 10.90\).</li>
+      <li>k = 3: \(\hat y = (10.90 + 17.35 + 12.75)/3 = 41.00/3 = 13.67\).</li>
+    </ul>
+    <p>The prediction moves from 10.90 to 13.67 just by changing k: the hyperparameter changes the answer.</p></div>
+  <p>A brute-force query computes one distance per training row, so predicting is the expensive part (tree indexes can accelerate it in suitable dimensions). The method stores training data rather than estimating a global coefficient vector <a class="sref" data-p="15"></a>.</p>
+
+  <div class="callout warn"><strong class="callout-title">Why scale matters: a tiny example</strong>
+    <p>Predictors: area (m&sup2;, SD 10) and distance to the centre (m, SD 400). Query: 60 m&sup2;, 500 m. Flat A: 62 m&sup2;, 900 m. Flat B: 80 m&sup2;, 520 m.</p>
+    <p>Raw distances: A = \(\sqrt{2^2+400^2}\approx 400.0\), B = \(\sqrt{20^2+20^2}\approx 28.3\): B &ldquo;wins&rdquo; only because metres dwarf square metres. Standardised (divide differences by the SDs): A = \(\sqrt{0.2^2+1^2}\approx 1.02\), B = \(\sqrt{2^2+0.05^2}\approx 2.00\): now A is the closer flat. Which neighbour is picked, and hence the prediction, depends on scaling.</p></div>
+
+  <h3>The number of neighbours and the shape of the fit</h3>
+  <p>With distinct inputs, <strong>k = 1 interpolates</strong> the training responses (training error is exactly zero: each point is its own nearest neighbour), larger k averages wider neighbourhoods, and <strong>k = n reduces to the mean model</strong> (a flat line at \(\bar y\)). k is a <em>hyperparameter</em>: it controls the fitting procedure rather than being a fitted coefficient, so it is selected using validation data (next section) <a class="sref" data-p="16"></a>.</p>
+
+  <div class="widget" id="w-knn">
+    <div class="widget-title">kNN regression: move k, watch the training and test error</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Neighbours k <input type="range" name="k" min="1" max="60" step="1" value="10"> <output data-for="k"></output></label>
+        <label><input type="checkbox" name="showTest" checked> show the test points</label>
+      </div>
+      <div class="plot-host" data-role="fit"></div>
+      <div class="plot-host" data-role="curve"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="trainRmse"></b><span>training RMSE</span></div>
+        <div class="stat"><b data-out="testRmse"></b><span>test RMSE</span></div>
+        <div class="stat"><b data-out="baseRmse"></b><span>mean-model test RMSE</span></div>
+        <div class="stat"><b data-out="bestK"></b><span>k with the lowest test RMSE</span></div>
+      </div>
+      <p class="note">Blue = 60 training markets, orange = 40 held-out test markets (simulated, Advertising-like). At k = 1 the red curve zigzags through every training point and the training RMSE is 0, but the test RMSE is high. At k = 60 the fit is the flat mean. Find the k where the test curve (lower plot) bottoms out.</p>
+    </div>
+  </div>
+
+  <details class="reveal">
+    <summary>Self-check: why is the training error of kNN with k = 1 always zero (distinct inputs), and why is that useless?</summary>
+    <p>The nearest training point to a training row is the row itself (distance 0), so the prediction equals its own response. Zero training error just says the model memorised the data; it says nothing about new markets.</p>
+  </details>
+
+  <div class="quiz" data-section="s2"></div>
+</section>
+
+<section id="s3">
+  <h2>Error evaluation and model fit</h2>
+
+  <h3>Why we test on unseen data: the exam analogy</h3>
+  <div class="grid2">
+    <div class="card"><h4>Memorising the answers</h4><p>A student learns the practice questions by heart. Practice score: 100 %. Real exam with new questions: poor.</p><p>A model that does this is kNN with k = 1: zero training error, large test error. Training error is the practice score: it <em>flatters</em> the model.</p></div>
+    <div class="card"><h4>Understanding the material</h4><p>A student learns the rules behind the questions. Practice score: good, not perfect. Real exam: also good, because the rules carry over.</p><p>This is what we want: a small error on <em>new</em> data. Test error is the exam score: the honest measure of quality <a class="sref" data-p="18"></a>.</p></div>
+  </div>
+
+  <h3>The train&ndash;test split</h3>
+  <p>A <strong>train&ndash;test split</strong> hides part of the data from the model and measures the error only on the hidden part. How large the split should be depends on the sample size and the precision you need; grouped or time-dependent data need matching splits (do not scatter a time series randomly). In slide 19 the 18 observations are split into 13 train and 5 test, chosen at random; the k = 1 fit passes through every training point (training error 0) and the mean square of the red test errors is <strong>11.65</strong>. The test part must never influence fitting or tuning, otherwise its error is optimistic again <a class="sref" data-p="19"></a>.</p>
+
+  <h3>Residual, MSE, RMSE and MAE</h3>
+  <p>The <strong>residual</strong> of row \(i\) is \(e_i = y_i-\hat y_i\) (actual minus predicted; the vertical distance to the fit). Summaries of the \(n\) residuals <a class="sref" data-p="20"></a>:</p>
+  <div class="formula">
+    \[ \mathrm{MSE}=\frac1n\sum_{i}(y_i-\hat y_i)^2,\qquad \mathrm{RMSE}=\sqrt{\mathrm{MSE}},\qquad \mathrm{MAE}=\frac1n\sum_i|y_i-\hat y_i| \]
+    <span class="cap">MSE is in squared units of y; RMSE and MAE are in the units of y.</span>
+  </div>
+  <ul>
+    <li>Squared errors are nonnegative and <strong>penalise large residuals quadratically</strong>: one miss of 10 counts as much as a hundred misses of 1.</li>
+    <li>MAE is <strong>less sensitive to outliers</strong>.</li>
+    <li>RMSE is never smaller than MAE; a large gap indicates uneven absolute error sizes (not necessarily a few outliers).</li>
+    <li>Units matter: sales are in thousands, so a RMSE of 3.06 means about 3,060 units; in plain units every RMSE would be 1000 times larger.</li>
+  </ul>
+
+  <div class="callout example"><strong class="callout-title">Worked example: MSE, RMSE, MAE step by step (slide 21)</strong>
+    <p>Five points and the line \(\hat y = 2.2+0.6x\):</p>
+    <table class="tbl compact num">
+      <thead><tr><th>x</th><th>y</th><th>\(\hat y=2.2+0.6x\)</th><th>\(e=y-\hat y\)</th><th>\(e^2\)</th><th>\(|e|\)</th></tr></thead>
+      <tbody>
+        <tr><td>1</td><td>2</td><td>2.80</td><td>&minus;0.80</td><td>0.64</td><td>0.80</td></tr>
+        <tr><td>2</td><td>4</td><td>3.40</td><td>0.60</td><td>0.36</td><td>0.60</td></tr>
+        <tr><td>3</td><td>5</td><td>4.00</td><td>1.00</td><td>1.00</td><td>1.00</td></tr>
+        <tr><td>4</td><td>4</td><td>4.60</td><td>&minus;0.60</td><td>0.36</td><td>0.60</td></tr>
+        <tr><td>5</td><td>5</td><td>5.20</td><td>&minus;0.20</td><td>0.04</td><td>0.20</td></tr>
+        <tr><th>Sum</th><td></td><td></td><td></td><td class="hi">2.40</td><td class="hi">3.20</td></tr>
+      </tbody>
+    </table>
+    <p>MSE = 2.40/5 = <strong>0.48</strong>; RMSE = &radic;0.48 = <strong>0.69</strong>; MAE = 3.20/5 = <strong>0.64</strong>. Read RMSE as the typical size of an error, in the units of y: these predictions miss by about 0.7. RMSE (0.69) &ge; MAE (0.64) because squaring lets one big miss count more.</p></div>
+
+  <div class="widget" id="w-metrics">
+    <div class="widget-title">Error-metrics calculator</div>
+    <div class="widget-body">
+      <div class="controls">
+        <button class="btn small" type="button" data-action="lecture">Lecture example</button>
+        <button class="btn small" type="button" data-action="outlier">One big miss</button>
+        <button class="btn small" type="button" data-action="mean">Predict the mean</button>
+        <button class="btn small" type="button" data-action="perfect">Perfect fit</button>
+        <button class="btn small" type="button" data-action="bad">Worse than the mean</button>
+      </div>
+      <table class="tbl compact num" data-role="rows">
+        <thead><tr><th>#</th><th>actual y</th><th>predicted &#375;</th><th>e</th><th>e&sup2;</th><th>|e|</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <div class="readout">
+        <div class="stat"><b data-out="mse"></b><span>MSE</span></div>
+        <div class="stat"><b data-out="rmse"></b><span>RMSE</span></div>
+        <div class="stat"><b data-out="mae"></b><span>MAE</span></div>
+        <div class="stat"><b data-out="r2"></b><span>R&sup2;</span></div>
+        <div class="stat"><b data-out="sse"></b><span>SSE (model)</span></div>
+        <div class="stat"><b data-out="sst"></b><span>SST (mean model)</span></div>
+      </div>
+      <p class="note">Edit any y or &#375; (leave a row empty to drop it). Try &ldquo;One big miss&rdquo;: RMSE jumps far more than MAE. &ldquo;Predict the mean&rdquo; gives R&sup2; = 0 exactly; &ldquo;Worse than the mean&rdquo; gives a negative R&sup2;.</p>
+    </div>
+  </div>
+
+  <h3>Training, validation and final test data</h3>
+  <div class="grid3">
+    <div class="card"><h4>Training data</h4><p>Fit the parameters (coefficients).</p></div>
+    <div class="card"><h4>Validation data</h4><p>Select the settings (hyperparameters: k, &lambda;, degree).</p></div>
+    <div class="card"><h4>Final test data</h4><p>Assess the chosen model, once.</p></div>
+  </div>
+  <p>Several candidates are compared on validation data. The selected validation score is <strong>optimistic</strong> because the minimum was chosen. The final test set stays unused until the specification is fixed; it must not be inspected repeatedly during revision. Cross-validation reuses the training data for selection; an independent test evaluation (or nested cross-validation) assesses the selected procedure <a class="sref" data-p="22"></a>.</p>
+
+  <h3>Selecting the number of neighbours by validation RMSE</h3>
+  <p>The TV-only kNN model on the Advertising data uses 150 training and 50 validation markets <a class="sref" data-p="23"></a>:</p>
+  <ul>
+    <li>Training RMSE is <strong>0 at k = 1</strong> and generally increases with k.</li>
+    <li>Validation RMSE is <strong>lowest at k = 24 (3.06)</strong>: a U-shape, high for small k (noise), high again for large k (too smooth).</li>
+    <li>The training-mean baseline has RMSE <strong>5.47</strong>; so kNN with k = 24 is a big improvement.</li>
+    <li>These markets were used for tuning, so an independent test set is still needed for an unbiased final assessment.</li>
+  </ul>
+
+  <h3>The coefficient of determination R&sup2;</h3>
+  <p>R&sup2; compares the squared errors of the model with those of the <strong>mean model</strong> \(\hat y=\bar y\) <a class="sref" data-p="24"></a>:</p>
+  <div class="formula">
+    \[ R^2 = 1-\frac{\mathrm{SSE}}{\mathrm{SST}},\qquad \mathrm{SSE}=\sum_i(y_i-\hat y_i)^2,\quad \mathrm{SST}=\sum_i(y_i-\bar y)^2 \]
+    <span class="cap">SSE = squared errors of the model; SST = squared errors of the mean model.</span>
+  </div>
+  <ul>
+    <li>R&sup2; = 1 is perfect; R&sup2; = 0 matches the evaluation mean; R&sup2; <strong>may be negative</strong> (worse than the mean).</li>
+    <li>The selected kNN model has validation R&sup2; = 0.67.</li>
+    <li>Constant responses make R&sup2; undefined (SST = 0); without an intercept, training R&sup2; may be negative.</li>
+    <li>R&sup2; is descriptive, not evidence of a causal relationship.</li>
+  </ul>
+  <div class="callout example"><strong class="callout-title">Worked example: residuals against the baseline (slide 25)</strong>
+    <p>With \(\bar y = 4\): deviations from the mean are &minus;2, 0, 1, 0, 1, so SST = 4 + 0 + 1 + 0 + 1 = <strong>6.0</strong>. The line&rsquo;s residuals give SSE = <strong>2.4</strong>. So</p>
+    <p>\(R^2 = 1 - 2.4/6.0 = 0.60\): the line removes 60 % of the squared deviation that the mean leaves.</p></div>
+  <div class="callout tip"><strong class="callout-title">Why 3.06 and 5.47 do not give exactly 0.67</strong><p>\(1-3.06^2/5.47^2\approx 0.69\), a little more than the reported 0.67. The R&sup2; definition uses the <em>evaluation-set</em> mean as baseline, whereas the 5.47 baseline is the training-mean prediction, which a deployable constant model would use. The same gap appears for the test results later (2.00 and 5.47 against R&sup2; = 0.858).</p></div>
+
+  <h3>Reading the error measures: summary</h3>
+  <table class="tbl">
+    <thead><tr><th>Measure</th><th>In words</th><th>Units</th><th>Best</th><th class="num">5-point example</th></tr></thead>
+    <tbody>
+      <tr><th>MSE</th><td>Average squared error</td><td>units of y, squared</td><td>0</td><td class="num">0.48</td></tr>
+      <tr><th>RMSE</th><td>Typical size of an error</td><td>same as y</td><td>0</td><td class="num">0.69</td></tr>
+      <tr><th>MAE</th><td>Average absolute error; less affected by a few big misses</td><td>same as y</td><td>0</td><td class="num">0.64</td></tr>
+      <tr><th>R&sup2;</th><td>Share of the variation in y explained, compared with predicting the mean</td><td>none</td><td>1</td><td class="num">0.60</td></tr>
+    </tbody>
+  </table>
+  <ol class="steps">
+    <li><strong>Compare</strong> always with a baseline: the mean model predicts \(\bar y\) for everyone and has R&sup2; = 0.</li>
+    <li><strong>Interpret</strong>: R&sup2; = 0.60 means the line removes 60 % of the squared error of the mean model.</li>
+    <li><strong>Report</strong> errors on test data, never only on training data.</li>
+  </ol>
+
+  <details class="reveal task">
+    <summary>Exam-style task: actual y = 3, 5, 9 and predictions 4, 5, 6. Compute MSE, RMSE, MAE and R&sup2;.</summary>
+    <p>Residuals: &minus;1, 0, 3. SSE = 1 + 0 + 9 = 10, so MSE = 10/3 = 3.33, RMSE = 1.83, MAE = 4/3 = 1.33. The mean is \(\bar y = 17/3 = 5.67\); SST = (2.67)&sup2; + (0.67)&sup2; + (3.33)&sup2; = 7.11 + 0.44 + 11.11 = 18.67. R&sup2; = 1 &minus; 10/18.67 = 0.464. The one miss of 3 dominates: RMSE (1.83) is clearly above MAE (1.33).</p>
+  </details>
+
+  <div class="quiz" data-section="s3"></div>
+</section>
+
+<section id="s4">
+  <h2>Linear regression and its estimation</h2>
+
+  <h3>The simple linear regression model</h3>
+  <p>Simple linear regression assumes \(Y\approx\beta_0+\beta_1X\): a straight line with <strong>intercept</strong> \(\beta_0\) and <strong>slope</strong> \(\beta_1\). The residual of observation \(i\) is \(e_i=y_i-\beta_0-\beta_1x_i\), the vertical distance to the line. <strong>Ordinary least squares (OLS)</strong> chooses the line that minimises the loss</p>
+  <div class="formula">
+    \[ L(\beta_0,\beta_1)=\frac1n\sum_{i=1}^n e_i^2=\frac1n\sum_{i=1}^n\bigl(y_i-\beta_0-\beta_1x_i\bigr)^2 \]
+    <span class="cap">The training MSE. OLS = linear representation + squared-error evaluation + (closed form or gradient descent) optimisation.</span>
+  </div>
+  <p>In the lecture&rsquo;s figure of three candidate lines, the best (red) one has the smallest MSE, 10.5. Squaring makes the loss <strong>smooth and differentiable</strong>, which both estimation methods below exploit. Fitting the line is a numerical task; valid <em>inference</em> additionally requires a sampling model <a class="sref" data-p="28"></a>.</p>
+
+  <div class="widget" id="w-ols">
+    <div class="widget-title">Least squares by hand: fit the line yourself</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Intercept \(\beta_0\) <input type="range" name="b0" min="0" max="6" step="0.05" value="4"> <output data-for="b0"></output></label>
+        <label>Slope \(\beta_1\) <input type="range" name="b1" min="-0.5" max="1.5" step="0.05" value="0.2"> <output data-for="b1"></output></label>
+        <button class="btn small" type="button" data-action="snap">Snap to the least-squares fit</button>
+        <label><input type="checkbox" name="sq" checked> draw squared errors</label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="sse"></b><span>sum of squared errors</span></div>
+        <div class="stat"><b data-out="mse"></b><span>MSE</span></div>
+        <div class="stat"><b data-out="r2"></b><span>R&sup2;</span></div>
+        <div class="stat"><b data-out="gap"></b><span>SSE above the minimum 2.40</span></div>
+      </div>
+      <p class="note">The five points are the lecture&rsquo;s (1,2), (2,4), (3,5), (4,4), (5,5). Drag the sliders to shrink the red squares; no line gets below SSE = 2.40. &ldquo;Snap&rdquo; jumps to \(\beta_0=2.2,\ \beta_1=0.6\), the line that passes through \((\bar x,\bar y)=(3,4)\).</p>
+    </div>
+  </div>
+
+  <h3>Reading a fitted line: intercept and slope</h3>
+  <p>The least-squares line for TV on the Advertising data is \(\hat y = 7.03 + 0.0475\cdot TV\) (TV in thousand $, sales in thousand units) <a class="sref" data-p="29"></a>.</p>
+  <ul>
+    <li><strong>Intercept</strong> \(\beta_0=7.03\): the predicted sales with zero TV budget, about 7,033 units.</li>
+    <li><strong>Slope</strong> \(\beta_1=0.0475\): each extra 1,000 $ of TV goes with about <strong>47.5</strong> more units sold (0.0475 thousand units).</li>
+    <li><strong>Prediction</strong>: TV = 100 gives \(\hat y = 7.03+4.75 \approx 11.79\) thousand units (with the unrounded estimates 7.0326 and 0.04754 the sum is 11.79; the rounded 0.0475 would give 11.78).</li>
+    <li><strong>Extrapolation warning</strong>: a line fitted on budgets 0&ndash;300 says little about a budget of 1,000.</li>
+  </ul>
+
+  <h3>The closed-form least-squares solution</h3>
+  <p>Setting both derivatives of the training MSE to zero gives <a class="sref" data-p="30"></a>:</p>
+  <div class="formula">
+    \[ \hat\beta_1=\frac{\sum_i(x_i-\bar x)(y_i-\bar y)}{\sum_i(x_i-\bar x)^2}=\frac{S_{xy}}{S_{xx}},\qquad \hat\beta_0=\bar y-\hat\beta_1\bar x \]
+    <span class="cap">Slope = co-movement of x and y divided by the spread of x; the intercept makes the line pass through the point of means.</span>
+  </div>
+  <p>For TV: \(\hat\beta_0=7.0326\), \(\hat\beta_1=0.0475\). Properties: the fitted line passes through \((\bar x,\bar y)\); if \(x\) varies, convexity gives a <strong>unique global minimum</strong>; if \(x\) is constant, \(S_{xx}=0\) and the slope is unidentified; stable implementations <em>solve</em> the least-squares problem rather than invert a matrix.</p>
+
+  <div class="callout example"><strong class="callout-title">Worked example: the least-squares line by hand (slide 31)</strong>
+    <table class="tbl compact num">
+      <thead><tr><th>x</th><th>y</th><th>x &minus; x&#772;</th><th>y &minus; y&#772;</th><th>(x&minus;x&#772;)(y&minus;y&#772;)</th><th>(x&minus;x&#772;)&sup2;</th></tr></thead>
+      <tbody>
+        <tr><td>1</td><td>2</td><td>&minus;2</td><td>&minus;2</td><td>4</td><td>4</td></tr>
+        <tr><td>2</td><td>4</td><td>&minus;1</td><td>0</td><td>0</td><td>1</td></tr>
+        <tr><td>3</td><td>5</td><td>0</td><td>+1</td><td>0</td><td>0</td></tr>
+        <tr><td>4</td><td>4</td><td>+1</td><td>0</td><td>0</td><td>1</td></tr>
+        <tr><td>5</td><td>5</td><td>+2</td><td>+1</td><td>2</td><td>4</td></tr>
+        <tr><th>&Sigma;</th><th>15 / 20</th><td>0</td><td>0</td><td class="hi">6 = S<sub>xy</sub></td><td class="hi">10 = S<sub>xx</sub></td></tr>
+      </tbody>
+    </table>
+    <ol class="steps">
+      <li><strong>Means:</strong> \(\bar x=15/5=3\), \(\bar y=20/5=4\).</li>
+      <li><strong>Slope:</strong> \(\hat\beta_1=6/10=0.6\).</li>
+      <li><strong>Intercept:</strong> \(\hat\beta_0=\bar y-\hat\beta_1\bar x=4-0.6\cdot3=2.2\).</li>
+      <li><strong>Line:</strong> \(\hat y=2.2+0.6x\) with \(\sum e^2=2.40\). No other line has a smaller sum of squared errors.</li>
+    </ol>
+    <p>The products \((x-\bar x)(y-\bar y)\) are positive when x and y are on the same side of their means: the slope measures how x and y move together. Both columns of deviations sum to 0 (a check on your arithmetic).</p></div>
+
+  <h3>Multiple linear regression and the design matrix</h3>
+  <p>With several predictors, \(Y=\beta_0+\beta_1X_1+\dots+\beta_pX_p+\varepsilon\), in matrix form \(\mathbf y=X\boldsymbol\beta+\boldsymbol\varepsilon\), where the <strong>design matrix</strong> \(X\) has size \(n\times(p+1)\): a column of ones (it carries the intercept \(\beta_0\)) and one column per predictor. For Advertising the rows start (1, 230.1, 37.8, 69.2), (1, 44.5, 39.3, 45.1), &hellip; with sales 22.1, 10.4, &hellip; <a class="sref" data-p="32"></a>.</p>
+  <div class="formula">
+    \[ X^\top X\,\hat{\boldsymbol\beta}=X^\top\mathbf y\quad\Longrightarrow\quad \hat{\boldsymbol\beta}=(X^\top X)^{-1}X^\top\mathbf y \]
+    <span class="cap">The normal equations and their solution (unique when the columns of X are linearly independent).</span>
+  </div>
+  <ul>
+    <li>With \(p=1\) the normal equations reduce to the formulas above.</li>
+    <li>The cost is about \(n p^2+p^3\) operations: fine for moderate \(p\). Libraries solve the system by a QR or singular-value decomposition rather than by inverting \(X^\top X\) (numerically more stable).</li>
+    <li>Advertising least-squares fit: \(\hat{\boldsymbol\beta}=(2.939,\ 0.046,\ 0.189,\ -0.001)\) for (intercept, TV, radio, newspaper).</li>
+  </ul>
+  <div class="callout warn"><strong class="callout-title">Common mistake</strong><p>Forgetting the column of ones. Without it the model has no intercept and is forced through the origin; training R&sup2; can then even be negative.</p></div>
+
+  <h3>Gradient descent in plain words: walking downhill in fog</h3>
+  <ol class="steps">
+    <li><strong>Feel the slope</strong> under your feet: the derivative \(dL/dw\).</li>
+    <li><strong>Step downhill</strong>: move against the slope.</li>
+    <li><strong>Choose the step size</strong>: the learning rate \(\eta\).</li>
+    <li><strong>Stop on flat ground</strong>, when the derivative is about 0.</li>
+  </ol>
+  <div class="callout example"><strong class="callout-title">Worked example: \(L(w)=(w-3)^2\), start \(w=0\), \(\eta=0.25\)</strong>
+    <table class="tbl compact num">
+      <thead><tr><th>Step</th><th>w</th><th>Loss \((w-3)^2\)</th><th>Slope \(2(w-3)\)</th><th>New w = w &minus; 0.25&middot;slope</th></tr></thead>
+      <tbody>
+        <tr><td>0</td><td>0</td><td>9</td><td>&minus;6</td><td>1.5</td></tr>
+        <tr><td>1</td><td>1.5</td><td>2.25</td><td>&minus;3</td><td>2.25</td></tr>
+        <tr><td>2</td><td>2.25</td><td>0.562</td><td>&minus;1.5</td><td>2.625</td></tr>
+        <tr><td>3</td><td>2.625</td><td>0.141</td><td>&minus;0.75</td><td>2.8125</td></tr>
+        <tr><td>4</td><td>2.8125</td><td>0.0352</td><td>&minus;0.375</td><td>2.906</td></tr>
+      </tbody>
+    </table>
+    <p>Each step halves the distance to the minimum \(w=3\), and the steps shrink by themselves because the slope flattens. With \(\eta=1\) the walker jumps 0 &rarr; 6 &rarr; 0 &rarr; 6 forever; with \(\eta>1\) it climbs <em>out</em> of the valley (diverges) <a class="sref" data-p="33"></a>.</p></div>
+
+  <h3>Gradient descent: steps against the slope</h3>
+  <p>Gradient descent starts from an arbitrary point and repeatedly moves against the slope of the loss: where the derivative is negative the step goes right, where it is positive, left. The step is proportional to the derivative, and the <strong>learning rate</strong> \(\eta>0\) sets its size <a class="sref" data-p="34"></a>:</p>
+  <div class="formula">
+    \[ w\leftarrow w-\eta\,\frac{dL}{dw}\qquad\text{or, for several coefficients,}\qquad \boldsymbol\beta\leftarrow\boldsymbol\beta-\eta\,\nabla L \]
+    <span class="cap">A small step downhill, repeated. Too small an \(\eta\) wastes iterations; too large an \(\eta\) overshoots.</span>
+  </div>
+  <p>Steps shrink automatically as the slope flattens near the minimum. The method needs only derivatives, so it applies where no closed form exists (Lecture 9). For this quadratic, convergence from either starting side is possible when the learning rate is sufficiently small.</p>
+
+  <h3>The gradient-descent update for linear regression</h3>
+  <p>For the MSE loss, the two partial derivatives are <a class="sref" data-p="35"></a>:</p>
+  <div class="formula">
+    \[ \frac{\partial L}{\partial\beta_0}=-\frac2n\sum_i(y_i-\hat y_i),\qquad \frac{\partial L}{\partial\beta_1}=-\frac2n\sum_i x_i\,(y_i-\hat y_i) \]
+    <span class="cap">Each derivative is the average residual, weighted by 1 or by x<sub>i</sub> (times &minus;2).</span>
+  </div>
+  <ol class="steps">
+    <li><strong>Initialise</strong> \(\beta_0=\beta_1=0\).</li>
+    <li><strong>Residuals</strong> \(r_i=y_i-\hat y_i\).</li>
+    <li><strong>Gradient</strong> from the residuals.</li>
+    <li><strong>Update</strong> \(\beta\leftarrow\beta-\eta\nabla L\), both coefficients <em>simultaneously</em> from the same residuals. Repeat steps 2&ndash;4 until the gradient is close to 0 or the iteration budget is exhausted.</li>
+  </ol>
+  <p>Each iteration costs one pass over the \(n\) observations. <em>Stochastic</em> gradient descent estimates the gradient from one random row, <em>mini-batch</em> from a subset of rows (Lecture 9).</p>
+
+  <div class="callout example"><strong class="callout-title">Worked example: two gradient-descent steps on the five points, \(\eta=0.05\)</strong>
+    <p>Start \(\beta_0=\beta_1=0\), so \(\hat y=0\) and the residuals are \(r=y\): 2, 4, 5, 4, 5.</p>
+    <p><strong>Step 1.</strong> \(\partial L/\partial\beta_0=-\tfrac25(2+4+5+4+5)=-8\); \(\partial L/\partial\beta_1=-\tfrac25(1\cdot2+2\cdot4+3\cdot5+4\cdot4+5\cdot5)=-\tfrac25\cdot66=-26.4\). Update: \(\beta_0=0-0.05(-8)=0.40\), \(\beta_1=0-0.05(-26.4)=1.32\). The MSE drops from 17.2 to 1.6464.</p>
+    <p><strong>Step 2.</strong> Now \(\hat y=0.4+1.32x=1.72,\,3.04,\,4.36,\,5.68,\,7.00\), residuals \(0.28,\,0.96,\,0.64,\,-1.68,\,-2.00\). \(\partial L/\partial\beta_0=-\tfrac25(-1.8)=0.72\); \(\partial L/\partial\beta_1=-\tfrac25(-12.6)=5.04\). Update: \(\beta_0=0.4-0.036=0.364\), \(\beta_1=1.32-0.252=1.068\). MSE = 1.1047. The slope overshot (1.32 &rarr; 1.068, target 0.6): the gradient has changed sign, and the path zig-zags down the valley toward (2.2, 0.6).</p></div>
+
+  <h3>The learning rate: convergence and divergence</h3>
+  <p>The lecture compares four learning rates on exactly these five points, starting from (0, 0) <a class="sref" data-p="36"></a>:</p>
+  <ul>
+    <li>\(\eta=0.01\) converges <strong>slowly</strong>; \(\eta=0.05\) converges steadily.</li>
+    <li>At \(\eta=0.08\) the <em>coefficients oscillate</em> while the loss still converges.</li>
+    <li>Convergence requires \(0<\eta<0.085\) here; \(\eta=0.09\) <strong>diverges</strong>.</li>
+    <li>The minimum itself (MSE 0.48) does <em>not</em> depend on \(\eta\). The limit depends on the curvature of the loss, which is why predictors are <strong>standardised</strong> first.</li>
+  </ul>
+  <p>Why 0.085? For a quadratic loss, gradient descent converges exactly when \(\eta<2/\lambda_{\max}\), where \(\lambda_{\max}\) is the largest eigenvalue of the curvature matrix \(\tfrac2nX^\top X\). For these data \(\lambda_{\max}\approx 23.66\), so the limit is \(2/23.66\approx 0.0845\). Raw x values from 1 to 5 stretch the loss into a narrow valley (a very small eigenvalue 0.34 against 23.66), which forces a small \(\eta\) and slow progress along the valley; standardised predictors make the valley round.</p>
+
+  <div class="widget" id="w-gd">
+    <div class="widget-title">Gradient descent: learning rate, convergence and divergence</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Learning rate \(\eta\) <input type="range" name="eta" min="0.005" max="0.12" step="0.005" value="0.05"> <output data-for="eta"></output></label>
+        <button class="btn small" type="button" data-action="step">Step</button>
+        <button class="btn small" type="button" data-action="run">Run 20 steps</button>
+        <button class="btn small" type="button" data-action="reset">Reset</button>
+      </div>
+      <div class="plot-host" data-role="fit"></div>
+      <div class="plot-host" data-role="loss"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="t"></b><span>iteration</span></div>
+        <div class="stat"><b data-out="b0"></b><span>\(\beta_0\) (target 2.2)</span></div>
+        <div class="stat"><b data-out="b1"></b><span>\(\beta_1\) (target 0.6)</span></div>
+        <div class="stat"><b data-out="mse"></b><span>MSE (minimum 0.48)</span></div>
+        <div class="stat"><b data-out="status"></b><span>status</span></div>
+      </div>
+      <p class="note">Start from (0, 0). Press Step twice at \(\eta=0.05\) and compare with the hand calculation (0.364, 1.068). Then run 20 steps at 0.01, 0.05, 0.08 and 0.09: the lower plot shows log&#8321;&#8320;(MSE). Above about 0.085 the loss grows instead of shrinking.</p>
+    </div>
+  </div>
+
+  <details class="reveal task">
+    <summary>Exam-style task: least squares by hand for (1,3), (2,5), (3,8). Find the line and its prediction at x = 4.</summary>
+    <p>\(\bar x=2\), \(\bar y=16/3=5.333\). Deviations x: &minus;1, 0, 1; y: &minus;2.333, &minus;0.333, 2.667. \(S_{xy}=2.333+0+2.667=5\), \(S_{xx}=1+0+1=2\). Slope 2.5, intercept \(5.333-2.5\cdot2=0.333\). Prediction at 4: \(0.333+10=10.33\).</p>
+  </details>
+
+  <div class="quiz" data-section="s4"></div>
+</section>
+
+<section id="s5">
+  <h2>Polynomial regression and overfitting</h2>
+
+  <h3>Polynomial regression is linear regression</h3>
+  <p>Polynomial regression of degree \(d\) fits \(\hat y=\beta_0+\beta_1x+\beta_2x^2+\dots+\beta_dx^d\) <a class="sref" data-p="38"></a>. It is <strong>linear in the coefficients</strong>, so least squares applies unchanged: the features \(x,x^2,\dots,x^d\) are simply new columns of the design matrix \(X\), computed from \(x\) before fitting. A degree-\(d\) model has \(d+1\) coefficients including the intercept. Higher degrees bend more, at the cost of more coefficients to estimate. On the slide&rsquo;s thirty points simulated from a sine curve plus noise, a cubic follows the pattern that a straight line misses.</p>
+  <div class="callout tip"><strong class="callout-title">Why &ldquo;linear&rdquo; is about the coefficients</strong><p>The curve is non-linear in \(x\), but the model \(\beta_0+\beta_1u_1+\dots+\beta_du_d\) with \(u_j=x^j\) is linear in the \(\beta\)&rsquo;s, so the normal equations \(X^\top X\hat\beta=X^\top y\) still give the fit. Degree 1 = the straight line, degree 0 = the mean model.</p></div>
+
+  <h3>Underfitting, a good fit and overfitting</h3>
+  <div class="grid3">
+    <div class="card"><h4>Underfit</h4><p>Too simple; misses the pattern; <strong>large error on training <em>and</em> test data</strong>. Like a student who did not study.</p></div>
+    <div class="card"><h4>Good fit</h4><p>Follows the pattern, ignores the noise. Like a student who understood the material.</p></div>
+    <div class="card"><h4>Overfit</h4><p>Bends through every training point, noise included: <strong>tiny training error, large test error</strong>. Like a student who memorised the answers <a class="sref" data-p="39"></a>.</p></div>
+  </div>
+
+  <div class="widget" id="w-poly">
+    <div class="widget-title">Polynomial degree: underfit, good fit, overfit</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Degree d <input type="range" name="d" min="0" max="9" step="1" value="3"> <output data-for="d"></output></label>
+        <label><input type="checkbox" name="truth" checked> show the true curve</label>
+        <button class="btn small" type="button" data-action="resample">New training sample</button>
+      </div>
+      <div class="plot-host" data-role="fit"></div>
+      <div class="plot-host" data-role="curve"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="np"></b><span>coefficients (d + 1)</span></div>
+        <div class="stat"><b data-out="tr"></b><span>training RMSE</span></div>
+        <div class="stat"><b data-out="te"></b><span>test RMSE (1000 new points)</span></div>
+        <div class="stat"><b data-out="best"></b><span>degree with the lowest test RMSE</span></div>
+      </div>
+      <p class="note">Ten training points from \(\sin(2\pi x)\) plus noise (SD 0.25), as in the lecture. Training RMSE only falls as d grows and hits 0 at d = 9 (10 points, 10 coefficients: the curve interpolates). Test RMSE falls, then rises: a U. Press &ldquo;New training sample&rdquo; to see that the best degree is not universal.</p>
+    </div>
+  </div>
+
+  <h3>Polynomial degree and held-out prediction error</h3>
+  <p>In the lecture&rsquo;s experiment (training RMSE against test RMSE on 1000 new points) <a class="sref" data-p="40"></a>:</p>
+  <ul>
+    <li>For <strong>nested</strong> polynomial families, the optimal training error cannot increase with degree; it reaches numerical zero at degree 9 here (10 points).</li>
+    <li>Held-out RMSE is smallest at <strong>degree 5</strong> and increases at higher degrees: the <strong>U-shaped test error</strong>.</li>
+    <li>Training error alone cannot select the degree. Selecting on the held-out curve makes it a <em>validation</em> set, so final evaluation needs independent data.</li>
+    <li>The gap between training and test error suggests overfitting but is not a universal measure.</li>
+  </ul>
+
+  <h3>Bias and variance: the dartboard picture</h3>
+  <p>Imagine fitting the same kind of model on many different samples; each fit is one dart thrown at the bullseye, the true \(f\) <a class="sref" data-p="41"></a>.</p>
+  <div class="grid2">
+    <div class="card"><h4>Bias</h4><p>The darts are <strong>systematically off-centre</strong>: the model is too simple (degree 1) and cannot represent \(f\), however much data.</p></div>
+    <div class="card"><h4>Variance</h4><p>The darts are <strong>scattered</strong>: the model changes a lot from sample to sample (degree 9).</p></div>
+  </div>
+  <p>More flexibility usually means <em>lower bias but higher variance</em>; the best model balances the two. Some error remains whatever the model: the noise \(\sigma^2\).</p>
+
+  <h3>The bias&ndash;variance trade-off</h3>
+  <p>Over repeated training sets, the expected test error at a point \(x\) splits into three parts <a class="sref" data-p="42"></a>:</p>
+  <div class="formula">
+    \[ E\bigl[(y-\hat f(x))^2\bigr]=\underbrace{\bigl(E[\hat f(x)]-f(x)\bigr)^2}_{\text{bias}^2}+\underbrace{E\bigl[(\hat f(x)-E[\hat f(x)])^2\bigr]}_{\text{variance}}+\underbrace{\sigma^2}_{\text{noise}} \]
+    <span class="cap">Bias = systematic error of the average fit; variance = spread of the fits around that average; \(\sigma^2\) = irreducible noise.</span>
+  </div>
+  <p>The noise variance is irreducible for these predictors and squared-error prediction (additional informative predictors may reduce it). In the lecture&rsquo;s simulation (500 training sets of the ten x values, \(\sigma=0.25\)):</p>
+  <table class="tbl compact num">
+    <thead><tr><th>Degree</th><th>bias&sup2;</th><th>variance</th><th>bias&sup2; + variance + &sigma;&sup2;</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td>0.22</td><td>0.012</td><td>about 0.30</td></tr>
+      <tr><td>3</td><td>about 0.006</td><td>about 0.02</td><td class="good">smallest, about 0.09</td></tr>
+      <tr><td>9</td><td>about 0.004</td><td>0.42</td><td>about 0.48</td></tr>
+    </tbody>
+  </table>
+  <p>At degree 9 the variance is 34 times that of degree 1 (0.42 against 0.012). Averaged over training sets the sum is smallest at <strong>degree 3 in this simulation</strong>, not at a universal degree. (Here \(\sigma^2=0.25^2=0.0625\). The lecture quotes degree 1, the minimum degree and the degree-9 variance; the other table entries are approximate values from re-running the same kind of simulation.)</p>
+
+  <div class="widget" id="w-bv">
+    <div class="widget-title">Bias and variance: refit on many resampled training sets</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Degree d <input type="range" name="d" min="0" max="9" step="1" value="1"> <output data-for="d"></output></label>
+        <button class="btn small" type="button" data-action="resample">Draw new training sets</button>
+      </div>
+      <div class="plot-host" data-role="fits"></div>
+      <div class="plot-host" data-role="decomp"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="bias2"></b><span>bias&sup2;</span></div>
+        <div class="stat"><b data-out="variance"></b><span>variance</span></div>
+        <div class="stat"><b data-out="noise"></b><span>noise &sigma;&sup2;</span></div>
+        <div class="stat"><b data-out="total"></b><span>expected test MSE</span></div>
+      </div>
+      <p class="note">Thin curves: 20 fits, each on a fresh sample of ten noisy points. Thick: their average. Dashed: the truth. Degree 1: the fits agree with each other (low variance) but the average misses the sine (high bias). Degree 9: the average is on target (low bias) but individual fits scatter wildly (high variance). Statistics use 300 training sets.</p>
+    </div>
+  </div>
+
+  <div class="callout exam"><strong class="callout-title">Exam trap</strong><p>&ldquo;Lower training error means a better model.&rdquo; No: for nested model families training error never increases with flexibility, so it cannot choose the degree. The model must be judged on held-out data.</p></div>
+
+  <details class="reveal">
+    <summary>Self-check: you fit degrees 1, 3 and 9 and get training RMSE 0.55, 0.22, 0.00 and test RMSE 0.60, 0.28, 0.80. Diagnose each.</summary>
+    <p>Degree 1: high error on both sets, close together &rarr; <strong>underfitting</strong> (high bias). Degree 3: low and close &rarr; good fit. Degree 9: zero training, large test error &rarr; <strong>overfitting</strong> (high variance). Choose degree 3 (on validation data, not on the training error).</p>
+  </details>
+
+  <div class="quiz" data-section="s5"></div>
+</section>
+
+<section id="s6">
+  <h2>Regularisation</h2>
+
+  <h3>Regularisation in plain words: a price on large coefficients</h3>
+  <p>Large coefficients are what make a curve wiggle. Regularisation charges for them, so the model stays simple unless the data really need otherwise <a class="sref" data-p="44"></a>:</p>
+  <div class="formula">
+    \[ \text{Total cost}=\text{training error}+\lambda\times\text{size of the coefficients} \]
+    <span class="cap">Fit the data, but pay for big coefficients.</span>
+  </div>
+  <div class="grid3">
+    <div class="card"><h4>\(\lambda=0\)</h4><p>No price: <strong>ordinary least squares</strong>. A flexible model may overfit.</p></div>
+    <div class="card"><h4>\(\lambda\) moderate</h4><p>Coefficients shrink, the curve calms down; often the <strong>best test error</strong>.</p></div>
+    <div class="card"><h4>\(\lambda\) very large</h4><p>All slopes pushed close to 0; the model predicts almost the mean and <strong>underfits</strong>.</p></div>
+  </div>
+  <p>\(\lambda\) is a <em>hyperparameter</em>: chosen by cross-validation, <strong>never on the test set</strong>. Predictors are standardised so that one price fits all.</p>
+
+  <h3>A penalty on coefficient size</h3>
+  <p>Regularisation adds a penalty \(R(\beta)\) to the training error; \(R\) grows with the size of the coefficients <a class="sref" data-p="45"></a>:</p>
+  <div class="formula">
+    \[ L(\beta)=\tfrac12\,\mathrm{MSE}(\beta)+\lambda\,R(\beta) \]
+    <span class="cap">\(\lambda\ge0\) sets the trade-off; \(\lambda=0\) returns ordinary least squares.</span>
+  </div>
+  <ul>
+    <li><strong>Standardise the predictors first</strong> (mean 0, SD 1), so that one penalty treats all coefficients alike: otherwise a predictor measured in tiny units needs a huge coefficient and is penalised unfairly.</li>
+    <li><strong>The intercept is not penalised</strong> (shrinking it would just move the whole fit away from the mean of y).</li>
+    <li>On the degree-9 polynomial of the previous section, the penalty lowers the test RMSE from 0.78 (\(\lambda=0\)) to 0.36 at \(\lambda=0.01\); the slide&rsquo;s figure shows that even a small penalty (\(\lambda=10^{-5}\), test RMSE 0.30) removes the oscillation of the \(\lambda=0\) fit.</li>
+    <li>Regularisation can introduce <strong>bias</strong> while <strong>reducing variance</strong> (Section 05). An excessive penalty underfits; the validation objective decides whether shrinkage improves prediction.</li>
+  </ul>
+
+  <h3>Ridge regression and the L2 penalty</h3>
+  <div class="formula">
+    \[ \text{minimise}\quad \frac1{2n}\sum_{i=1}^n(y_i-\hat y_i)^2+\frac\lambda2\sum_{j=1}^p\beta_j^2 \]
+    <span class="cap">Ridge = least squares plus a price on the <em>squared</em> size of every slope.</span>
+  </div>
+  <ul>
+    <li>\(\lambda=0\) gives OLS; the larger \(\lambda\), the more every slope is <strong>pulled towards 0</strong>.</li>
+    <li>Slopes shrink <strong>smoothly</strong> but almost never reach exactly 0: <strong>every predictor stays</strong> in the model.</li>
+    <li>Useful with many predictors or <strong>strongly correlated</strong> ones: the fitted slopes become more stable <a class="sref" data-p="46"></a>.</li>
+    <li>Slide figure: diabetes data, 442 patients, 10 predictors (bmi = body mass index, bp = blood pressure, s5 = log triglycerides); from left to right \(\lambda\) grows and all slopes shrink.</li>
+  </ul>
+  <div class="callout tip"><strong class="callout-title">Software scaling (scikit-learn)</strong><p><code>Ridge(alpha=a)</code> minimises \(\|y-X\beta\|^2+a\|\beta\|^2\), so with the lecture&rsquo;s scaling \(a=n\lambda\) (the ridge figure&rsquo;s axis is labelled \(\lambda=\alpha/n\)). <code>Lasso(alpha=a)</code> minimises \(\frac1{2n}\|y-X\beta\|^2+a\|\beta\|_1\): there \(a=\lambda\). Always check the objective a library uses.</p></div>
+
+  <h3>Lasso regression and the L1 penalty</h3>
+  <div class="formula">
+    \[ \text{minimise}\quad \frac1{2n}\sum_{i=1}^n(y_i-\hat y_i)^2+\lambda\sum_{j=1}^p|\beta_j| \]
+    <span class="cap">The lasso = least squares plus a price on the <em>absolute</em> size of every slope.</span>
+  </div>
+  <ul>
+    <li>Unlike ridge, the lasso sets some slopes <strong>exactly to 0</strong>: those predictors drop out.</li>
+    <li>So the lasso also <strong>selects variables</strong> and gives a shorter, easier-to-read model.</li>
+    <li>In the slide figure, as \(\lambda\) grows predictors leave one by one; bmi, s5 and bp stay longest, so they matter most for prediction <a class="sref" data-p="47"></a>.</li>
+    <li>A slope of 0 means the predictor is <em>not needed, given the others</em>; it is not proof that it has no effect.</li>
+  </ul>
+
+  <h3>Why ridge shrinks but the lasso can remove a predictor</h3>
+  <ul>
+    <li><strong>Ridge charges \(\beta^2\)</strong>: a small slope is almost free (\(0.1^2=0.01\)), a large one is expensive (\(3^2=9\)). Ridge cuts large slopes hard but has no reason to push small ones to exactly 0.</li>
+    <li><strong>The lasso charges \(|\beta|\)</strong>: every unit costs the same, even the last one (0.1 costs 0.1). A predictor that does not lower the error by at least that price gets a slope of <strong>exactly 0</strong>.</li>
+    <li><strong>Two correlated predictors with a total effect of 4:</strong> ridge prefers to <em>share</em> it, since (2, 2) costs \(2^2+2^2=8\) and (4, 0) costs 16; the lasso pays 4 either way and often keeps just one.</li>
+    <li>Analogy: ridge is a <strong>tax that grows with size</strong>; the lasso is a <strong>fixed fee per unit</strong>, so small, unhelpful predictors are not worth keeping <a class="sref" data-p="48"></a>.</li>
+  </ul>
+  <p>The same fact in one formula. For a single standardised predictor (or uncorrelated ones) with OLS slope \(b\), and the objectives above, the penalised slopes are</p>
+  <div class="formula">
+    \[ \hat\beta^{\text{ridge}}=\frac{b}{1+\lambda},\qquad \hat\beta^{\text{lasso}}=\operatorname{sign}(b)\,\max(|b|-\lambda,\,0) \]
+    <span class="cap">Ridge multiplies by a factor below 1 (never exactly 0 unless \(b=0\)); the lasso <em>soft-thresholds</em>: subtract \(\lambda\), and stop at 0.</span>
+  </div>
+  <p>The ridge slope is a constant fraction of \(b\); the lasso slope loses a fixed amount \(\lambda\) and is exactly 0 once \(|b|\le\lambda\). This is the geometry of the kink of \(|\beta|\) at 0.</p>
+
+  <div class="widget" id="w-reg">
+    <div class="widget-title">Ridge versus lasso: coefficients as lambda grows</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Penalty \(\lambda\) <input type="range" name="lam" min="0" max="4" step="0.05" value="0.5"> <output data-for="lam"></output></label>
+        <label>OLS coefficients <select name="preset">
+          <option value="adv">Advertising: TV 3.92, radio 2.79, newspaper &minus;0.02</option>
+          <option value="four">Four predictors: 3, &minus;2, 0.8, 0.2</option>
+        </select></label>
+      </div>
+      <div class="plot-host" data-role="ridge"></div>
+      <div class="plot-host" data-role="lasso"></div>
+      <table class="tbl compact num" data-role="tbl">
+        <thead><tr><th>Predictor</th><th>OLS</th><th>Ridge</th><th>Lasso</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <div class="readout">
+        <div class="stat"><b data-out="zr"></b><span>exact zeros, ridge</span></div>
+        <div class="stat"><b data-out="zl"></b><span>exact zeros, lasso</span></div>
+      </div>
+      <p class="note">This widget uses the exact formulas for uncorrelated standardised predictors. Raise &lambda;: the ridge curves glide towards 0 but never touch it, the lasso curves hit 0 one by one and stay there (the smallest OLS slope first). On real correlated data the numbers differ (slide 49: ridge even <em>raised</em> newspaper to 0.26 because newspaper is correlated with radio).</p>
+    </div>
+  </div>
+
+  <h3>Ridge and lasso on the Advertising data</h3>
+  <p>The same 200 markets, the three budgets standardised, the same penalty \(\lambda=0.5\) for both methods <a class="sref" data-p="49"></a>:</p>
+  <table class="tbl num">
+    <thead><tr><th>Standardised slope</th><th>Least squares</th><th>Ridge</th><th>Lasso</th></tr></thead>
+    <tbody>
+      <tr><th>TV</th><td>3.92</td><td>2.64</td><td>about 3.45 (loses about 0.47)</td></tr>
+      <tr><th>radio</th><td>2.79</td><td>(pulled in)</td><td>about 2.32 (loses about 0.47)</td></tr>
+      <tr><th>newspaper</th><td>&minus;0.02</td><td class="warn">0.26</td><td class="good">exactly 0</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li>Least squares: newspaper adds almost nothing.</li>
+    <li>Ridge: every slope is pulled in (TV 3.92 &rarr; 2.64); newspaper even <em>grows</em> to 0.26, because it is correlated with radio (r = 0.35) and ridge shares weight between them.</li>
+    <li>Lasso: newspaper is set to <strong>exactly 0</strong> and leaves the model; TV and radio each lose about 0.47.</li>
+    <li>Both penalties make the training error a little worse <em>on purpose</em>; whether they help is decided on new data, by cross-validation.</li>
+  </ul>
+
+  <h3>Ridge, lasso and elastic net side by side</h3>
+  <table class="tbl">
+    <thead><tr><th></th><th>Ridge (L2)</th><th>Lasso (L1)</th><th>Elastic net</th></tr></thead>
+    <tbody>
+      <tr><th>Penalty</th><td>\(\lambda\sum\beta_j^2\)</td><td>\(\lambda\sum|\beta_j|\)</td><td>a mix of the two, weight \(\rho\) on L1</td></tr>
+      <tr><th>Effect on coefficients</th><td>Shrinks all towards 0, rarely exactly 0</td><td>Shrinks, and sets some exactly to 0</td><td>Sets some to 0, shrinks the rest</td></tr>
+      <tr><th>Selects variables?</th><td class="bad">No</td><td class="good">Yes</td><td class="good">Yes</td></tr>
+      <tr><th>Correlated predictors</th><td>Shares the weight among them</td><td>Tends to keep one and drop the others</td><td>Keeps the group together</td></tr>
+      <tr><th>Good when</th><td>Many predictors, each with a small effect</td><td>Only a few predictors really matter</td><td>Many correlated predictors</td></tr>
+      <tr><th>Hyperparameters</th><td>\(\lambda\)</td><td>\(\lambda\)</td><td>\(\lambda\) and \(\rho\) (\(\rho=1\) is the lasso)</td></tr>
+    </tbody>
+  </table>
+  <p>In every case: <strong>standardise</strong> the predictors, <strong>do not penalise the intercept</strong>, and choose \(\lambda\) by <strong>cross-validation on the training data</strong> <a class="sref" data-p="50"></a>.</p>
+
+  <h3>Choosing &lambda; by cross-validation</h3>
+  <p>In <strong>k-fold cross-validation</strong> each of the k folds is held out once, the model is fitted on the other k&minus;1 folds, and the k validation errors are averaged (Lecture 6). For a grid of \(\lambda\) values, the \(\lambda\) with the smallest average error wins <a class="sref" data-p="51"></a>.</p>
+  <ul>
+    <li>Lasso on the diabetes data, 10 folds: the minimum is at \(\lambda=1.26\).</li>
+    <li>The <strong>one-standard-error rule</strong> takes the <em>largest</em> \(\lambda\) whose error is within one SE of the minimum, giving a simpler model: here 5 predictors remain.</li>
+    <li>The band is the fold SD divided by \(\sqrt{10}\): a heuristic uncertainty summary, not an independent-fold confidence interval.</li>
+    <li>The <strong>test set is not used</strong> for choosing \(\lambda\).</li>
+  </ul>
+
+  <h3>Cross-validation of a penalty without data leakage</h3>
+  <ol class="steps">
+    <li><strong>Standardise</strong> with the statistics of the <em>training folds only</em>.</li>
+    <li><strong>Fit the whole path</strong> of coefficients over a grid of \(\lambda\) (and \(\rho\)).</li>
+    <li><strong>Record the validation MSE</strong> of every \((\lambda,\rho)\) on the held-out fold.</li>
+    <li><strong>Average over the folds</strong>, choose \((\lambda,\rho)\), refit on all training rows.</li>
+  </ol>
+  <p>Slide 52&rsquo;s example: elastic net on the diabetes data, 10 folds, \(\rho\in\{0.1,0.5,0.9,1\}\): chosen \(\lambda=1.26\), chosen \(\rho=1\) (the lasso), and 3 of the 10 coefficients are exactly zero <a class="sref" data-p="52"></a>. <strong>Data leakage</strong> means information from the held-out rows entering the fit, for example through standardisation statistics. Therefore every preprocessing step is refitted <em>inside each fold</em> (a pipeline); otherwise the cross-validated error is optimistic.</p>
+
+  <div class="widget" id="w-cv">
+    <div class="widget-title">k-fold cross-validation for ridge: choose lambda</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Folds k <select name="k"><option value="3">3</option><option value="5" selected>5</option><option value="10">10</option></select></label>
+        <label>log&#8321;&#8320; &lambda; <input type="range" name="ll" min="-6" max="1" step="0.25" value="-2"> <output data-for="ll"></output></label>
+        <button class="btn small" type="button" data-action="next">Next validation fold</button>
+      </div>
+      <div class="plot-host" data-role="fold"></div>
+      <div class="plot-host" data-role="cv"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="fold"></b><span>validation fold shown</span></div>
+        <div class="stat"><b data-out="fmse"></b><span>MSE on that fold</span></div>
+        <div class="stat"><b data-out="cvm"></b><span>CV error (mean of k folds)</span></div>
+        <div class="stat"><b data-out="best"></b><span>log&#8321;&#8320; &lambda; with the lowest CV error</span></div>
+        <div class="stat"><b data-out="se1"></b><span>log&#8321;&#8320; &lambda; by the 1-SE rule</span></div>
+      </div>
+      <p class="note">Thirty points from a sine curve plus noise, a degree-9 polynomial fitted with a ridge penalty. Upper plot: the orange fold is held out, the curve is fitted on the blue rest, with features standardised on the blue rows only. Press &ldquo;Next validation fold&rdquo; to rotate. Lower plot: CV error against &lambda; (U-shaped): too small = overfit, too large = underfit. The test set is never involved.</p>
+    </div>
+  </div>
+
+  <details class="reveal task">
+    <summary>Exam-style task: a standardised predictor has OLS slope 1.5 and a second has 0.3. Give the ridge and lasso slopes for \(\lambda=0.5\) (uncorrelated predictors, lecture objectives).</summary>
+    <p>Ridge: \(b/(1+\lambda)\): 1.5/1.5 = <strong>1.0</strong> and 0.3/1.5 = <strong>0.2</strong>. Lasso: \(\operatorname{sign}(b)\max(|b|-\lambda,0)\): 1.5 &minus; 0.5 = <strong>1.0</strong> and \(\max(0.3-0.5,0)=\)<strong>0</strong>. Ridge keeps both predictors; the lasso drops the weak one.</p>
+  </details>
+
+  <div class="quiz" data-section="s6"></div>
+</section>
+
+<section id="s7">
+  <h2>A regression analysis in practice</h2>
+
+  <h3>The regression workflow in seven steps</h3>
+  <ol class="steps">
+    <li><strong>Question.</strong> What do we predict, for whom, and how is success measured?</li>
+    <li><strong>Split.</strong> Put a test set aside <em>before</em> looking closely at the data.</li>
+    <li><strong>Explore.</strong> Plot y against each predictor; check units and missing values.</li>
+    <li><strong>Prepare.</strong> Standardise, create features; <em>fit these steps on training rows only</em>.</li>
+    <li><strong>Fit and tune.</strong> Fit candidate models; choose k or &lambda; by cross-validation.</li>
+    <li><strong>Evaluate.</strong> Test RMSE and R&sup2;, compared with the mean model.</li>
+    <li><strong>Interpret.</strong> Coefficients are associations, not causes; report the limits.</li>
+  </ol>
+  <p>The test set is touched <strong>once</strong>, in step 6, after every decision (features, model type, k, &lambda;) is fixed. If you peek at it to choose between two models, it has become a validation set and its error is optimistic. The next slides follow these steps on Advertising: 150 training and 50 test markets, standardised budgets, least squares, and a test RMSE of 2.00 against 5.47 for the mean model <a class="sref" data-p="54"></a>.</p>
+
+  <h3>Worked example: multiple regression on test markets</h3>
+  <p>The 200 markets are split at random into 150 training and 50 test markets. The three budgets are standardised with <em>training</em> statistics, and \(\beta\) is estimated by least squares <a class="sref" data-p="55"></a>.</p>
+  <table class="tbl">
+    <thead><tr><th>Result</th><th class="num">Value</th><th>Reading</th></tr></thead>
+    <tbody>
+      <tr><th>Test RMSE of the model</th><td class="num">2.00</td><td>typical miss about 2,000 units</td></tr>
+      <tr><th>Test RMSE of the mean model</th><td class="num">5.47</td><td>the baseline to beat</td></tr>
+      <tr><th>Test R&sup2;</th><td class="num">0.858</td><td>the honest estimate for new markets</td></tr>
+      <tr><th>Training R&sup2;</th><td class="num">0.907</td><td>higher, as expected; only the test value estimates new-market error</td></tr>
+      <tr><th>Standardised slopes</th><td class="num">TV 3.73, radio 2.94, newspaper 0.02</td><td>newspaper is small <em>conditional on the other budgets</em></td></tr>
+    </tbody>
+  </table>
+  <p>In the predicted-against-observed plot, points far from the diagonal indicate large errors of the additive model. This score describes one prespecified split, not uncertainty over all possible samples or robustness to changing markets.</p>
+  <div class="callout tip"><strong class="callout-title">Rule of thumb for the baseline</strong><p>Test RMSE 2.00 against 5.47 means the model&rsquo;s typical error is about 37 % of the mean model&rsquo;s (\(2.00/5.47\)). Comparing with the baseline is what turns a number into a verdict: &ldquo;RMSE 2.00&rdquo; alone says nothing.</p></div>
+
+  <h3>Interpreting the fitted coefficients</h3>
+  <ul>
+    <li>One thousand dollars of radio is associated with <strong>189 more units sold, for fixed TV and newspaper</strong> (raw slope 0.189 thousand units per thousand $) <a class="sref" data-p="56"></a>.</li>
+    <li><strong>Raw coefficients depend on units</strong>, so they cannot rank predictors: a budget in thousand $ versus one in $ would have a slope 1000 times smaller.</li>
+    <li>Per standard deviation of the predictor the slopes are TV 3.93, radio 2.80 and newspaper &minus;0.02 (fit on all 200 markets; the slightly different 3.73 / 2.94 / 0.02 above come from the 150-market training subset). TV and radio matter; newspaper does not, once the others are in the model.</li>
+    <li>All slopes describe <strong>conditional associations</strong>: &ldquo;holding the other predictors fixed&rdquo;, not causal effects.</li>
+  </ul>
+  <div class="callout example"><strong class="callout-title">How to say it in an answer</strong><p>&ldquo;In the multiple regression, radio has coefficient 0.189: comparing two markets with the same TV and newspaper budgets, the one with 1,000 $ more radio is associated with about 189 more units of sales. This is an association under the fitted model; it does not show that raising radio spending would cause that increase.&rdquo;</p></div>
+  <div class="callout warn"><strong class="callout-title">Why the multiple coefficient differs from a simple one</strong><p>A simple regression of sales on newspaper alone would pick up the effect of radio, because newspaper and radio budgets are correlated (r = 0.35): markets that spend more on newspapers also tend to spend more on radio. In the multiple regression the radio effect is attributed to radio and newspaper&rsquo;s own coefficient shrinks to about 0. &ldquo;Holding the others fixed&rdquo; is exactly this adjustment.</p></div>
+
+  <details class="reveal task">
+    <summary>Exam-style task: the multiple-regression fit is \(\hat y = 2.939 + 0.046\,TV + 0.189\,radio - 0.001\,newspaper\). Predict sales for TV = 100, radio = 20, newspaper = 30.</summary>
+    <p>\(2.939+0.046\cdot100+0.189\cdot20-0.001\cdot30 = 2.939+4.6+3.78-0.03 = 11.289\) thousand units, about 11,289 units.</p>
+  </details>
+
+  <div class="quiz" data-section="s7"></div>
+</section>
+
+<section id="s8">
+  <h2>Summary and exam checklist</h2>
+
+  <h3>The formulas of this lecture</h3>
+  <table class="tbl">
+    <thead><tr><th>Idea</th><th>Formula</th><th>In words</th></tr></thead>
+    <tbody>
+      <tr><th>kNN regression</th><td>\(\hat y=\frac1k\sum_{i\in N_k}y_i\)</td><td>Average of the k most similar examples</td></tr>
+      <tr><th>Residual</th><td>\(e_i=y_i-\hat y_i\)</td><td>How far off one prediction is</td></tr>
+      <tr><th>MSE, RMSE</th><td>\(\frac1n\sum(y_i-\hat y_i)^2,\ \sqrt{\mathrm{MSE}}\)</td><td>Average squared error; RMSE is in the units of y</td></tr>
+      <tr><th>MAE</th><td>\(\frac1n\sum|y_i-\hat y_i|\)</td><td>Average absolute error</td></tr>
+      <tr><th>R&sup2;</th><td>\(1-\mathrm{SSE}/\mathrm{SST}\)</td><td>Share of variation explained; SSE = errors of the model, SST = errors of the mean model</td></tr>
+      <tr><th>Linear model</th><td>\(\hat y=\beta_0+\beta_1x_1+\dots+\beta_px_p\)</td><td>Start value plus a slope per predictor</td></tr>
+      <tr><th>Least squares</th><td>\(\hat\beta_1=\frac{\sum(x_i-\bar x)(y_i-\bar y)}{\sum(x_i-\bar x)^2},\ \hat\beta_0=\bar y-\hat\beta_1\bar x\)</td><td>The line with the smallest squared errors</td></tr>
+      <tr><th>Gradient descent</th><td>\(\beta\leftarrow\beta-\eta\nabla L\)</td><td>A small step downhill, repeated</td></tr>
+      <tr><th>Ridge</th><td>\(\mathrm{MSE}+\lambda\sum\beta_j^2\)</td><td>Error plus a price on squared slopes</td></tr>
+      <tr><th>Lasso</th><td>\(\mathrm{MSE}+\lambda\sum|\beta_j|\)</td><td>Error plus a price on absolute slopes; some become 0</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Key takeaways</h3>
+  <ul>
+    <li>A learning algorithm is specified by its <strong>representation, evaluation and optimisation</strong>.</li>
+    <li>Prediction errors are evaluated on <strong>held-out data, relative to a baseline</strong>.</li>
+    <li>Least squares has a closed form; gradient descent approaches the same minimum with a <strong>stable learning rate</strong>.</li>
+    <li>More flexible models fit the training data better but <strong>may predict worse</strong>.</li>
+    <li><strong>Ridge shrinks</strong> coefficients; <strong>lasso can set them to zero</strong>; &lambda; is chosen by cross-validation.</li>
+    <li>Preprocessing is part of the model: a pipeline is <strong>refitted inside every cross-validation fold</strong>.</li>
+    <li>A coefficient describes a <strong>conditional association, not a cause</strong>.</li>
+  </ul>
+
+  <h3>Which tool for which problem?</h3>
+  <table class="tbl">
+    <thead><tr><th>Situation</th><th>Reach for</th><th>Why</th></tr></thead>
+    <tbody>
+      <tr><td>Only accuracy matters, curved relationship, few predictors</td><td>kNN (choose k on validation data), polynomial</td><td>Flexible, no interpretation needed</td></tr>
+      <tr><td>You need to say &ldquo;one more unit of x goes with &beta;<sub>1</sub> more y&rdquo;</td><td>Linear regression</td><td>Interpretable coefficients</td></tr>
+      <tr><td>Many predictors, each small effect, correlated</td><td>Ridge</td><td>Stabilises and shares weight</td></tr>
+      <tr><td>Few predictors really matter, want a short model</td><td>Lasso</td><td>Exact zeros = variable selection</td></tr>
+      <tr><td>Many correlated predictors, still want selection</td><td>Elastic net</td><td>Keeps groups together, sets some to 0</td></tr>
+      <tr><td>Training error tiny, test error large</td><td>Simplify, regularise, get more data</td><td>Overfitting (variance)</td></tr>
+      <tr><td>Both errors large</td><td>More flexibility / better features</td><td>Underfitting (bias)</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Exam checklist</h3>
+  <ul>
+    <li>&#9744; Define response, predictor, residual, coefficient, hyperparameter; give the Advertising example of each.</li>
+    <li>&#9744; Write representation / evaluation / optimisation for kNN and for linear regression.</li>
+    <li>&#9744; kNN by hand for k = 1 and k = 3; say what happens at k = n; say why you scale predictors.</li>
+    <li>&#9744; MSE, RMSE, MAE, R&sup2; from a table; state R&sup2; = 0 for the mean model; explain why RMSE &ge; MAE.</li>
+    <li>&#9744; Slope and intercept by hand; the line passes through \((\bar x,\bar y)\); normal equations.</li>
+    <li>&#9744; Two gradient-descent steps from (0, 0); what makes it diverge.</li>
+    <li>&#9744; Under/overfitting, bias&ndash;variance, the U-shaped test curve; why not choose by training error.</li>
+    <li>&#9744; Ridge and lasso objectives; effect of \(\lambda\) (0, moderate, very large); standardise; no penalty on the intercept; why lasso gives zeros; when elastic net.</li>
+    <li>&#9744; CV for \(\lambda\) without leakage; the test set is used once.</li>
+    <li>&#9744; Interpret a multiple-regression coefficient (&ldquo;holding the others fixed&rdquo;; association, not cause).</li>
+  </ul>
+
+  <details class="reveal task">
+    <summary>Exam-style task: points (1,1), (2,2), (3,2), (4,4). Fit the least-squares line, then compute its training MSE and R&sup2;.</summary>
+    <p>\(\bar x=2.5\), \(\bar y=2.25\). \(S_{xy}=(-1.5)(-1.25)+(-0.5)(-0.25)+(0.5)(-0.25)+(1.5)(1.75)=1.875+0.125-0.125+2.625=4.5\); \(S_{xx}=2.25+0.25+0.25+2.25=5\). Slope 0.9, intercept \(2.25-0.9\cdot2.5=0\). Fit \(\hat y=0.9x\): predictions 0.9, 1.8, 2.7, 3.6; residuals 0.1, 0.2, &minus;0.7, 0.4; SSE = 0.01+0.04+0.49+0.16 = 0.70, MSE = 0.175. SST = 1.5625+0.0625+0.0625+3.0625 = 4.75; R&sup2; = 1 &minus; 0.70/4.75 = 0.853.</p>
+  </details>
+  <details class="reveal task">
+    <summary>Exam-style task: a lasso fit on standardised predictors gives slopes (2.1, 0, 0.8, 0). A ridge fit gives (1.6, 0.3, 0.6, &minus;0.1). Interpret.</summary>
+    <p>The lasso keeps two predictors and removes two: they are &ldquo;not needed given the others&rdquo; (not proof of zero effect). Ridge keeps all four with smaller, smoothly shrunk slopes, none exactly 0. Both should have &lambda; chosen by cross-validation on the training data, with standardisation refitted in each fold; the test set is used only once at the end.</p>
+  </details>
+  <details class="reveal task">
+    <summary>Exam-style task: on the five-point example, one gradient step from (0,0) with \(\eta=0.1\). What happens next?</summary>
+    <p>Gradients (&minus;8, &minus;26.4), so \(\beta=(0.8,\,2.64)\) and the MSE jumps from 17.2 to 31.08: it is <em>higher</em>. The next step gives MSE 57.0 and so on: \(\eta=0.1>0.0845\), so gradient descent diverges. With \(\eta=0.05\) the MSE falls (1.65, 1.10, &hellip;).</p>
+  </details>
+
+  <div class="quiz" data-section="s8"></div>
+</section>
+
+</main>
+<script src="../assets/manifest.js"></script>
+<script src="../assets/app.js"></script>
+<script>
+/* shared helpers for the Lecture 4 widgets */
+window.L4 = (function () {
+  const S = VNP.stats;
+  /* least squares by modified Gram-Schmidt QR; A is an array of rows, returns coefficients */
+  function lstsq(A, y) {
+    const n = A.length, m = A[0].length;
+    const Q = [], R = Array.from({ length: m }, () => new Array(m).fill(0));
+    for (let j = 0; j < m; j++) {
+      let v = A.map(r => r[j]);
+      for (let i = 0; i < j; i++) {
+        let d = 0; for (let t = 0; t < n; t++) d += Q[i][t] * v[t];
+        R[i][j] = d; for (let t = 0; t < n; t++) v[t] -= d * Q[i][t];
+      }
+      let nr = 0; for (let t = 0; t < n; t++) nr += v[t] * v[t]; nr = Math.sqrt(nr);
+      R[j][j] = nr;
+      Q.push(nr > 1e-12 ? v.map(a => a / nr) : v.map(() => 0));
+    }
+    const b = new Array(m).fill(0);
+    for (let j = 0; j < m; j++) { let d = 0; for (let t = 0; t < n; t++) d += Q[j][t] * y[t]; b[j] = d; }
+    const c = new Array(m).fill(0);
+    for (let j = m - 1; j >= 0; j--) {
+      let s = b[j]; for (let k = j + 1; k < m; k++) s -= R[j][k] * c[k];
+      c[j] = R[j][j] > 1e-12 ? s / R[j][j] : 0;
+    }
+    return c;
+  }
+  /* Chebyshev features T0..Td of x in [0,1] (same function space as 1, x, ..., x^d, but well conditioned) */
+  function cheb(x, d) {
+    const u = 2 * x - 1, t = [1, u];
+    for (let k = 2; k <= d; k++) t.push(2 * u * t[k - 1] - t[k - 2]);
+    return t.slice(0, d + 1);
+  }
+  function polyFit(xs, ys, d) { return lstsq(xs.map(x => cheb(x, d)), ys); }
+  function polyEval(c, x) { const f = cheb(x, c.length - 1); let s = 0; for (let i = 0; i < c.length; i++) s += c[i] * f[i]; return s; }
+  function rmse(a, b) { let s = 0; for (let i = 0; i < a.length; i++) s += (a[i] - b[i]) * (a[i] - b[i]); return Math.sqrt(s / Math.max(1, a.length)); }
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+  return { lstsq, cheb, polyFit, polyEval, rmse, clamp };
+})();
+</script>
+<script>
+VNP.onReady(function () {
+  /* ---------- w-knn ---------- */
+  const S = VNP.stats, root = document.getElementById('w-knn');
+  if (!root) return;
+  const rng = S.rng(11), randn = () => S.randn(rng);
+  const pts = [];
+  for (let i = 0; i < 100; i++) {
+    const x = rng() * 300;
+    const y = Math.max(0.5, 3 + 13 * Math.sqrt(x / 300) + randn() * (1.2 + 2.2 * x / 300));
+    pts.push([x, y]);
+  }
+  const train = pts.slice(0, 60), test = pts.slice(60);
+  const ymean = S.mean(train.map(p => p[1]));
+  /* for every query, cumulative means of the responses of its neighbours sorted by distance */
+  function cumMeans(q) {
+    const o = train.map(p => [Math.abs(p[0] - q), p[1]]).sort((a, b) => a[0] - b[0]);
+    const out = []; let s = 0; o.forEach((r, i) => { s += r[1]; out.push(s / (i + 1)); });
+    return out;
+  }
+  const cTrain = train.map(p => cumMeans(p[0])), cTest = test.map(p => cumMeans(p[0]));
+  const KMAX = 60, rTrain = [], rTest = [];
+  for (let k = 1; k <= KMAX; k++) {
+    rTrain.push(L4.rmse(train.map(p => p[1]), cTrain.map(c => c[k - 1])));
+    rTest.push(L4.rmse(test.map(p => p[1]), cTest.map(c => c[k - 1])));
+  }
+  const base = L4.rmse(test.map(p => p[1]), test.map(() => ymean));
+  let bestK = 1; rTest.forEach((v, i) => { if (v < rTest[bestK - 1]) bestK = i + 1; });
+  const hosts = root.querySelectorAll('.plot-host');
+  const fit = VNP.plot(hosts[0], { w: 640, h: 280, x: [0, 300], y: [0, 30], xlabel: 'TV budget (thousand $)', ylabel: 'sales', xticks: 6, yticks: 6 });
+  const cur = VNP.plot(hosts[1], { w: 640, h: 200, x: [1, 60], y: [0, 5], xlabel: 'number of neighbours k', ylabel: 'RMSE', xticks: 6, yticks: 5 });
+  VNP.widget('#w-knn', function (v, el) {
+    const k = Math.round(v.k);
+    fit.clear();
+    fit.dots(train, { r: 3.5, color: 'var(--c1)' });
+    if (v.showTest) fit.dots(test, { r: 3.5, color: 'var(--c2)', opacity: 0.85 });
+    const line = [];
+    for (let x = 0; x <= 300; x += 1) { line.push([x, cumMeans(x)[k - 1]]); }
+    fit.line(line, { color: 'var(--bad)', width: 2.2 });
+    cur.clear();
+    cur.line(rTrain.map((r, i) => [i + 1, r]), { color: 'var(--c1)', width: 2 });
+    cur.line(rTest.map((r, i) => [i + 1, r]), { color: 'var(--c2)', width: 2 });
+    cur.hline(base, { color: 'var(--ink-3)', label: 'mean model' });
+    cur.vline(k, { color: 'var(--bad)' });
+    cur.text(3, 0.35, 'training', { color: 'var(--c1)', anchor: 'start' });
+    cur.text(30, rTest[29] + 0.35, 'test', { color: 'var(--c2)', anchor: 'middle' });
+    VNP.out(el, { trainRmse: rTrain[k - 1], testRmse: rTest[k - 1], baseRmse: base }, 2);
+    VNP.out(el, { bestK: bestK });
+  });
+});
+</script>
+<script>
+VNP.onReady(function () {
+  /* ---------- w-metrics ---------- */
+  const root = document.getElementById('w-metrics'); if (!root) return;
+  const tb = root.querySelector('tbody'), N = 6;
+  for (let i = 1; i <= N; i++) {
+    const tr = VNP.h('tr', null,
+      VNP.h('td', { text: String(i) }),
+      VNP.h('td', null, VNP.h('input', { type: 'number', name: 'y' + i, step: 'any', style: 'width:5.5em' })),
+      VNP.h('td', null, VNP.h('input', { type: 'number', name: 'p' + i, step: 'any', style: 'width:5.5em' })),
+      VNP.h('td', { 'data-c': 'e' }), VNP.h('td', { 'data-c': 'e2' }), VNP.h('td', { 'data-c': 'ae' }));
+    tb.append(tr);
+  }
+  const P = {
+    lecture: [[2, 4, 5, 4, 5, ''], [2.8, 3.4, 4, 4.6, 5.2, '']],
+    outlier: [[2, 4, 5, 4, 12, ''], [2.8, 3.4, 4, 4.6, 5.2, '']],
+    mean: [[2, 4, 5, 4, 5, ''], [4, 4, 4, 4, 4, '']],
+    perfect: [[2, 4, 5, 4, 5, ''], [2, 4, 5, 4, 5, '']],
+    bad: [[2, 4, 5, 4, 5, ''], [5, 2, 3, 6, 3, '']]
+  };
+  const f = (x, d) => VNP.fmt(x, d);
+  VNP.widget('#w-metrics', function (v, el, action) {
+    if (P[action] || action === 'init') {
+      const p = P[action] || P.lecture;
+      for (let i = 0; i < N; i++) { el.querySelector('[name=y' + (i + 1) + ']').value = p[0][i]; el.querySelector('[name=p' + (i + 1) + ']').value = p[1][i]; }
+      v = {}; for (let i = 1; i <= N; i++) { v['y' + i] = el.querySelector('[name=y' + i + ']').value === '' ? NaN : +el.querySelector('[name=y' + i + ']').value; v['p' + i] = el.querySelector('[name=p' + i + ']').value === '' ? NaN : +el.querySelector('[name=p' + i + ']').value; }
+    }
+    const rows = el.querySelectorAll('tbody tr'), ys = [], ps = [];
+    for (let i = 1; i <= N; i++) {
+      const y = v['y' + i], p = v['p' + i], tr = rows[i - 1];
+      const ok = isFinite(y) && isFinite(p);
+      if (ok) { ys.push(y); ps.push(p); }
+      tr.querySelector('[data-c=e]').textContent = ok ? f(y - p, 2) : '';
+      tr.querySelector('[data-c=e2]').textContent = ok ? f((y - p) * (y - p), 2) : '';
+      tr.querySelector('[data-c=ae]').textContent = ok ? f(Math.abs(y - p), 2) : '';
+    }
+    const n = ys.length;
+    if (!n) { VNP.out(el, { mse: '–', rmse: '–', mae: '–', r2: '–', sse: '–', sst: '–' }); return; }
+    let sse = 0, ae = 0; ys.forEach((y, i) => { sse += (y - ps[i]) * (y - ps[i]); ae += Math.abs(y - ps[i]); });
+    const my = VNP.stats.mean(ys); let sst = 0; ys.forEach(y => { sst += (y - my) * (y - my); });
+    VNP.out(el, { mse: sse / n, rmse: Math.sqrt(sse / n), mae: ae / n, sse: sse, sst: sst }, 3);
+    VNP.out(el, { r2: sst > 1e-12 ? f(1 - sse / sst, 3) : 'undefined (SST = 0)' });
+  });
+});
+</script>
+<script>
+VNP.onReady(function () {
+  /* ---------- w-ols ---------- */
+  const root = document.getElementById('w-ols'); if (!root) return;
+  const X = [1, 2, 3, 4, 5], Y = [2, 4, 5, 4, 5], SSEMIN = 2.4, SST = 6;
+  const plot = VNP.plot(root.querySelector('.plot-host'), { w: 640, h: 320, x: [0, 7], y: [0, 8], xlabel: 'x', ylabel: 'y', xticks: 7, yticks: 8 });
+  VNP.widget('#w-ols', function (v, el, action) {
+    if (action === 'snap') {
+      el.querySelector('[name=b0]').value = 2.2; el.querySelector('[name=b1]').value = 0.6;
+      v.b0 = 2.2; v.b1 = 0.6;
+      el.querySelectorAll('output[data-for=b0]').forEach(o => o.textContent = '2.2');
+      el.querySelectorAll('output[data-for=b1]').forEach(o => o.textContent = '0.6');
+    }
+    plot.clear();
+    plot.line([[0, v.b0], [7, v.b0 + 7 * v.b1]], { color: 'var(--c1)', width: 2.5 });
+    const pxx = Math.abs(plot.X(1) - plot.X(0)), pyy = Math.abs(plot.Y(1) - plot.Y(0));
+    let sse = 0;
+    X.forEach((x, i) => {
+      const yh = v.b0 + v.b1 * x, e = Y[i] - yh; sse += e * e;
+      if (v.sq) { const side = Math.abs(e) * pyy / pxx; plot.rect(x, Math.min(yh, Y[i]), x + side, Math.max(yh, Y[i]), { color: 'var(--bad)', opacity: 0.18, stroke: 'var(--bad)' }); }
+      plot.seg(x, yh, x, Y[i], { color: 'var(--bad)', width: 2 });
+    });
+    plot.hline(4, { color: 'var(--ink-3)', dash: '3 4' });
+    plot.dots(X.map((x, i) => [x, Y[i]]), { r: 5, color: 'var(--ink)' });
+    VNP.out(el, { sse: sse, mse: sse / 5, r2: 1 - sse / SST, gap: sse - SSEMIN }, 3);
+  });
+});
+</script>
+<script>
+VNP.onReady(function () {
+  /* ---------- w-gd ---------- */
+  const root = document.getElementById('w-gd'); if (!root) return;
+  const X = [1, 2, 3, 4, 5], Y = [2, 4, 5, 4, 5];
+  const hosts = root.querySelectorAll('.plot-host');
+  const fit = VNP.plot(hosts[0], { w: 640, h: 250, x: [0, 7], y: [0, 8], xlabel: 'x', ylabel: 'y', xticks: 7, yticks: 4 });
+  const loss = VNP.plot(hosts[1], { w: 640, h: 220, x: [0, 20], y: [-1, 3.5], xlabel: 'iteration t', ylabel: 'log10 MSE', xticks: 5, yticks: [-1, 0, 1, 2, 3] });
+  let st = null;
+  const mseOf = b => { let s = 0; X.forEach((x, i) => { const e = Y[i] - b[0] - b[1] * x; s += e * e; }); return s / 5; };
+  function reset() { st = { b: [0, 0], hist: [mseOf([0, 0])], path: [[0, 0]] }; }
+  function step(eta) {
+    if (!isFinite(st.b[0]) || Math.abs(st.b[0]) > 1e9) return;
+    let g0 = 0, g1 = 0;
+    X.forEach((x, i) => { const r = Y[i] - st.b[0] - st.b[1] * x; g0 += -2 / 5 * r; g1 += -2 / 5 * x * r; });
+    st.b = [st.b[0] - eta * g0, st.b[1] - eta * g1];
+    st.hist.push(mseOf(st.b)); st.path.push(st.b.slice());
+  }
+  VNP.widget('#w-gd', function (v, el, action) {
+    if (!st || action === 'init' || action === 'reset' || action === null) reset();
+    if (action === 'step') step(v.eta);
+    if (action === 'run') for (let i = 0; i < 20; i++) step(v.eta);
+    const t = st.hist.length - 1, m = st.hist[t], b = st.b;
+    fit.clear();
+    fit.dots(X.map((x, i) => [x, Y[i]]), { r: 5, color: 'var(--ink)' });
+    fit.line([[0, 2.2], [7, 2.2 + 4.2]], { color: 'var(--good)', dash: '5 4', width: 1.5 });
+    if (isFinite(b[0]) && Math.abs(b[0]) < 40 && Math.abs(b[1]) < 40) fit.line([[0, b[0]], [7, b[0] + 7 * b[1]]], { color: 'var(--bad)', width: 2.5 });
+    fit.text(0.1, 7.4, 'green dashed: the least-squares line; red: current line', { anchor: 'start', size: 11, color: 'var(--ink-2)' });
+    const T = Math.max(20, t);
+    loss.domain({ x: [0, T], y: [-1, 3.5] });
+    loss.clear();
+    loss.hline(Math.log10(0.48), { color: 'var(--good)', label: 'minimum 0.48' });
+    loss.line(st.hist.map((h, i) => [i, L4.clamp(Math.log10(Math.max(h, 1e-12)), -1, 3.5)]), { color: 'var(--c1)', width: 2 });
+    loss.dots(st.hist.map((h, i) => [i, L4.clamp(Math.log10(Math.max(h, 1e-12)), -1, 3.5)]), { r: 2.5, color: 'var(--c1)' });
+    let status = 'start';
+    if (t > 0) status = (!isFinite(m) || m > st.hist[0]) ? 'diverging' : (m < 0.5 ? 'near the minimum' : 'converging');
+    const big = x => (!isFinite(x) || Math.abs(x) > 1e6) ? 'huge' : x;
+    VNP.out(el, { t: t, status: status });
+    VNP.out(el, { b0: big(b[0]), b1: big(b[1]), mse: (!isFinite(m) || m > 1e6) ? 'huge' : m }, 4);
+  });
+});
+</script>
+<script>
+VNP.onReady(function () {
+  /* ---------- w-poly ---------- */
+  const root = document.getElementById('w-poly'); if (!root) return;
+  const S = VNP.stats, TRUE = x => Math.sin(2 * Math.PI * x), SIG = 0.25, DMAX = 9;
+  const xs = S.linspace(0, 1, 10);
+  const trng = S.rng(2024), tx = [], ty = [];
+  for (let i = 0; i < 1000; i++) { const x = trng(); tx.push(x); ty.push(TRUE(x) + SIG * S.randn(trng)); }
+  const hosts = root.querySelectorAll('.plot-host');
+  const fit = VNP.plot(hosts[0], { w: 640, h: 280, x: [0, 1], y: [-2, 2], xlabel: 'x', ylabel: 'y', xticks: 5, yticks: 4 });
+  const cur = VNP.plot(hosts[1], { w: 640, h: 200, x: [0, 9], y: [0, 1], xlabel: 'polynomial degree', ylabel: 'RMSE', xticks: 10, yticks: 5 });
+  let seed = 3, sample = null;
+  function draw() {
+    const r = S.rng(seed), y = xs.map(x => TRUE(x) + SIG * S.randn(r));
+    const coefs = [], trn = [], tst = [];
+    for (let d = 0; d <= DMAX; d++) {
+      const c = L4.polyFit(xs, y, d); coefs.push(c);
+      trn.push(L4.rmse(y, xs.map(x => L4.polyEval(c, x))));
+      tst.push(L4.rmse(ty, tx.map(x => L4.polyEval(c, x))));
+    }
+    let best = 0; tst.forEach((t, i) => { if (t < tst[best]) best = i; });
+    sample = { y, coefs, trn, tst, best };
+  }
+  draw();
+  VNP.widget('#w-poly', function (v, el, action) {
+    if (action === 'resample') { seed += 1; draw(); }
+    const d = Math.round(v.d), c = sample.coefs[d];
+    fit.clear();
+    if (v.truth) fit.fn(TRUE, { from: 0, to: 1, n: 120, color: 'var(--good)', dash: '5 4' });
+    fit.line(S.linspace(0, 1, 160).map(x => [x, L4.clamp(L4.polyEval(c, x), -2.4, 2.4)]), { color: 'var(--bad)', width: 2.5 });
+    fit.dots(xs.map((x, i) => [x, sample.y[i]]), { r: 4.5, color: 'var(--ink)' });
+    const mx = Math.min(2.5, Math.max.apply(null, sample.trn.concat(sample.tst).map(z => isFinite(z) ? z : 0)) * 1.1);
+    cur.domain({ x: [0, 9], y: [0, Math.max(0.6, mx)] });
+    cur.clear();
+    cur.line(sample.trn.map((t, i) => [i, t]), { color: 'var(--c1)', width: 2 });
+    cur.line(sample.tst.map((t, i) => [i, Math.min(t, mx)]), { color: 'var(--c2)', width: 2 });
+    cur.dots(sample.trn.map((t, i) => [i, t]), { r: 3, color: 'var(--c1)' });
+    cur.dots(sample.tst.map((t, i) => [i, Math.min(t, mx)]), { r: 3, color: 'var(--c2)' });
+    cur.vline(d, { color: 'var(--bad)' });
+    cur.hline(SIG, { color: 'var(--ink-3)', label: 'noise level 0.25' });
+    cur.text(0.2, 0.05, 'blue: training   orange: test', { anchor: 'start', size: 11, color: 'var(--ink-2)' });
+    VNP.out(el, { np: d + 1, best: sample.best });
+    VNP.out(el, { tr: sample.trn[d], te: sample.tst[d] }, 3);
+  });
+});
+</script>
+<script>
+VNP.onReady(function () {
+  /* ---------- w-bv ---------- */
+  const root = document.getElementById('w-bv'); if (!root) return;
+  const S = VNP.stats, TRUE = x => Math.sin(2 * Math.PI * x), SIG = 0.25, NSETS = 300, DMAX = 9;
+  const xs = S.linspace(0, 1, 10), grid = S.linspace(0, 1, 101);
+  const hosts = root.querySelectorAll('.plot-host');
+  const fits = VNP.plot(hosts[0], { w: 640, h: 270, x: [0, 1], y: [-2, 2], xlabel: 'x', ylabel: 'y', xticks: 5, yticks: 4 });
+  const dec = VNP.plot(hosts[1], { w: 640, h: 200, x: [0, 9], y: [0, 0.6], xlabel: 'polynomial degree', ylabel: 'error', xticks: 10, yticks: 6 });
+  let seed = 1, R = null;
+  function simulate() {
+    const rng = S.rng(seed * 7919);
+    const preds = []; for (let d = 0; d <= DMAX; d++) preds.push([]);
+    for (let s = 0; s < NSETS; s++) {
+      const y = xs.map(x => TRUE(x) + SIG * S.randn(rng));
+      for (let d = 0; d <= DMAX; d++) { const c = L4.polyFit(xs, y, d); preds[d].push(grid.map(g => L4.polyEval(c, g))); }
+    }
+    R = { preds: preds, bias2: [], variance: [], mean: [] };
+    for (let d = 0; d <= DMAX; d++) {
+      const mean = grid.map((g, j) => S.mean(preds[d].map(p => p[j])));
+      R.mean.push(mean);
+      R.bias2.push(S.mean(mean.map((m, j) => Math.pow(m - TRUE(grid[j]), 2))));
+      R.variance.push(S.mean(grid.map((g, j) => S.variance(preds[d].map(p => p[j]), 0))));
+    }
+  }
+  simulate();
+  VNP.widget('#w-bv', function (v, el, action) {
+    if (action === 'resample') { seed += 1; simulate(); }
+    const d = Math.round(v.d);
+    fits.clear();
+    fits.fn(TRUE, { from: 0, to: 1, n: 120, color: 'var(--good)', dash: '5 4', width: 2 });
+    for (let s = 0; s < 20; s++) fits.line(grid.map((g, j) => [g, L4.clamp(R.preds[d][s][j], -2.4, 2.4)]), { color: 'var(--c2)', width: 1, opacity: 0.45 });
+    fits.line(grid.map((g, j) => [g, L4.clamp(R.mean[d][j], -2.4, 2.4)]), { color: 'var(--ink)', width: 3 });
+    const tot = R.bias2.map((b, i) => b + R.variance[i] + SIG * SIG);
+    dec.clear();
+    dec.line(R.bias2.map((b, i) => [i, Math.min(b, 0.6)]), { color: 'var(--c2)', width: 2 });
+    dec.line(R.variance.map((b, i) => [i, Math.min(b, 0.6)]), { color: 'var(--bad)', width: 2 });
+    dec.line(tot.map((b, i) => [i, Math.min(b, 0.6)]), { color: 'var(--c1)', width: 2.5 });
+    dec.vline(d, { color: 'var(--ink-3)' });
+    dec.text(0.1, 0.57, 'orange: bias²   red: variance   blue: bias² + variance + σ²', { anchor: 'start', size: 11, color: 'var(--ink-2)' });
+    VNP.out(el, { bias2: R.bias2[d], variance: R.variance[d], noise: SIG * SIG, total: tot[d] }, 4);
+  });
+});
+</script>
+<script>
+VNP.onReady(function () {
+  /* ---------- w-reg ---------- */
+  const root = document.getElementById('w-reg'); if (!root) return;
+  const PRE = {
+    adv: { names: ['TV', 'radio', 'newspaper'], b: [3.92, 2.79, -0.02] },
+    four: { names: ['x1', 'x2', 'x3', 'x4'], b: [3, -2, 0.8, 0.2] }
+  };
+  const cols = ['var(--c1)', 'var(--c2)', 'var(--c3)', 'var(--c4)'];
+  const ridge = (b, l) => b / (1 + l);
+  const lasso = (b, l) => Math.sign(b) * Math.max(Math.abs(b) - l, 0);
+  const hosts = root.querySelectorAll('.plot-host');
+  const pr = VNP.plot(hosts[0], { w: 640, h: 220, x: [0, 4], y: [-1, 5], xlabel: 'penalty λ', ylabel: 'ridge slope', xticks: 8, yticks: 6 });
+  const pl = VNP.plot(hosts[1], { w: 640, h: 220, x: [0, 4], y: [-1, 5], xlabel: 'penalty λ', ylabel: 'lasso slope', xticks: 8, yticks: 6 });
+  const tb = root.querySelector('[data-role=tbl] tbody');
+  VNP.widget('#w-reg', function (v, el) {
+    const P = PRE[v.preset] || PRE.adv, lam = v.lam;
+    const hi = Math.max.apply(null, P.b.map(Math.abs)), lo = Math.min.apply(null, P.b), up = Math.max.apply(null, P.b);
+    const dom = { x: [0, 4], y: [Math.min(-0.5, lo * 1.15), Math.max(1, up * 1.15)] };
+    const lams = VNP.stats.linspace(0, 4, 161);
+    [[pr, ridge], [pl, lasso]].forEach(function (pair) {
+      const pl_ = pair[0], fn = pair[1];
+      pl_.domain(dom); pl_.clear(); pl_.hline(0, { color: 'var(--ink-3)' });
+      P.b.forEach(function (b, j) {
+        pl_.line(lams.map(l => [l, fn(b, l)]), { color: cols[j], width: 2 });
+        pl_.dots([[lam, fn(b, lam)]], { r: 4.5, color: cols[j] });
+        pl_.text(4, fn(b, 4), P.names[j], { anchor: 'end', dy: -5, size: 11, color: cols[j] });
+      });
+      pl_.vline(lam, { color: 'var(--ink-3)' });
+    });
+    tb.innerHTML = '';
+    let zr = 0, zl = 0;
+    P.b.forEach(function (b, j) {
+      const r = ridge(b, lam), l = lasso(b, lam);
+      if (Math.abs(r) < 1e-12) zr++; if (Math.abs(l) < 1e-12) zl++;
+      tb.append(VNP.h('tr', null, VNP.h('th', { text: P.names[j] }), VNP.h('td', { text: VNP.fmt(b, 2) }), VNP.h('td', { text: VNP.fmt(r, 3) }), VNP.h('td', { text: l === 0 ? '0 (exactly)' : VNP.fmt(l, 3), class: l === 0 ? 'good' : '' })));
+    });
+    VNP.out(el, { zr: zr, zl: zl });
+  });
+});
+</script>
+<script>
+VNP.onReady(function () {
+  /* ---------- w-cv ---------- */
+  const root = document.getElementById('w-cv'); if (!root) return;
+  const S = VNP.stats, TRUE = x => Math.sin(2 * Math.PI * x), N = 30, D = 9;
+  const rng = S.rng(5), X = [], Y = [];
+  for (let i = 0; i < N; i++) { const x = rng(); X.push(x); Y.push(TRUE(x) + 0.25 * S.randn(rng)); }
+  const perm = S.shuffle(S.range(0, N), S.rng(17));
+  const LL = S.range(-6, 1.001, 0.25);
+  const feat = x => L4.cheb(x, D).slice(1);
+  function solve(A, b) {
+    const n = b.length, M = A.map((r, i) => r.concat([b[i]]));
+    for (let c = 0; c < n; c++) {
+      let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+      const t = M[c]; M[c] = M[p]; M[p] = t;
+      if (Math.abs(M[c][c]) < 1e-14) continue;
+      for (let r = c + 1; r < n; r++) { const f = M[r][c] / M[c][c]; for (let k = c; k <= n; k++) M[r][k] -= f * M[c][k]; }
+    }
+    const x = new Array(n).fill(0);
+    for (let i = n - 1; i >= 0; i--) { let s = M[i][n]; for (let k = i + 1; k < n; k++) s -= M[i][k] * x[k]; x[i] = Math.abs(M[i][i]) < 1e-14 ? 0 : s / M[i][i]; }
+    return x;
+  }
+  /* ridge with the lecture scaling: minimise 1/2n * SSE + lambda/2 * sum beta^2; standardise with the training rows only */
+  function fitRidge(idx, lam) {
+    const F = idx.map(i => feat(X[i])), n = idx.length, p = D;
+    const mu = [], sd = [];
+    for (let j = 0; j < p; j++) { const col = F.map(r => r[j]); mu.push(S.mean(col)); sd.push(Math.max(1e-9, S.sd(col, 0))); }
+    const Z = F.map(r => r.map((v, j) => (v - mu[j]) / sd[j]));
+    const ym = S.mean(idx.map(i => Y[i])), yc = idx.map(i => Y[i] - ym);
+    const A = Array.from({ length: p }, (_, a) => Array.from({ length: p }, (_, b) => { let s = 0; for (let i = 0; i < n; i++) s += Z[i][a] * Z[i][b]; return s / n + (a === b ? lam : 0); }));
+    const b = Array.from({ length: p }, (_, a) => { let s = 0; for (let i = 0; i < n; i++) s += Z[i][a] * yc[i]; return s / n; });
+    const beta = solve(A, b);
+    return x => { const f = feat(x); let s = ym; for (let j = 0; j < p; j++) s += beta[j] * (f[j] - mu[j]) / sd[j]; return s; };
+  }
+  const cache = {};
+  function cvFor(k) {
+    if (cache[k]) return cache[k];
+    const folds = Array.from({ length: k }, () => []);
+    perm.forEach((i, r) => folds[r % k].push(i));
+    const per = LL.map(ll => folds.map((val, f) => {
+      const tr = []; folds.forEach((g, h) => { if (h !== f) g.forEach(i => tr.push(i)); });
+      const m = fitRidge(tr, Math.pow(10, ll));
+      return S.mean(val.map(i => Math.pow(Y[i] - m(X[i]), 2)));
+    }));
+    const cv = per.map(a => S.mean(a));
+    let best = 0; cv.forEach((c, i) => { if (c < cv[best]) best = i; });
+    const se = S.sd(per[best]) / Math.sqrt(k);
+    let one = best; LL.forEach((l, i) => { if (cv[i] <= cv[best] + se && i > one) one = i; });
+    return (cache[k] = { folds, per, cv, best, one, se });
+  }
+  const hosts = root.querySelectorAll('.plot-host');
+  const pf = VNP.plot(hosts[0], { w: 640, h: 250, x: [0, 1], y: [-2, 2], xlabel: 'x', ylabel: 'y', xticks: 5, yticks: 4 });
+  const pc = VNP.plot(hosts[1], { w: 640, h: 220, x: [-6, 1], y: [0, 1], xlabel: 'log10 λ', ylabel: 'CV MSE', xticks: 8, yticks: 5 });
+  let curFold = 0, lastK = 0;
+  VNP.widget('#w-cv', function (v, el, action) {
+    const k = Math.round(+v.k), C = cvFor(k);
+    if (k !== lastK) { curFold = 0; lastK = k; }
+    if (action === 'next') curFold = (curFold + 1) % k;
+    const val = C.folds[curFold], inVal = {}; val.forEach(i => inVal[i] = 1);
+    const tr = []; X.forEach((_, i) => { if (!inVal[i]) tr.push(i); });
+    const lam = Math.pow(10, v.ll), m = fitRidge(tr, lam);
+    pf.clear();
+    pf.fn(TRUE, { from: 0, to: 1, n: 100, color: 'var(--good)', dash: '5 4' });
+    pf.line(S.linspace(0, 1, 160).map(x => [x, L4.clamp(m(x), -2.4, 2.4)]), { color: 'var(--c1)', width: 2.5 });
+    pf.dots(tr.map(i => [X[i], Y[i]]), { r: 4, color: 'var(--c1)' });
+    pf.dots(val.map(i => [X[i], Y[i]]), { r: 5.5, color: 'var(--c2)', stroke: 'var(--ink)' });
+    const fm = S.mean(val.map(i => Math.pow(Y[i] - m(X[i]), 2)));
+    const j = Math.max(0, Math.min(LL.length - 1, Math.round((v.ll + 6) / 0.25)));
+    const cap = Math.max(0.3, 4 * C.cv[C.best]);
+    pc.domain({ x: [-6, 1], y: [0, cap] });
+    pc.clear();
+    pc.line(LL.map((l, i) => [l, Math.min(C.cv[i], cap)]), { color: 'var(--c1)', width: 2.5 });
+    pc.dots([[LL[C.best], C.cv[C.best]]], { r: 6, color: 'var(--good)' });
+    pc.vline(LL[C.one], { color: 'var(--good)', dash: '4 4' });
+    pc.vline(v.ll, { color: 'var(--bad)' });
+    pc.dots([[v.ll, Math.min(C.cv[j], cap)]], { r: 4.5, color: 'var(--bad)' });
+    pc.text(-5.9, cap * 0.93, 'green dot = lowest CV error; dashed green = 1-SE choice; red = your λ', { anchor: 'start', size: 11, color: 'var(--ink-2)' });
+    VNP.out(el, { fold: (curFold + 1) + ' of ' + k, best: LL[C.best], se1: LL[C.one] }, 2);
+    VNP.out(el, { fmse: fm, cvm: C.cv[j] }, 3);
+  });
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,960 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lab 2 · Taxi rides — I2DS exam prep</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-page="lab2">
+<main class="page">
+
+<header class="page-head">
+  <p class="eyebrow">Laboratory exercise 2</p>
+  <h1>Taxi rides: preparing a table for a model</h1>
+  <p class="lede">A taxi company's export has hidden gaps, impossible distances, labels and columns on wildly different scales. You read the gaps, fill them for a reason, judge every unusual value, encode and scale, and join all of it into one preparation that learns from the training rides only. No model is fitted: the whole lab is about getting the table right and defending each decision.</p>
+</header>
+
+<div class="callout key">
+  <strong class="callout-title">What you must be able to do</strong>
+  <ul>
+    <li>Turn the file's own marker for "no value" into real missing values and count and locate the gaps.</li>
+    <li>Say for each gappy column whether it is MCAR, MAR or "the value does not exist", and show the comparison that decides it.</li>
+    <li>Split by time <em>before</em> any statistic is learned, and fit every fill, encoder and scaler on the training rides only.</li>
+    <li>Choose a fill (single value, nearest neighbours, iterative, time interpolation) and measure it by hiding known values.</li>
+    <li>Flag outliers with the IQR rule, the z-score, Isolation Forest and LOF, then decide <em>error or genuine</em> from other columns.</li>
+    <li>Pick an encoder (ordinal, one-hot, frequency) and a scaler or power transform that suits each column.</li>
+    <li>Build one <code>Pipeline</code>/<code>ColumnTransformer</code>, show what leaks when it is fitted on all rides, and write the decision table.</li>
+  </ul>
+</div>
+
+<section id="s1">
+  <h2>The scenario, the data and what the lab tests</h2>
+  <p>City Cabs is a taxi company in Skopje. Rides arrive through an app, by phone, or from passengers who hail a car in the street. <code>rides.csv</code> has one row per ride (400 rides, 2 November 2025 to 30 October 2026) and <code>daily-rides.csv</code> counts the rides per day (151 rows). Everything is synthetic. A later model will predict the passenger's <code>rating</code>, so every step has to be safe for that model: nothing may be learned from rides the model has not seen.</p>
+
+  <h3>The columns of <code>rides.csv</code></h3>
+  <table class="tbl compact">
+    <thead><tr><th>Column</th><th>Meaning</th><th>Kind</th><th>Gaps in the file</th></tr></thead>
+    <tbody>
+      <tr><th><code>ride_id</code></th><td>identifier of the ride (84001 to 84400)</td><td>identifier, not a feature</td><td>0</td></tr>
+      <tr><th><code>ride_date</code></th><td>day of the ride</td><td>date (used for the split)</td><td>0</td></tr>
+      <tr><th><code>pickup_area</code></th><td>neighbourhood or settlement where the ride started (26 areas)</td><td>nominal, many rare levels</td><td>0</td></tr>
+      <tr><th><code>booking_channel</code></th><td>app, phone, street hail</td><td>nominal</td><td>0</td></tr>
+      <tr><th><code>ride_type</code></th><td>city (384) or intercity (16)</td><td>nominal, two levels</td><td>0</td></tr>
+      <tr><th><code>distance_km</code></th><td>distance as the meter recorded it</td><td>continuous</td><td>0 (but 4 impossible values)</td></tr>
+      <tr><th><code>traffic</code></th><td>light, moderate, heavy, standstill</td><td>ordinal</td><td>0</td></tr>
+      <tr><th><code>payment</code></th><td>cash, card, corporate account</td><td>nominal</td><td>20</td></tr>
+      <tr><th><code>vehicle</code></th><td>sedan, minivan, electric</td><td>nominal</td><td>0</td></tr>
+      <tr><th><code>fuel_surcharge</code></th><td>surcharge for fuel, denars</td><td>continuous (20 to 40)</td><td>51</td></tr>
+      <tr><th><code>duration_min</code></th><td>length of the ride in minutes</td><td>continuous</td><td>0</td></tr>
+      <tr><th><code>fare</code></th><td>fare in denars</td><td>continuous</td><td>67</td></tr>
+      <tr><th><code>wait_min</code></th><td>minutes the passenger waited for the car</td><td>discrete count, right-skewed</td><td>26</td></tr>
+      <tr><th><code>tip</code></th><td>tip in denars (many zeros)</td><td>discrete, right-skewed</td><td>0</td></tr>
+      <tr><th><code>driver_trips</code></th><td>rides the driver had completed before</td><td>discrete, right-skewed</td><td>0</td></tr>
+      <tr><th><code>rating</code></th><td>passenger rating 1 to 5 (actually 3, 4, 5 only)</td><td>ordinal; <strong>the response</strong></td><td>8</td></tr>
+    </tbody>
+  </table>
+  <p>The file writes a missing value as the text <code>n.a.</code>. It sits in four numeric columns (so they would be read as text) and in <code>payment</code> (where it would look like a fourth way to pay). <code>daily-rides.csv</code> has two columns, <code>date</code> and <code>rides</code>; a day with no row was simply not recorded.</p>
+
+  <div class="callout def"><strong class="callout-title">The idea of the whole lab</strong><p>Every gap is <em>filled for a reason</em>, every unusual value is <em>understood</em>, every label becomes numbers, every column gets a <em>comparable scale</em>, and every number used for that is <em>learned from the training rides alone</em>. The result is one object, <code>preparation</code>, that is fitted once and then only applied.</p></div>
+
+  <h3>Setup: the cells that are written for you</h3>
+  <p>The notebook starts with imports (pandas, NumPy, SciPy, seaborn, and from scikit-learn the imputers, encoders, scalers, <code>IsolationForest</code>, <code>LocalOutlierFactor</code>, <code>Pipeline</code>, <code>ColumnTransformer</code>), a fixed <code>SEED = 2026</code>, a plotting style, and a small custom transformer you will use in 4.1:</p>
+  <pre class="code" data-title="Setup cell: FrequencyEncoder (given)"><code>class FrequencyEncoder(TransformerMixin, BaseEstimator):
+    """Replaces each category with its share of the rows passed to fit, and an unseen category with 0."""
+
+    def fit(self, X, y=None):
+        self.shares_ = {column: X[column].value_counts(normalize=True) for column in X.columns}
+        return self
+
+    def transform(self, X):
+        return np.column_stack([X[column].map(share).fillna(0).to_numpy(dtype=float)
+                                for column, share in self.shares_.items()])
+
+    def get_feature_names_out(self, input_features=None):
+        return np.array([f"{column}_frequency" for column in self.shares_])</code></pre>
+  <p>Read it carefully: <code>fit</code> stores the shares (<em>learning</em>), <code>transform</code> looks them up (<em>applying</em>), and an area absent from <code>fit</code> maps to <code>NaN</code> and then <code>fillna(0)</code>. This is the fit/transform contract that Task 5 is about. Then the two files are read: <code>rides = pd.read_csv(DATA / "rides.csv")</code> and <code>daily_rides = pd.read_csv(DATA / "daily-rides.csv")</code>.</p>
+
+  <h3>What the lab tests: skills map</h3>
+  <p>The methods themselves are taught in <a href="../auditory/a3.html">Auditory exercise 3, Data preparation</a>; this lab applies them to one dataset and asks you to <em>decide</em>, not only to compute.</p>
+  <table class="tbl compact">
+    <thead><tr><th>Task</th><th>Skill</th><th>Where taught on this site</th></tr></thead>
+    <tbody>
+      <tr><th>1.1 Reading the gaps</th><td>disguised missing values, <code>na_values</code>, counts per column, a map of the gaps</td><td><a href="../auditory/a3.html#s1">Auditory 3</a>, the table and its disguised gaps</td></tr>
+      <tr><th>1.2 Why values are missing</th><td>MCAR / MAR / MNAR, structural gaps, chi-squared and Mann-Whitney comparisons, multiple-testing correction</td><td><a href="../auditory/a3.html#s2">Auditory 3</a>, mechanisms of missingness; tests in <a href="lab1.html">Lab 1</a> and <a href="../auditory/a2.html">Auditory 2</a></td></tr>
+      <tr><th>1.3 What deleting costs</th><td>listwise deletion, shift of the mix, never filling the target</td><td><a href="../auditory/a3.html#s3">Auditory 3</a>, deletion or imputation</td></tr>
+      <tr><th>2.1 Test rides</th><td>split by time, "the split comes first"</td><td><a href="../auditory/a3.html#s3">Auditory 3</a>; splits and baselines in <a href="../auditory/a4.html">Auditory 4</a></td></tr>
+      <tr><th>2.2 to 2.3 Filling</th><td><code>SimpleImputer</code>, <code>MissingIndicator</code>, <code>KNNImputer</code>, <code>IterativeImputer</code>, judging a fill by hiding known values</td><td><a href="../auditory/a3.html#s4">Auditory 3</a>, imputation</td></tr>
+      <tr><th>2.4 Gaps in time</th><td><code>asfreq</code>, <code>interpolate(limit, limit_area)</code></td><td><a href="../auditory/a3.html#s5">Auditory 3</a>, interpolation</td></tr>
+      <tr><th>3.1 to 3.4 Outliers</th><td>IQR rule, z-score, masking, error or genuine, <code>IsolationForest</code>, <code>LocalOutlierFactor</code>, capping</td><td><a href="../auditory/a3.html#s6">Auditory 3</a>, outliers</td></tr>
+      <tr><th>4.1 to 4.2 Encoding and scaling</th><td><code>OrdinalEncoder</code>, <code>OneHotEncoder</code>, frequency encoding, <code>RobustScaler</code>, <code>PowerTransformer</code> (Box-Cox, Yeo-Johnson)</td><td><a href="../auditory/a3.html#s7">Auditory 3</a>, encoding and scaling</td></tr>
+      <tr><th>5.1 to 5.3 Pipeline, leakage</th><td><code>Pipeline</code>, <code>ColumnTransformer</code>, <code>clone</code>, fit on train only, the decision table</td><td><a href="../auditory/a3.html#s9">Auditory 3</a>, one pipeline and leakage; pipelines again in <a href="../auditory/a5a.html">Auditory 5</a></td></tr>
+    </tbody>
+  </table>
+
+  <div class="callout exam"><strong class="callout-title">How the exam asks it</strong><p>The laboratory test asks for <em>values and decisions that your notebook computes</em>: "how many rides remain", "which value fills the payment", "how many test rides lie beyond the training 99th percentile", plus a sentence on why. Keep every result visible, run top to bottom, and write the decision in words next to the number. A number without its reason scores only half.</p></div>
+
+  <details class="reveal"><summary>Self-check: why is <code>ride_id</code> not passed to the model?</summary>
+    <p>An identifier says nothing about a ride; it only numbers it. Worse, ids grow with time, so a model could use it to memorise "late ride, higher rating". The date is also left out: it served to split the rides.</p>
+  </details>
+
+  <div class="quiz" data-section="s1"></div>
+</section>
+
+<section id="s2">
+  <h2>Task 1: the gaps</h2>
+  <p>The first task is detective work. You find the gaps, explain every one of them, and then see what the easy fix (deleting rows) would cost. The order matters: you cannot choose a treatment before you know the <em>mechanism</em>.</p>
+
+  <h3>1.1 Reading the gaps</h3>
+  <p><strong>Task.</strong> The file writes a missing value with a marker of its own. Read the rides into a table named <code>df</code> in which every such value is missing. Count the missing values in each column and show where they fall.</p>
+  <div class="callout tip"><strong class="callout-title">How to think about it</strong>
+    <p>You do not know the marker in advance, so <em>find it</em>: read everything as text (<code>dtype=str, keep_default_na=False</code>) and, for every column that should be numeric, list the entries that do not parse with <code>pd.to_numeric(..., errors="coerce")</code>. What is left over is the marker. Then check the <em>categorical</em> columns too: a marker also hides there (here as a fake fourth payment method). Only then read again with <code>na_values=</code>. The trap: if you skip this, <code>fare</code>, <code>wait_min</code>, <code>fuel_surcharge</code> and <code>rating</code> become text columns, <code>df.isna()</code> finds nothing, and <code>n.a.</code> becomes a "category" that gets one-hot encoded.</p></div>
+  <details class="reveal task"><summary>1.1 solution: find the marker, read with <code>na_values</code>, count the gaps</summary>
+<pre class="code"><code>raw = pd.read_csv(DATA / "rides.csv", dtype=str, keep_default_na=False)
+should_be_numeric = ["distance_km", "duration_min", "fare", "wait_min", "fuel_surcharge", "tip", "driver_trips", "rating"]
+not_numbers = {column: raw.loc[pd.to_numeric(raw[column], errors="coerce").isna(), column].unique().tolist()
+               for column in should_be_numeric}
+not_numbers, raw["payment"].value_counts()</code></pre>
+<pre class="output">({'distance_km': [], 'duration_min': [], 'fare': ['n.a.'], 'wait_min': ['n.a.'],
+  'fuel_surcharge': ['n.a.'], 'tip': [], 'driver_trips': [], 'rating': ['n.a.']},
+ payment
+ cash                 181
+ card                 159
+ corporate account     40
+ n.a.                  20)</pre>
+<pre class="code"><code>df = pd.read_csv(DATA / "rides.csv", na_values="n.a.")
+missing = df.isna().sum()
+missing[missing &gt; 0], missing.sum()</code></pre>
+<pre class="output">payment           20
+fare              67
+wait_min          26
+fuel_surcharge    51
+rating             8
+dtype: int64
+172</pre>
+<p>The "where" is a picture: one dark mark per gap, ride by ride.</p>
+<pre class="code"><code>gaps = missing.index[missing &gt; 0]
+fig, ax = plt.subplots(figsize=(10, 3.2))
+ax.imshow(df[gaps].isna().T, aspect="auto", interpolation="none", cmap="Greys")
+ax.set(yticks=range(len(gaps)), yticklabels=gaps, xlabel="Ride (row of the table)")</code></pre>
+<p><strong>Answer.</strong> The only text among the numbers is <code>n.a.</code>; it also appears as a fifth "category" of <code>payment</code>. With <code>na_values="n.a."</code> five columns have gaps: <code>payment</code> 20, <code>fare</code> 67, <code>wait_min</code> 26, <code>fuel_surcharge</code> 51, <code>rating</code> 8, in total 172 missing values. The marks are spread over the whole period, so no single bad export day explains them, and different columns rarely miss on the same ride.</p>
+  </details>
+  <div class="callout warn"><strong class="callout-title">Common mistake</strong><p>Using <code>df.isna()</code> on the raw read, getting zeros, and concluding the data are complete; or replacing <code>n.a.</code> only in the numeric columns and leaving a fake <code>payment</code> category behind. Count the gaps <em>after</em> reading with the right marker, and check that every numeric column has a numeric dtype.</p></div>
+
+  <div class="widget" id="w-missing">
+    <div class="widget-title">Missingness explorer: gaps per column and rows lost by listwise deletion</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label><input type="checkbox" name="payment" checked> payment</label>
+        <label><input type="checkbox" name="fare" checked> fare</label>
+        <label><input type="checkbox" name="wait_min" checked> wait_min</label>
+        <label><input type="checkbox" name="fuel_surcharge" checked> fuel_surcharge</label>
+        <label><input type="checkbox" name="rating" checked> rating</label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="kept"></b><span>rides kept of 400</span></div>
+        <div class="stat"><b data-out="lost"></b><span>% of rides lost</span></div>
+        <div class="stat"><b data-out="hailAll"></b><span>% street hails, all rides</span></div>
+        <div class="stat"><b data-out="hailKept"></b><span>% street hails, kept rides</span></div>
+      </div>
+      <p class="note">The bars show the share of rides with a gap in each column. A listwise deletion drops a ride if it has a gap in <em>any ticked</em> column. Tick only <code>fuel_surcharge</code>: 51 rides go and all of them are electric cars. Tick only <code>fare</code>: the street-hail share falls sharply, because 63 of the 67 gaps are street hails. Tick everything: 250 rides stay.</p>
+    </div>
+  </div>
+
+  <h3>1.2 Why values are missing</h3>
+  <p><strong>Task.</strong> For each column with gaps, find out whether its gaps depend on another column, whether a gap means that the value does not exist, or whether the gaps follow no pattern. Show the comparison that decides each case.</p>
+  <div class="callout tip"><strong class="callout-title">How to think about it</strong>
+    <p>Turn each gappy column into a yes/no variable "is missing" and compare it with <em>every other column</em>. Against a categorical column ask whether the <em>share of gaps differs between categories</em> (chi-squared test on a crosstab). Against a numeric column ask whether the rides with a gap have <em>different values</em> (Mann-Whitney, because the columns are skewed). That is 12 tests per column, so with a 5% level you need a p-value below about \(0.05/12 \approx 0.004\) (Bonferroni), otherwise about one test in twenty looks "significant" by chance. Then read the bars: a dependence that is a <em>rule</em> (100% against 0%) means the value does not exist; a dependence that is a <em>tendency</em> (37% against 2%) means MAR; no dependence means MCAR. The honest limit: the tests see only observed columns, so they can separate MCAR from MAR but never prove MNAR; that argument comes from what the data mean.</p></div>
+  <details class="reveal task"><summary>1.2 solution: p-value table, Bonferroni, and the decision for each column</summary>
+<pre class="code"><code>GAPS = ["payment", "fare", "wait_min", "fuel_surcharge", "rating"]
+CATEGORICAL = ["pickup_area", "ride_type", "booking_channel", "traffic", "payment", "vehicle"]
+NUMERIC = ["distance_km", "duration_min", "fare", "wait_min", "fuel_surcharge", "tip", "driver_trips"]
+
+def gap_test(gap, other):
+    """The p-value of the hypothesis that the gaps do not depend on `other`."""
+    if other.name in CATEGORICAL:
+        return stats.chi2_contingency(pd.crosstab(other, gap))[1]
+    return stats.mannwhitneyu(other[gap].dropna(), other[~gap].dropna()).pvalue
+
+p_values = pd.DataFrame({gap: {other: gap_test(df[gap].isna(), df[other])
+                               for other in CATEGORICAL + NUMERIC if other != gap} for gap in GAPS})
+BONFERRONI = 0.05 / (len(CATEGORICAL + NUMERIC) - 1)      # 0.05 / 12
+{gap: p_values[gap][p_values[gap] &lt; BONFERRONI].round(6).to_dict() for gap in GAPS}</code></pre>
+<pre class="output">{'payment': {}, 'fare': {'booking_channel': 0.0}, 'wait_min': {},
+ 'fuel_surcharge': {'vehicle': 0.0}, 'rating': {}}</pre>
+<p>The smallest uncorrected p-values were: <code>payment</code> 0.052 (vs <code>fuel_surcharge</code>), <code>wait_min</code> 0.016 (vs <code>duration_min</code>) and 0.057 (vs <code>distance_km</code>), <code>rating</code> 0.021 to 0.049 (vs <code>fuel_surcharge</code>, <code>ride_type</code>, <code>pickup_area</code>). The deciding comparison is the share of gaps within each category:</p>
+<pre class="code"><code>for gap, by in [("fare", "booking_channel"), ("fuel_surcharge", "vehicle"), ("payment", "booking_channel"), ("wait_min", "booking_channel")]:
+    print(gap, df[gap].isna().groupby(df[by]).mean().round(3).to_dict())
+df.groupby(df["wait_min"].isna())[["distance_km", "duration_min", "fare", "tip"]].median()</code></pre>
+<pre class="output">fare {'app': 0.018, 'phone': 0.018, 'street hail': 0.369}
+fuel_surcharge {'electric': 1.0, 'minivan': 0.0, 'sedan': 0.0}
+payment {'app': 0.045, 'phone': 0.044, 'street hail': 0.06}
+wait_min {'app': 0.1, 'phone': 0.061, 'street hail': 0.048}
+
+          distance_km  duration_min   fare   tip
+wait_min
+False            5.00          16.0  260.0  20.0
+True             4.45          13.5  245.0  30.0</pre>
+<table class="tbl compact">
+  <thead><tr><th>Column</th><th>Gaps</th><th>What decides it</th><th>Verdict</th></tr></thead>
+  <tbody>
+    <tr><th><code>fare</code></th><td>67</td><td>p &lt; 0.0001 against <code>booking_channel</code>; 36.9% of street hails lack it against 1.8% for app and phone (63 of the 67 gaps are street hails)</td><td class="hi">MAR (depends on an observed column)</td></tr>
+    <tr><th><code>fuel_surcharge</code></th><td>51</td><td>p &lt; 0.0001 against <code>vehicle</code>; <strong>every</strong> electric car (51 of 51) and no sedan or minivan</td><td class="hi">the value does not exist (structural): the true value is 0</td></tr>
+    <tr><th><code>payment</code></th><td>20</td><td>smallest p is 0.052, shares flat across channels (4.4% to 6.0%)</td><td>no pattern found: MCAR</td></tr>
+    <tr><th><code>wait_min</code></th><td>26</td><td>smallest p is 0.016, above 0.004; rides with a gap only slightly shorter (13.5 vs 16 min)</td><td>no pattern found: MCAR</td></tr>
+    <tr><th><code>rating</code></th><td>8</td><td>p between 0.02 and 0.05 only; 2 of 16 intercity rides lack it against 6 of 384 city rides, but that rests on two rides</td><td>no reliable pattern; it is the response, so 1.3 decides separately</td></tr>
+  </tbody>
+</table>
+<p><strong>Answer.</strong> Only two comparisons survive the correction and each settles a column. Fare gaps depend on the booking channel (MAR): a hailed ride's fare is often not entered. Fuel-surcharge gaps mean "no such value" for electric cars, which burn no fuel. Payment and waiting-time gaps follow no pattern and are treated as MCAR. These tests can distinguish MCAR from MAR only; a gap that depends on the missing value itself (MNAR) leaves no trace in the observed columns and can only be argued from meaning.</p>
+  </details>
+  <div class="callout warn"><strong class="callout-title">Common mistakes</strong><p>(1) Reading p = 0.016 out of twelve tests as proof of dependence: without a correction you expect a false alarm about every twentieth test. (2) Writing "MCAR" as if it were proven: you only <em>failed to find</em> a pattern. (3) Calling the fuel-surcharge gaps MAR "because they depend on vehicle". A dependence that is a rule and that means "does not apply" is a different case, and its fill is a constant, not a prediction. (4) Testing a column against itself: the p-value table has a <code>NaN</code> where gap column and comparison column coincide.</p></div>
+
+  <h3>1.3 What deleting would cost</h3>
+  <p><strong>Task.</strong> Find out how many rides would remain if every ride with a missing value were dropped, and how the mix of booking channels would change. Then decide what to do with the rides that state no rating, and apply the decision to <code>df</code>.</p>
+  <div class="callout tip"><strong class="callout-title">How to think about it</strong>
+    <p><code>df.dropna()</code> is <em>listwise deletion</em>: a ride survives only if every column is present. Each column removes different rides, so the losses add up. Then ask <em>who</em> disappears: if the gaps depend on a column (the fare gaps depend on the channel), deleting them changes the population, not only its size. The rating is special: it is the <em>target</em>. A ride without it teaches the model nothing and cannot be scored, and filling it means the model learns your guess. So the rule is: <strong>drop rows whose target is missing, fill gaps in features.</strong></p></div>
+  <details class="reveal task"><summary>1.3 solution: listwise deletion, the shift in the mix, dropping the unrated rides</summary>
+<pre class="code"><code>complete = df.dropna()
+channel_mix = pd.DataFrame({"all rides": df["booking_channel"].value_counts(normalize=True),
+                            "complete rides": complete["booking_channel"].value_counts(normalize=True)})
+len(df), len(complete), channel_mix.round(3)</code></pre>
+<pre class="output">(400, 250,
+                  all rides  complete rides
+ booking_channel
+ app                  0.278           0.320
+ phone                0.298           0.352
+ street hail          0.425           0.328)</pre>
+<pre class="code"><code>df = df.dropna(subset=["rating"]).reset_index(drop=True)
+len(df), df["rating"].value_counts().sort_index().to_dict()</code></pre>
+<pre class="output">(392, {3.0: 11, 4.0: 116, 5.0: 265})</pre>
+<p><strong>Answer.</strong> Only <strong>250 of 400 rides (62.5%)</strong> would remain, so 150 rides would be lost. Street hails would fall from 42.5% to 32.8% of the rides: of 170 hailed rides only 82 survive (52% lost) against 168 of 230 other rides (27% lost). Deleting MAR gaps deletes a channel, and a model trained on the rest would learn about a population with too few street hails. So <em>feature gaps are filled, not deleted</em>. The 8 rides without a rating are dropped, because the rating is what the model predicts. <code>df</code> then has 392 rides, with 265 rated 5, 116 rated 4, 11 rated 3 and none rated 1 or 2, so the response is concentrated at the top.</p>
+  </details>
+  <div class="callout warn"><strong class="callout-title">Common mistake</strong><p>Comparing only the <em>number</em> of rows (400 to 250) and not the <em>mix</em>. The exam asks for both, and the mix is the reason. A second one: imputing the rating with its mean or mode, so the "ground truth" contains invented answers.</p></div>
+
+  <div class="quiz" data-section="s2"></div>
+</section>
+
+<section id="s3">
+  <h2>Task 2: the split and the fills</h2>
+  <p>Now the table is divided into rides the preparation may learn from and rides it must never see, and the gaps from Task 1 are filled using only the first group. You also measure how good a fill is by a trick that works on any dataset: hide values you know, fill them back, compare.</p>
+
+  <h3>2.1 The test rides</h3>
+  <p><strong>Task.</strong> The rides on 1 August 2026 or later stand in for rides that the preparation has never seen. Set them aside as <code>X_test</code> and <code>y_test</code>; keep the earlier rides as <code>X_train</code> and <code>y_train</code>. <code>X</code> holds every column except the rating, <code>y</code> holds the rating. Every later step learns only from the training rides. Report the number of each.</p>
+  <div class="callout tip"><strong class="callout-title">How to think about it</strong>
+    <p>The model will be used on <em>future</em> rides, so the honest test is on the latest rides: a <strong>split by time</strong>, not a random one. A random split would put rides of the same weeks on both sides and make the test too easy. Parse <code>ride_date</code> to a real date first: comparing strings works only while the format is perfect. Do the split <em>before</em> any median, share or scale is computed: every statistic computed on all rides already contains the test rides (this is the leak of 5.2).</p></div>
+  <details class="reveal task"><summary>2.1 solution: the time split</summary>
+<pre class="code"><code>test_rides = pd.to_datetime(df["ride_date"]) &gt;= "2026-08-01"
+X, y = df.drop(columns="rating"), df["rating"]
+X_train, X_test, y_train, y_test = X[~test_rides], X[test_rides], y[~test_rides], y[test_rides]
+len(X_train), len(X_test), X_train["ride_date"].max(), X_test["ride_date"].min()</code></pre>
+<pre class="output">(294, 98, '2026-07-30', '2026-08-01')</pre>
+<p><strong>Answer.</strong> <strong>294 training rides</strong> (2 November 2025 to 30 July 2026) and <strong>98 test rides</strong> (1 August to 30 October 2026), about a 75/25 split. From here on every median, share, scale and bound is learned from <code>X_train</code>; <code>X_test</code> is only ever transformed.</p>
+  </details>
+  <div class="callout warn"><strong class="callout-title">Common mistake</strong><p><code>train_test_split(X, y, random_state=...)</code>. The task says "1 August or later": it is a rule on the date, and a random split answers a different question. Another is to forget that the 8 unrated rides were already dropped, so the counts are 294 + 98 = 392, not 400.</p></div>
+
+  <h3>2.2 Filling the gaps</h3>
+  <p><strong>Task.</strong> Fill the gaps of each column in the way its pattern calls for, learning every fill from the training rides, and keep a record of the filled values wherever the absence itself carries information. Report the value that each fill by a single value uses.</p>
+  <div class="callout tip"><strong class="callout-title">How to think about it</strong>
+    <p>The treatment follows the mechanism from 1.2. <strong>MCAR</strong> gap: a single typical value is harmless (the most frequent category for a label, the <em>median</em> for a skewed number). <strong>Value does not exist</strong>: a constant that says so (0 for the surcharge of an electric car), no prediction. <strong>MAR</strong>: the gap can be predicted from other columns, so use a model-based fill (here the fare from distance and duration, which a taximeter fare is built from). Then ask <em>does the absence itself carry information?</em> If yes, add an indicator column (<code>MissingIndicator</code>): the fare gap is 38.5% for street hails against 2 to 3% elsewhere. If the information is already present in another column, an indicator only repeats it: the missing surcharge means exactly "electric", which one-hot <code>vehicle_electric</code> already holds. Every imputer is <em>fitted</em> on the training rides and then only <code>transform</code>ed.</p></div>
+  <table class="tbl compact">
+    <thead><tr><th>Column</th><th>Mechanism</th><th>Fill</th><th>Indicator?</th></tr></thead>
+    <tbody>
+      <tr><th><code>payment</code></th><td>MCAR</td><td>most frequent: <code>cash</code></td><td>no, the absence says nothing</td></tr>
+      <tr><th><code>wait_min</code></th><td>MCAR, skewed</td><td>median: 5.0 minutes</td><td>no</td></tr>
+      <tr><th><code>fuel_surcharge</code></th><td>value does not exist</td><td>constant 0</td><td>no, <code>vehicle_electric</code> already holds it</td></tr>
+      <tr><th><code>fare</code></th><td>MAR on the channel</td><td><code>IterativeImputer</code> from distance and duration</td><td><strong>yes</strong>, <code>fare_missing</code></td></tr>
+    </tbody>
+  </table>
+  <details class="reveal task"><summary>2.2 solution: single-value fills, the model-based fare fill and its indicator</summary>
+<pre class="code"><code>single_fills = {
+    "payment": SimpleImputer(strategy="most_frequent").fit(X_train[["payment"]]),
+    "wait_min": SimpleImputer(strategy="median").fit(X_train[["wait_min"]]),
+    "fuel_surcharge": SimpleImputer(strategy="constant", fill_value=0).fit(X_train[["fuel_surcharge"]]),
+}
+pd.Series({column: imputer.statistics_[0] for column, imputer in single_fills.items()}, name="fill value")</code></pre>
+<pre class="output">payment           cash
+wait_min           5.0
+fuel_surcharge       0
+Name: fill value, dtype: object</pre>
+<pre class="code"><code>METER = ["distance_km", "duration_min", "fare"]
+meter_fill = IterativeImputer(max_iter=20, random_state=SEED).fit(X_train[METER])
+fare_missing = MissingIndicator(features="all").fit(X_train[["fare"]])
+
+filled_train = X_train.copy()
+for column, imputer in single_fills.items():
+    filled_train[column] = imputer.transform(X_train[[column]]).ravel()
+filled_train[METER] = meter_fill.transform(X_train[METER])
+filled_train["fare_missing"] = fare_missing.transform(X_train[["fare"]]).ravel()
+filled_train.isna().sum().sum()                        # 0
+pd.crosstab(filled_train["booking_channel"], filled_train["fare_missing"], normalize="index").round(3)</code></pre>
+<pre class="output">fare_missing     False  True
+booking_channel
+app              0.971  0.029
+phone            0.978  0.022
+street hail      0.615  0.385</pre>
+<p><strong>Answer.</strong> The single values are <strong><code>cash</code></strong> for <code>payment</code>, <strong>5.0 minutes</strong> for <code>wait_min</code> and <strong>0</strong> for <code>fuel_surcharge</code>. No training ride has a gap left. The flag <code>fare_missing</code> is kept because the absence itself carries information: it is set for 38.5% of the street hails and 2 to 3% of the other rides. The median, not the mean, fills the waiting time because the waits are right-skewed.</p>
+<p><strong>A warning about the fare fill at this point.</strong> A 3.8 km ride of 11 minutes gets only 141 denars from the fill above, although city rides cost about 54 denars per kilometre (3.8 x 54 is about 205). The cause is four distance errors of 420 to 500 km that are still in the training rides; they teach the regression that distance hardly matters for the fare. Task 3 removes them, and the pipeline of 5.1 learns the fill <em>after</em> the removal: the same rides then get 206 to 260 denars. Order matters: clean the errors, then learn the fill.</p>
+  </details>
+  <div class="callout warn"><strong class="callout-title">Common mistakes</strong><p>(1) Filling <code>fuel_surcharge</code> with the median 30: an electric car then "pays" a fuel surcharge that does not exist. (2) Computing <code>X_train["wait_min"].median()</code> once and reusing it by hand on the test rides is fine, but computing the median of <code>X</code> (all rides) is a leak. (3) An indicator for every column "to be safe": it adds columns that repeat other columns or carry nothing. (4) Using <code>fit_transform</code> on the test rides.</p></div>
+
+  <h3>2.3 How well a fill recovers the fare</h3>
+  <p><strong>Task.</strong> Hide the known fare of every training ride whose identifier is divisible by five. Fill these fares back in three ways, all from the numeric columns: with the median fare, from the five most similar rides judged on standardized columns, and by predicting each column from the others in rounds with the seed 2026. Measure how far each fill lies from the true fares on average, and show the filled fares against the true ones.</p>
+  <div class="callout tip"><strong class="callout-title">How to think about it</strong>
+    <p>You cannot score a fill on a value that is really missing, so <strong>hide a value you know</strong> and compare. The average distance from the truth is the <em>mean absolute error</em> (MAE), in denars. The three fills see the same seven numeric columns. The median ignores the ride entirely. <code>KNNImputer(n_neighbors=5)</code> averages the fare of the five most similar rides, which needs <em>standardized</em> columns: otherwise <code>driver_trips</code> in the thousands decides who is "near", and the fill is returned in original units with <code>inverse_transform</code>. <code>IterativeImputer</code> regresses each column with gaps on the others, round after round. The scatter of filled against true (the diagonal is perfect) shows <em>where</em> a fill fails, not only how much.</p></div>
+  <details class="reveal task"><summary>2.3 solution: hide, fill three ways, measure the error</summary>
+<pre class="code"><code>known = X_train.loc[X_train["fare"].notna(), NUMERIC]
+hidden = (X_train.loc[known.index, "ride_id"] % 5 == 0).to_numpy()
+masked = known.copy()
+masked.loc[hidden, "fare"] = np.nan
+truth = known.loc[hidden, "fare"].to_numpy()
+fare_column = NUMERIC.index("fare")
+
+def impute_scaled(imputer, frame):
+    # The neighbours are found on standardized columns, and the result is returned in the original units.
+    scaler = StandardScaler().fit(frame)
+    return scaler.inverse_transform(imputer.fit_transform(scaler.transform(frame)))
+
+recovered = {
+    "median": SimpleImputer(strategy="median").fit_transform(masked)[hidden, fare_column],
+    "5 nearest neighbours": impute_scaled(KNNImputer(n_neighbors=5), masked)[hidden, fare_column],
+    "iterative": IterativeImputer(max_iter=20, random_state=SEED).fit_transform(masked)[hidden, fare_column],
+}
+fill_errors = pd.Series({name: np.abs(truth - values).mean() for name, values in recovered.items()},
+                        name="mean absolute error (denars)")
+hidden.sum(), fill_errors.round(1)</code></pre>
+<pre class="output">(48,
+ median                  228.1
+ 5 nearest neighbours    111.0
+ iterative                76.6
+ Name: mean absolute error (denars), dtype: float64)</pre>
+<pre class="code"><code>fig, axes = plt.subplots(1, 3, figsize=(14, 4), sharex=True, sharey=True)
+for ax, (name, values) in zip(axes, recovered.items()):
+    ax.scatter(truth, values, s=22)
+    ax.axline((200, 200), (4000, 4000), color="black", linewidth=1)        # perfect fill
+    ax.set(xscale="log", yscale="log", title=f"{name}, off by {fill_errors[name]:.0f} den", xlabel="True fare (den)")</code></pre>
+<p><strong>Answer.</strong> <strong>48 fares</strong> were hidden. The average error is <strong>228 den</strong> for the median, <strong>111 den</strong> for the 5 nearest neighbours and <strong>77 den</strong> for the iterative fill. The median gives every ride the same 260 denars: close for a city ride, thousands off for an intercity ride (all filled fares lie on one horizontal line). Both model-based fills use distance and duration, which the fare is built from, and halve or cut by two thirds the error. The iterative fill is the most accurate, so the pipeline uses it for the fare.</p>
+<p><strong>Where each fill goes wrong.</strong> The nearest-neighbour fill has one big miss: ride 84045 (true fare 270) gets 954 denars because its recorded distance is the 460 km meter error, so its "most similar" rides are long rides; without it the error would be 99 den. The iterative fill gets the same ride almost right (288) but overestimates three short standstill rides of 2.6 to 2.9 km in 30 to 34 minutes (627 to 728 denars against a true 240): a straight line learned mostly from the intercity rides says "long duration means high fare", while a taxi stuck in traffic charges mostly by distance. The lesson: an unexplained outlier hurts a model-based fill, so handle it first.</p>
+  </details>
+  <div class="callout warn"><strong class="callout-title">Common mistakes</strong><p>(1) KNN on unstandardized columns: distance in thousands of <code>driver_trips</code> units. (2) Hiding fares of rides that never had one: their truth is unknown, so only rides with a known fare can be hidden and scored. (3) Concluding "iterative is best" without looking at the scatter: the error is an average, and the three standstill rides show a systematic failure. (4) Forgetting <code>random_state</code>: <code>IterativeImputer</code> then gives a slightly different answer on every run.</p></div>
+
+  <div class="widget" id="w-fill">
+    <div class="widget-title">Fill and compare: five fills against the 48 hidden true fares</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Fill with <select name="how">
+          <option value="mean">mean of the visible fares</option>
+          <option value="median" selected>median of the visible fares</option>
+          <option value="group">median per ride type (city / intercity)</option>
+          <option value="knn">5 nearest neighbours</option>
+          <option value="iter">iterative (regression in rounds)</option>
+        </select></label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="mae"></b><span>mean absolute error (den)</span></div>
+        <div class="stat"><b data-out="maeCity"></b><span>error on city rides (44)</span></div>
+        <div class="stat"><b data-out="maeInter"></b><span>error on intercity rides (4)</span></div>
+      </div>
+      <p class="note">Each dot is one hidden ride: true fare on the horizontal axis, filled fare on the vertical axis, the line is a perfect fill. Orange dots are intercity rides. Start with the median (error 228): a flat row of dots. Switch to the median per ride type: the intercity rides jump onto the line and the error drops to 144. The model-based fills use distance and duration and do best (iterative 77).</p>
+    </div>
+  </div>
+
+  <h3>2.4 Gaps in time</h3>
+  <p><strong>Task.</strong> <code>daily_rides</code> counts the rides on each day, and a day without a row was not recorded. Make every day of the period visible, then fill each gap from the neighbouring days, at most three days into a gap and only between recorded days. Report how many days are missing before the fill and how many stay missing after it, and show the series around its longest gap.</p>
+  <div class="callout tip"><strong class="callout-title">How to think about it</strong>
+    <p>A day without a row is <em>invisible</em>: <code>isna()</code> finds nothing. First make it visible with <code>asfreq("D")</code> after setting the date as the index; the added days become <code>NaN</code>. Then <code>interpolate(method="time")</code> draws a straight line between neighbouring recorded days, but two arguments keep it honest: <code>limit=3</code> fills at most the first three days of a gap, and <code>limit_area="inside"</code> fills only <em>between</em> two recorded values, never before the first or after the last (that would be extrapolation). A day or two can be guessed from the neighbours; two weeks cannot, and a line across them invents rides nobody recorded.</p></div>
+  <details class="reveal task"><summary>2.4 solution: <code>asfreq</code>, <code>interpolate</code> with a limit, the gaps before and after</summary>
+<pre class="code"><code>counts = daily_rides.assign(date=pd.to_datetime(daily_rides["date"])).set_index("date")["rides"].asfreq("D")
+filled_days = counts.interpolate(method="time", limit=3, limit_area="inside")
+
+gap = counts.isna()
+runs = gap.ne(gap.shift()).cumsum()[gap]                 # a new number each time the gap status changes
+gap_runs = pd.DataFrame({"first day": runs.index.to_series().groupby(runs).min().dt.date,
+                         "days": runs.groupby(runs).size()}).sort_values("days", ascending=False)
+len(daily_rides), len(counts), gap.sum(), filled_days.isna().sum(), gap_runs.reset_index(drop=True).head(3)</code></pre>
+<pre class="output">(151, 180, 29, 11,
+     first day  days
+ 0  2026-05-25    14
+ 1  2026-07-29     3
+ 2  2026-07-13     2)</pre>
+<pre class="code"><code>window = slice("2026-05-10", "2026-06-20")
+ax = counts.interpolate(method="time")[window].plot(linestyle="--", label="interpolate without a limit")
+filled_days[window].plot(ax=ax, marker="o", label="interpolate(limit=3)")
+counts[window].plot(ax=ax, marker="o", linestyle="none", label="recorded")</code></pre>
+<p><strong>Answer.</strong> The file has 151 rows but 1 March to 27 August 2026 has 180 days, so <strong>29 days are missing before the fill</strong>, in nine gaps. Eight gaps are one to three days long; one runs <strong>14 days from 25 May</strong>. The fill closes every short gap and the first three days of the long one, so <strong>11 days stay missing after it</strong>, all inside the long gap. Without a limit the dashed line bridges two weeks with a straight line and invents 14 days of rides; with <code>limit=3</code> the long gap stays visible as missing data, which is the honest state of knowledge.</p>
+  </details>
+  <div class="callout warn"><strong class="callout-title">Common mistakes</strong><p>(1) Counting <code>daily_rides["rides"].isna().sum()</code> on the raw table and reporting 0: the missing days have no rows. (2) Using <code>interpolate()</code> with the default index (<code>method="linear"</code> counts rows, not days, so a missing day is ignored). (3) Forgetting that <code>limit</code> fills the <em>first</em> three days of a longer gap and leaves the rest: 14 - 3 = 11 stay missing. (4) Leaving out <code>limit_area="inside"</code> when the series can start or end with a gap: <code>method="time"</code> would copy the last value forward.</p></div>
+
+  <div class="quiz" data-section="s3"></div>
+</section>
+
+<section id="s4">
+  <h2>Task 3: outliers</h2>
+  <p>An outlier is a value that is unusual, and "unusual" says nothing about "wrong". Task 3 first <em>flags</em> unusual values with rules, then <em>decides</em> for each one, with evidence from other columns, whether it is an error to repair or a genuine value to keep.</p>
+
+  <h3>3.1 Unusual distances</h3>
+  <p><strong>Task.</strong> Flag the unusual distances among the training rides in two ways: as more than 1.5 interquartile ranges beyond the quartiles, and as more than three standard deviations from the mean. Report how many rides each way flags, show them, and explain why the two ways disagree.</p>
+  <div class="callout tip"><strong class="callout-title">How to think about it</strong>
+    <p>The <strong>IQR rule</strong> flags values below \(Q_1 - 1.5\,IQR\) or above \(Q_3 + 1.5\,IQR\). Quartiles are medians of the halves, so extreme values barely move them. The <strong>z-score rule</strong> flags \(|x-\bar{x}|/s > 3\). The mean and the standard deviation are <em>pulled by the very values they should detect</em>: a few huge values inflate \(s\) and hide themselves and their neighbours. This is <strong>masking</strong>. A tiny illustration: for 1, 2, 3, 4, 100 the IQR fence is 7 and flags 100, while the largest z-score is only 2.0 (mean 22, SD 39). Everything is computed on the <em>training</em> distances; the test rides never set a fence.</p></div>
+  <details class="reveal task"><summary>3.1 solution: two rules, the counts, the flagged rides</summary>
+<pre class="code"><code>distance = X_train["distance_km"]
+q1, q3 = distance.quantile([0.25, 0.75])
+iqr_bounds = (q1 - 1.5 * (q3 - q1), q3 + 1.5 * (q3 - q1))
+iqr_flag = (distance &lt; iqr_bounds[0]) | (distance &gt; iqr_bounds[1])
+z_bounds = (distance.mean() - 3 * distance.std(ddof=0), distance.mean() + 3 * distance.std(ddof=0))
+z_flag = np.abs(stats.zscore(distance)) &gt; 3
+
+pd.DataFrame({"lower": [iqr_bounds[0], z_bounds[0]], "upper": [iqr_bounds[1], z_bounds[1]],
+              "flagged": [iqr_flag.sum(), z_flag.sum()]}, index=["IQR rule", "z-score rule"]).round(2)</code></pre>
+<pre class="output">               lower   upper  flagged
+IQR rule       -0.06   10.24       14
+z-score rule -153.52  182.98        4</pre>
+<pre class="code"><code>pd.crosstab(iqr_flag.rename("IQR flag"), X_train["ride_type"])
+X_train.loc[iqr_flag, ["ride_id", "ride_type", "pickup_area", "distance_km", "duration_min", "fare"]].assign(
+    z_flag=z_flag[iqr_flag]).sort_values("distance_km")</code></pre>
+<pre class="output">ride_type  city  intercity
+IQR flag
+False       280          0
+True          4         10
+
+   ride_id  ride_type  pickup_area  distance_km  duration_min    fare  z_flag
+    84180  intercity       Centar         43.2            45  1100.0   False
+    84262  intercity        Kozle         49.7            49  1260.0   False
+    ...     (8 more intercity rides, 87.9 to 169.8 km, all z_flag False)
+    84142       city        Butel        420.0            12   220.0    True
+    84045       city  Avtokomanda        460.0            13   270.0    True
+    84024       city  Taftalidže        460.0            15   260.0    True
+    84229       city    Gazi Baba        500.0            13     NaN    True</pre>
+<p><strong>Answer.</strong> The IQR rule flags <strong>14 rides</strong>: everything above 10.2 km, which is the 10 intercity rides plus the 4 city rides of 420 to 500 km. The z-score rule flags only <strong>4</strong>, the four city rides. The quartiles (3.8 and 6.4 km) come from the 280 ordinary city rides, so the IQR fence sits just beyond a normal city ride. The mean (14.7 km) and the standard deviation (56 km) are inflated by the extreme values, so the z-score fence moves out to 183 km and lets every intercity ride (up to 170 km) through: masking. Neither rule knows about <code>ride_type</code>, so neither alone can tell an error from a long genuine ride. (With <code>ddof=1</code>, as <code>Series.std()</code> does by default, the SD is 56.2 and the result is the same.)</p>
+  </details>
+  <div class="callout warn"><strong class="callout-title">Common mistakes</strong><p>(1) Saying that the z-score rule flags fewer values "because it is stricter". The reason is masking, and it can go the other way on other data. (2) Using the quartiles of all rides at the same time as treating "flagged" as "wrong". (3) <code>df["distance_km"].std()</code> and <code>np.std</code> differ by <code>ddof</code> (1 and 0): state which one you use, though here it does not change the count.</p></div>
+
+  <h3>3.2 Errors or genuine values</h3>
+  <p><strong>Task.</strong> Decide for each flagged distance whether it is an error or a genuine value, and handle it accordingly in <code>X</code>, <code>X_train</code> and <code>X_test</code>.</p>
+  <div class="callout tip"><strong class="callout-title">How to think about it</strong>
+    <p>A flag only says "unusual". To decide, check the value against <em>other columns of the same ride</em>. A taximeter fare grows with distance, so the fare <em>implies</em> a distance (fare divided by the city price per kilometre). A distance also implies a speed: distance divided by duration times 60 gives km/h. A 460 km ride in 15 minutes is 1 840 km/h: impossible, and its 260 denars correspond to about 5 km. An intercity ride of 170 km in 171 minutes at 60 km/h with a 4 250 denar fare is consistent in every column: genuine. Then <em>act accordingly</em>: an error is repaired (here set to missing and filled again, because its true value cannot be proven, only estimated); a genuine value is kept. The repair is a <strong>rule fixed in advance</strong> ("a city ride cannot exceed 50 km"), written as a function, so it can run on <code>X</code>, <code>X_train</code> and <code>X_test</code> and learns nothing from any of them.</p></div>
+  <details class="reveal task"><summary>3.2 solution: evidence, then a rule applied to all three tables</summary>
+<pre class="code"><code>city = X_train["ride_type"] == "city"
+price_per_km = (X_train["fare"] / X_train["distance_km"])[city &amp; ~iqr_flag].median()      # 53.8 den per km
+speed = X_train["distance_km"] / X_train["duration_min"] * 60
+X_train.loc[iqr_flag, ["ride_id", "ride_type", "distance_km", "duration_min", "fare"]].assign(
+    km_from_fare=lambda t: (t["fare"] / price_per_km).round(1), speed_kmh=speed[iqr_flag].round(0))</code></pre>
+<pre class="output">    ride_id  ride_type  distance_km  duration_min    fare  km_from_fare  speed_kmh
+     84142       city        420.0            12   220.0           4.1     2100.0
+     84024       city        460.0            15   260.0           4.8     1840.0
+     84045       city        460.0            13   270.0           5.0     2123.0
+     84229       city        500.0            13     NaN           NaN     2308.0
+     84180  intercity         43.2            45  1100.0          20.4       58.0
+     ...  (the other intercity rides: speed 59 to 61 km/h, fare-implied km are
+          about half the recorded km because intercity rides are priced differently)</pre>
+<pre class="code"><code>CITY_LIMIT_KM = 50
+
+def mark_distance_errors(frame):
+    """Marks as missing the distance of a city ride that is longer than any ride inside the city can be."""
+    error = (frame["ride_type"] == "city") &amp; (frame["distance_km"] &gt; CITY_LIMIT_KM)
+    return frame.assign(distance_km=frame["distance_km"].mask(error))
+
+X, X_train, X_test = mark_distance_errors(X), mark_distance_errors(X_train), mark_distance_errors(X_test)
+{name: frame["distance_km"].isna().sum() for name, frame in [("X", X), ("X_train", X_train), ("X_test", X_test)]}</code></pre>
+<pre class="output">{'X': 4, 'X_train': 4, 'X_test': 0}</pre>
+<p><strong>Answer.</strong> <strong>The 10 intercity rides are genuine:</strong> they drive at a steady 58 to 61 km/h and their fares grow with the distance. A ride out of town is naturally longer, and <code>ride_type</code> already says so; they stay unchanged. <strong>The 4 city rides of 420 to 500 km are errors:</strong> they lasted 12 to 15 minutes (about 2 000 km/h) and their fares of 220 to 270 denars match 4 to 5 km. The meter probably dropped a decimal point (4.2 km recorded as 420), but that cannot be proven, so the distance is set to missing and the iterative fill restores it. The rule is fixed ("a city ride over 50 km"; the longest genuine city ride is 9.5 km and the shortest intercity ride 43.2 km), so applying it to the three tables leaks nothing. All four errors are training rides: <code>X_train</code> and <code>X</code> have 4 missing distances, <code>X_test</code> has none.</p>
+  </details>
+  <div class="callout warn"><strong class="callout-title">Common mistakes</strong><p>(1) Deleting all 14 flagged rides because "outliers are bad": ten of them are genuine intercity rides and the model would never see a long ride. (2) Keeping all 14 because "they are real data". (3) Choosing the repair threshold <em>from the training distribution</em> (for example <code>Q3 + 1.5 IQR</code>) and then applying that learned number: here a rule from domain knowledge is stronger, because a city ride in Skopje cannot cover 50 km. (4) Repairing only <code>X_train</code>: the same check must run on <code>X</code> and <code>X_test</code>.</p></div>
+
+  <h3>3.3 Unusual combinations</h3>
+  <p><strong>Task.</strong> Among the training city rides with a known distance, find the rides whose combination of distance and duration is unusual, in two ways: by how quickly random splits isolate a ride, and by how much sparser its neighbourhood is than the neighbourhoods of its neighbours. Judge both on the two columns standardized, treat 2% of the rides as unusual, use 20 neighbours and the seed 2026. Decide what to do with the rides that both ways flag.</p>
+  <div class="callout tip"><strong class="callout-title">How to think about it</strong>
+    <p>A ride can be ordinary in each column and unusual in the pair (a 3 km ride that took 34 minutes). <strong>Isolation Forest</strong> splits the data at random again and again; an unusual point ends up alone after few splits, so it has a short average path and a high anomaly score. <strong>Local Outlier Factor</strong> compares the density around a ride with the density around its 20 neighbours; a ride in a much sparser spot than its neighbours gets a high factor. Both use distances, so both columns are standardized first (minutes and kilometres must count alike). <code>contamination=0.02</code> tells each detector to flag the 2% most unusual rides: 2% of 280 is 5.6, so each flags 6. The rides flagged by <em>both</em> are the strongest candidates, but a candidate is still only a candidate: look at the other columns before touching it.</p></div>
+  <details class="reveal task"><summary>3.3 solution: two detectors, the overlap, the decision</summary>
+<pre class="code"><code>city_rides = X_train[(X_train["ride_type"] == "city") &amp; X_train["distance_km"].notna()]
+pair = StandardScaler().fit_transform(city_rides[["distance_km", "duration_min"]])
+forest = IsolationForest(contamination=0.02, random_state=SEED).fit_predict(pair) == -1
+lof = LocalOutlierFactor(n_neighbors=20, contamination=0.02).fit_predict(pair) == -1
+
+len(city_rides), forest.sum(), lof.sum(), (forest &amp; lof).sum()</code></pre>
+<pre class="output">(280, 6, 6, 4)</pre>
+<pre class="code"><code>city_rides.loc[forest | lof, ["ride_id", "distance_km", "duration_min", "traffic", "fare"]].assign(
+    forest=forest[forest | lof], lof=lof[forest | lof]).sort_values("duration_min")</code></pre>
+<pre class="output">     ride_id  distance_km  duration_min     traffic   fare  forest    lof
+ 293   84300          3.0             6    moderate  180.0   False   True
+  86   84088          2.1             7    moderate  130.0   False   True
+  32   84033          1.8             8       heavy  130.0    True  False
+ 205   84211          9.5            29  standstill  460.0    True  False
+  93   84095          2.6            30  standstill  240.0    True   True
+ 146   84150          2.9            33  standstill  240.0    True   True
+  61   84063          2.9            34  standstill  240.0    True   True
+ 180   84185          2.6            34  standstill  240.0    True   True</pre>
+<p><strong>Answer.</strong> Of 280 city rides each detector flags 6 and <strong>4 are flagged by both</strong>: 84063, 84095, 84150 and 84185, each a short ride of 2.6 to 2.9 km that took 30 to 34 minutes (about 5 km/h). The forest isolates points at the edge of the cloud, so it also flags the shortest (1.8 km) and the longest (9.5 km) city ride; LOF looks for sparse spots, so it flags two very fast short rides (6 and 7 minutes). <strong>Decision: the four rides stay.</strong> All four were driven in <em>standstill</em> traffic, their fares (240 den) match a short distance plus time, and nothing contradicts them: they are real rides stuck in a jam, exactly the kind that may earn a lower rating. Removing them would teach the model that traffic jams do not exist.</p>
+  </details>
+  <div class="callout warn"><strong class="callout-title">Common mistakes</strong><p>(1) Removing every ride the detectors flag. A detector measures "different from the rest", not "wrong". (2) Skipping the standardization: the duration in minutes (up to 34) would outweigh the distance in kilometres. (3) Running the detectors on the intercity rides too: 10 long rides are a different population and would be flagged for being few. That is why the task restricts them to city rides with a known distance (the 4 errors are already missing). (4) Forgetting that <code>contamination</code> <em>forces</em> a share of rides to be flagged: 2% is an assumption, not a finding.</p></div>
+
+  <h3>3.4 Capping the waiting time</h3>
+  <p><strong>Task.</strong> Find the 1st and the 99th percentiles of the waiting time among the training rides, and count the test rides that lie beyond them. Decide whether to cap the waiting time at these bounds.</p>
+  <div class="callout tip"><strong class="callout-title">How to think about it</strong>
+    <p><strong>Capping</strong> (winsorizing) replaces every value beyond a bound with the bound. The bounds are <em>learned from the training rides</em> and then applied to the test rides, so the real question is how many test rides they would change and whether the changed values are mistakes. Capping suits a value believed to be wrong, or one that would overpower a fit. A genuine long wait is <em>information</em>: capping 32 minutes to 13 erases exactly the signal that a rating model needs. If the skew is the concern, a power transform (4.2) pulls the tail in without making a 32-minute wait equal to a 13-minute one.</p></div>
+  <details class="reveal task"><summary>3.4 solution: the training bounds, the test rides beyond them, the decision</summary>
+<pre class="code"><code>wait_low, wait_high = X_train["wait_min"].quantile([0.01, 0.99])
+beyond = (X_test["wait_min"] &lt; wait_low) | (X_test["wait_min"] &gt; wait_high)
+(wait_low, round(wait_high, 2)), beyond.sum(), X_train["wait_min"].max()</code></pre>
+<pre class="output">((2.0, 13.24), 6, 15.0)</pre>
+<pre class="code"><code>X_test.loc[beyond, ["ride_id", "pickup_area", "booking_channel", "traffic", "wait_min"]].join(y_test)
+pd.Series({"wait at most 13 min": y_test[X_test["wait_min"] &lt;= wait_high].mean(),
+           "wait beyond 13 min": y_test[beyond].mean()}, name="mean test rating").round(2)</code></pre>
+<pre class="output">   ride_id  pickup_area booking_channel     traffic  wait_min  rating
+     84306        Saraj             app    moderate      24.0     4.0
+     84310  Kisela Voda     street hail       heavy      25.0     4.0
+     84324      Sopište             app       light      30.0     3.0
+     84358   Taftalidže     street hail    moderate      32.0     4.0
+     84360    Gazi Baba           phone       light      26.0     4.0
+     84396       Centar             app  standstill      30.0     3.0
+
+wait at most 13 min    4.61
+wait beyond 13 min     3.67</pre>
+<p><strong>Answer.</strong> The training bounds are <strong>2 and 13.24 minutes</strong>; <strong>6 test rides</strong> lie beyond them, all above the upper bound, with waits of 24 to 32 minutes. No training ride waited longer than 15 minutes, so these waits are new to the preparation. <strong>Decision: do not cap.</strong> 24 to 32 minutes are realistic waits for a taxi, spread over different areas, channels and months, so they do not look like a recording error; and these passengers gave 3s and 4s (mean 3.67 against 4.61 for the other test rides), so the long wait is plausibly <em>why</em> the rating is low. Capping would erase the signal. (Six rides are a small sample, so read the rating gap as a hint, not a proof.) The skew is handled by a power transform in 4.2.</p>
+  </details>
+  <div class="callout warn"><strong class="callout-title">Common mistakes</strong><p>(1) Computing the percentiles on the test rides (or on all rides): the bounds then contain the very values they judge, see 5.2. (2) Capping "because there are values beyond the percentile": by definition 1% of any sample lies beyond its 1st and 99th percentile, so that is no evidence of an error. (3) Counting only the upper tail: the task asks for rides beyond <em>both</em> bounds (here none is below 2).</p></div>
+
+  <div class="widget" id="w-cap">
+    <div class="widget-title">Capping the waiting time: how much does the cap change?</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Cap at the percentiles (p, 100 - p) of the training waits, p = <input type="range" name="p" min="0" max="10" step="0.5" value="1"> <output data-for="p"></output> %</label>
+        <label><input type="checkbox" name="applyTest" checked> show the test rides</label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="lo"></b><span>lower bound (min)</span></div>
+        <div class="stat"><b data-out="hi"></b><span>upper bound (min)</span></div>
+        <div class="stat"><b data-out="meanRaw"></b><span>training mean, raw</span></div>
+        <div class="stat"><b data-out="meanCap"></b><span>training mean, capped</span></div>
+        <div class="stat"><b data-out="sdRaw"></b><span>training SD, raw</span></div>
+        <div class="stat"><b data-out="sdCap"></b><span>training SD, capped</span></div>
+        <div class="stat"><b data-out="nTrain"></b><span>training rides changed</span></div>
+        <div class="stat"><b data-out="nTest"></b><span>test rides changed</span></div>
+      </div>
+      <p class="note">Blue bars are the 277 known training waits, orange the 89 known test waits; dashed lines are the bounds learned from the training rides. At p = 1 the bounds are 2 and 13.24 and 6 test rides are changed, all of them waits of 24 to 32 minutes. Slide p up: the training mean and SD barely move, but the capped test waits stop looking different from the training waits, which is exactly the information a rating model needs.</p>
+    </div>
+  </div>
+
+  <div class="quiz" data-section="s4"></div>
+</section>
+
+<section id="s5">
+  <h2>Task 4: encoding and scaling</h2>
+  <p>A model reads numbers on comparable scales. Task 4 turns each label into numbers in the way its <em>kind</em> calls for, then gives each numeric column the scale that suits its <em>shape</em>. Every encoder and scaler is again fitted on the training rides.</p>
+
+  <h3>4.1 Labels as numbers</h3>
+  <p><strong>Task.</strong> Turn every label into numbers in the way its kind calls for, learning from the training rides: <code>traffic</code> keeps its order from light to standstill; a label without an order gets one column per category (a single column when it has two categories, and zeros for a category the training rides never held); the pickup area becomes its share of the training rides, with 0 for an area the training rides never held. Report the code of each traffic level, the number of columns that the labels without an order become, and the share of Aerodrom.</p>
+  <div class="callout tip"><strong class="callout-title">How to think about it</strong>
+    <p>Match the encoding to the kind of label. <strong>Ordered</strong> labels (<code>traffic</code>): <code>OrdinalEncoder(categories=[[...]])</code> with the order <em>written out</em>; without <code>categories=</code> it sorts alphabetically and gives heavy 0, light 1, moderate 2, standstill 3, which is nonsense. <strong>Unordered</strong> labels with few levels: <code>OneHotEncoder</code>, one 0/1 column per category; <code>drop="if_binary"</code> keeps one column for a two-level label (the second would repeat the first) and <code>handle_unknown="ignore"</code> encodes a category never seen in training as all zeros instead of raising an error. <strong>Many levels, many rare</strong> (<code>pickup_area</code>, 26 areas): one-hot would make 26 mostly empty columns, so use a <strong>frequency encoding</strong>, each area replaced by its share of the training rides, with 0 for an unseen area. The encoder cannot take a gap, so <code>payment</code> is first filled with its most frequent value (2.2).</p></div>
+  <details class="reveal task"><summary>4.1 solution: three encoders, the codes, the column count, the share of Aerodrom</summary>
+<pre class="code"><code>TRAFFIC = ["light", "moderate", "heavy", "standstill"]
+NOMINAL = ["ride_type", "booking_channel", "payment", "vehicle"]
+
+traffic_encoder = OrdinalEncoder(categories=[TRAFFIC]).fit(X_train[["traffic"]])
+one_hot = make_pipeline(SimpleImputer(strategy="most_frequent"),
+                        OneHotEncoder(drop="if_binary", handle_unknown="ignore", sparse_output=False)).fit(X_train[NOMINAL])
+area_encoder = FrequencyEncoder().fit(X_train[["pickup_area"]])
+
+traffic_codes = dict(zip(TRAFFIC, traffic_encoder.transform(pd.DataFrame({"traffic": TRAFFIC})).ravel()))
+one_hot_names = one_hot.get_feature_names_out()
+traffic_codes, len(one_hot_names), list(one_hot_names), round(area_encoder.shares_["pickup_area"]["Aerodrom"], 4)</code></pre>
+<pre class="output">({'light': 0.0, 'moderate': 1.0, 'heavy': 2.0, 'standstill': 3.0},
+ 10,
+ ['ride_type_intercity', 'booking_channel_app', 'booking_channel_phone', 'booking_channel_street hail',
+  'payment_card', 'payment_cash', 'payment_corporate account',
+  'vehicle_electric', 'vehicle_minivan', 'vehicle_sedan'],
+ 0.1293)</pre>
+<pre class="code"><code>unseen_areas = sorted(set(X_test["pickup_area"]) - set(X_train["pickup_area"]))
+unseen_rows = X_test[X_test["pickup_area"].isin(unseen_areas)]
+unseen_areas, area_encoder.transform(unseen_rows[["pickup_area"]]).ravel()</code></pre>
+<pre class="output">(['Sopište', 'Studeničani'], array([0., 0., 0., 0.]))</pre>
+<p><strong>Answer.</strong> Traffic codes: <strong>light 0, moderate 1, heavy 2, standstill 3</strong> (the order is kept, the steps are not necessarily equal). The labels without an order become <strong>10 columns</strong>: 1 for <code>ride_type</code> (intercity = 1) and 3 each for <code>booking_channel</code>, <code>payment</code> and <code>vehicle</code>. The share of <strong>Aerodrom is 0.1293</strong> (38 of 294 training rides, the second most common area after Centar). Sopište and Studeničani appear only among the test rides and are encoded as 0: as far as the training rides know, nobody is picked up there. 5.2 shows what changes when the test rides leak into the fit.</p>
+  </details>
+  <div class="callout warn"><strong class="callout-title">Common mistakes</strong><p>(1) <code>OrdinalEncoder()</code> without <code>categories</code>: alphabetical codes. (2) <code>pd.get_dummies</code> on train and test separately: the two tables get different columns. Fit the encoder once on the training rides. (3) One-hot for <code>ride_type</code> with two columns (the second is redundant) or for a 26-level label. (4) Ordinal codes for an <em>unordered</em> label such as <code>vehicle</code>: they invent an order and distances. (5) Counting the columns of the area as part of the 10: the frequency encoding adds one more numeric column.</p></div>
+
+  <h3>4.2 Comparable scales</h3>
+  <p><strong>Task.</strong> Bring every numeric column to a scale that suits it, and reduce the skew of the columns with a long right tail. Report the skew of the driver trips before and after, the power that brings them closest to a normal distribution, and what the tip needs instead.</p>
+  <div class="callout tip"><strong class="callout-title">How to think about it</strong>
+    <p>First <em>measure</em> the skew of every numeric training column (<code>scipy.stats.skew</code>); above about 1 means a long right tail. Then <em>ask where the skew comes from</em>. The meter columns <code>distance_km</code>, <code>duration_min</code> and <code>fare</code> have skew of 5 to 6 over all training rides, but only 0.6 to 0.9 among the city rides: their "tail" is two populations, 284 city and 10 intercity rides that are 10 to 30 times longer, and <code>ride_type</code> already separates them. A power transform would squeeze the intercity rides toward the city rides and bend the straight line between fare and distance, so these columns get a <code>RobustScaler</code> (centre on the median, divide by the IQR), which the city rides set. The genuinely right-tailed columns (<code>driver_trips</code>, <code>wait_min</code>, <code>tip</code>) get a <strong>power transform</strong>. <strong>Box-Cox</strong> needs strictly positive data; <strong>Yeo-Johnson</strong> extends the same family to zero and negative values, so the tip, with 62 zeros, needs Yeo-Johnson. A fitted \(\lambda\) near 0 means the logarithm, near 0.5 a square root, 1 no change.</p></div>
+  <details class="reveal task"><summary>4.2 solution: skew table, Box-Cox for the trips, Yeo-Johnson for the tip</summary>
+<pre class="code"><code>city_train = X_train["ride_type"] == "city"
+pd.DataFrame({"all training rides": {column: stats.skew(X_train[column].dropna()) for column in NUMERIC},
+              "training city rides": {column: stats.skew(X_train.loc[city_train, column].dropna())
+                                      for column in NUMERIC}}).round(2)</code></pre>
+<pre class="output">                all training rides  training city rides
+distance_km                   6.04                 0.58
+duration_min                  5.76                 0.94
+fare                          5.44                 0.66
+wait_min                      1.21                 1.23
+fuel_surcharge                0.02                 0.03
+tip                           1.17                 1.15
+driver_trips                  1.71                 1.70</code></pre>
+<pre class="code"><code>trips = X_train[["driver_trips"]]
+box_cox = PowerTransformer(method="box-cox").fit(trips)
+trips_after = box_cox.transform(trips).ravel()
+
+tips = X_train[["tip"]]
+try:
+    PowerTransformer(method="box-cox").fit(tips)
+except ValueError as error:
+    print("Box-Cox on the tip:", error)
+yeo_johnson = PowerTransformer(method="yeo-johnson").fit(tips)
+tips_after = yeo_johnson.transform(tips).ravel()
+
+pd.DataFrame({"skew before": [stats.skew(trips.squeeze()), stats.skew(tips.squeeze())],
+              "power (lambda)": [box_cox.lambdas_[0], yeo_johnson.lambdas_[0]],
+              "skew after": [stats.skew(trips_after), stats.skew(tips_after)]},
+             index=["driver_trips, Box-Cox", "tip, Yeo-Johnson"]).round(3), (tips == 0).sum().item()</code></pre>
+<pre class="output">Box-Cox on the tip: The Box-Cox transformation can only be applied to strictly positive data
+                       skew before  power (lambda)  skew after
+driver_trips, Box-Cox        1.706           0.005      -0.000
+tip, Yeo-Johnson             1.174           0.417      -0.222
+62</pre>
+<pre class="code"><code>wait_power = make_pipeline(SimpleImputer(strategy="median"), PowerTransformer(method="box-cox")).fit(X_train[["wait_min"]])
+meter_robust = make_pipeline(IterativeImputer(max_iter=20, random_state=SEED), RobustScaler()).fit(X_train[METER])
+meter_scaled = pd.DataFrame(meter_robust.transform(X_train[METER]), columns=METER, index=X_train.index)
+round(wait_power[-1].lambdas_[0], 3), meter_scaled.groupby(X_train["ride_type"]).median().round(2)</code></pre>
+<pre class="output">(0.122,
+            distance_km  duration_min   fare
+ride_type
+city             -0.01         -0.08  -0.06
+intercity        38.90         14.42  25.44)</pre>
+<table class="tbl compact">
+  <thead><tr><th>Columns</th><th>Scale</th><th>Why</th></tr></thead>
+  <tbody>
+    <tr><td><code>distance_km</code>, <code>duration_min</code>, <code>fare</code></td><td><code>RobustScaler</code></td><td>skew 5 to 6 is the gap between city and intercity rides (under 1 among city rides); the median and IQR of the city rides set the scale and intercity rides stay large</td></tr>
+    <tr><td><code>driver_trips</code>, <code>wait_min</code></td><td>Box-Cox, then standardized</td><td>long right tail, strictly positive (after the median fill)</td></tr>
+    <tr><td><code>tip</code></td><td>Yeo-Johnson, then standardized</td><td>long right tail with 62 zero tips</td></tr>
+    <tr><td><code>fuel_surcharge</code>, area share</td><td><code>StandardScaler</code></td><td>symmetric (skew 0.02)</td></tr>
+    <tr><td><code>traffic</code> codes 0 to 3</td><td><code>MinMaxScaler</code> to [0, 1]</td><td>bounded codes, order kept</td></tr>
+    <tr><td>one-hot and indicator columns</td><td>none</td><td>already 0 or 1</td></tr>
+  </tbody>
+</table>
+<p><strong>Answer.</strong> The skew of the <strong>driver trips falls from 1.71 to 0.00</strong>. The best power is <strong>\(\lambda = 0.005\)</strong>, practically 0, so the best transform is the <strong>logarithm</strong> (experience grows multiplicatively: 300 versus 600 trips matters about as much as 3 000 versus 6 000). The <strong>tip needs Yeo-Johnson</strong>: 62 training rides tipped 0 and Box-Cox accepts only strictly positive values and raises the <code>ValueError</code> shown. Yeo-Johnson finds \(\lambda = 0.42\) (roughly a square root) and the skew falls from 1.17 to \(-0.22\); a spike at 0 remains, because no transform can spread one repeated value. The waiting time gets Box-Cox with \(\lambda = 0.12\) (close to the logarithm) after the median fill, skew 1.21 to 0.01.</p>
+  </details>
+  <div class="callout warn"><strong class="callout-title">Common mistakes</strong><p>(1) A power transform on <code>fare</code> or <code>distance_km</code> because "the skew is 5": the skew is two populations, not a tail. (2) Box-Cox on a column with zeros or negatives. (3) <code>fit_transform</code> on the test rides: \(\lambda\), the median and the IQR are learned from the training rides. (4) Scaling the one-hot columns (they are already 0/1) or believing a scaler removes skew (it only shifts and stretches; only a power transform changes the shape).</p></div>
+
+  <div class="quiz" data-section="s5"></div>
+</section>
+
+<section id="s6">
+  <h2>Task 5: one pipeline and leakage</h2>
+  <p>Tasks 2 to 4 fitted one step at a time. Task 5 joins them into one object that is fitted on the training rides and only <em>applied</em> to the test rides, then breaks the rule on purpose to show what leakage does, and ends with the decision table you would hand to a colleague.</p>
+
+  <h3>5.1 One preparation</h3>
+  <p><strong>Task.</strong> Join every step of Tasks 2 to 4 into one preparation that is fitted on the training rides and only applied to the test rides. Report the number of rows and columns of the prepared training and test tables, and confirm that they hold no missing values.</p>
+  <div class="callout tip"><strong class="callout-title">How to think about it</strong>
+    <p>A <code>Pipeline</code> chains steps; a <code>ColumnTransformer</code> sends each group of columns through its own fill, encoding and scaling. <code>fit</code> learns every median, share, regression, power and scale from the rows it is given; <code>transform</code> only applies them. The first step is the distance check of 3.2, wrapped in a <code>FunctionTransformer</code>, because the errors must be marked missing <em>before</em> the iterative fill learns the relationship between fare and distance. <code>ride_id</code> and <code>ride_date</code> are not passed on (<code>remainder="drop"</code>). With <code>fit_transform</code> on the training rides and <code>transform</code> on the test rides, nothing in the test rides can influence what was learned. Count the columns by group: 3 meter, 1 fare flag, 4 further numeric (<code>wait_min</code>, <code>fuel_surcharge</code>, <code>tip</code>, <code>driver_trips</code>), 1 traffic, 10 one-hot, 1 area share.</p></div>
+  <details class="reveal task"><summary>5.1 solution: the pipeline, the shapes, no missing values</summary>
+<pre class="code"><code>one_hot_encoder = OneHotEncoder(drop="if_binary", handle_unknown="ignore", sparse_output=False)
+preparation = Pipeline([
+    ("distance_errors", FunctionTransformer(mark_distance_errors, feature_names_out="one-to-one")),
+    ("columns", ColumnTransformer([
+        ("meter", make_pipeline(IterativeImputer(max_iter=20, random_state=SEED), RobustScaler()), METER),
+        ("fare_missing", MissingIndicator(features="all"), ["fare"]),
+        ("wait", make_pipeline(SimpleImputer(strategy="median"), PowerTransformer(method="box-cox")), ["wait_min"]),
+        ("fuel", make_pipeline(SimpleImputer(strategy="constant", fill_value=0), StandardScaler()), ["fuel_surcharge"]),
+        ("tip", PowerTransformer(method="yeo-johnson"), ["tip"]),
+        ("trips", PowerTransformer(method="box-cox"), ["driver_trips"]),
+        ("traffic", make_pipeline(OrdinalEncoder(categories=[TRAFFIC]), MinMaxScaler()), ["traffic"]),
+        ("nominal", make_pipeline(SimpleImputer(strategy="most_frequent"), one_hot_encoder), NOMINAL),
+        ("area", make_pipeline(FrequencyEncoder(), StandardScaler()), ["pickup_area"]),
+    ], remainder="drop")),
+]).set_output(transform="pandas")
+
+prepared_train = preparation.fit_transform(X_train)      # learns, then applies
+prepared_test = preparation.transform(X_test)            # only applies
+(prepared_train.shape, prepared_test.shape,
+ prepared_train.isna().sum().sum(), prepared_test.isna().sum().sum())</code></pre>
+<pre class="output">((294, 20), (98, 20), 0, 0)</pre>
+<p>Because the pipeline marks the distance errors first, the fare fill is now trustworthy:</p>
+<pre class="code"><code>meter_imputer = preparation.named_steps["columns"].named_transformers_["meter"][0]
+refitted = pd.DataFrame(meter_imputer.transform(X_train[METER]), columns=METER, index=X_train.index)
+# rides 8, 10, 24, 27, 28 (fare missing): fare filled in 2.2 vs fare filled by the pipeline</code></pre>
+<pre class="output">   distance_km  duration_min  fare filled in 2.2  fare filled by the pipeline
+8          3.8            11               141.0                        217.0
+10         5.1            14               217.0                        258.0
+24         4.7            12               167.0                        240.0
+27         4.9            15               242.0                        260.0
+28         3.2            11               141.0                        206.0
+# the four distance errors (rides 84024, 84045, 84142, 84229) are restored to 4.9, 5.7, 3.5 and 4.8 km</code></pre>
+<p><strong>Answer.</strong> The prepared training table has <strong>294 rows and 20 columns</strong>, the prepared test table <strong>98 rows and 20 columns</strong>, and <strong>neither holds a missing value</strong>. The prefix of each column name tells which step made it. The test rides' <code>wait__wait_min</code> reaches 4.8 standard deviations (the long waits stand out, as they should), and <code>area__pickup_area_frequency</code> reaches \(-1.83\), the value of a share of 0: areas the training rides never held.</p>
+  </details>
+  <div class="callout warn"><strong class="callout-title">Common mistakes</strong><p>(1) Calling <code>fit_transform</code> on the test rides, or fitting a fresh preparation on them. (2) Doing the imputation by hand on all of <code>df</code> "to see how it looks" before the split. (3) Putting the distance check <em>after</em> the iterative fill: the errors then distort the fill (the 141 denars above). (4) Passing <code>ride_id</code> through: an identifier becomes a feature. (5) Expecting the columns to be in the order of <code>X_train</code>: the transformer outputs them group by group.</p></div>
+
+  <h3>5.2 Fitted on all rides</h3>
+  <p><strong>Task.</strong> Fit the same preparation on all rides, the test rides included, and compare what it learns for the pickup areas that only the test rides hold with what the preparation fitted on the training rides learns. Then show how the leak changes the test rides on the waiting time: standardize the known test waiting times once with the mean and the standard deviation of the training rides and once with those of all rides, compare how far they spread, and count the test rides beyond the 99th percentile of the waiting time of the training rides and of all rides.</p>
+  <div class="callout tip"><strong class="callout-title">How to think about it</strong>
+    <p><strong>Leakage</strong> means the test rides, which stand in for the future, helped fit the preparation. <code>clone(preparation)</code> gives a fresh unfitted copy with the same settings, so you can fit one on <code>X_train</code> ("honest") and one on <code>X</code> ("leaky") and compare. Two effects: (1) the leaky preparation <em>knows the future categories</em>: Sopište and Studeničani get a real share (2 of 392 rides, 0.0051) instead of 0, and every other share changes slightly because the denominator grows from 294 to 392; (2) the test waits are included in the mean, the SD and the percentile that are meant to <em>judge</em> them. The long test waits inflate the SD, so they look less extreme, and a test set that looks more ordinary than it is makes every later evaluation too optimistic.</p></div>
+  <details class="reveal task"><summary>5.2 solution: the unseen areas and the waiting time, honest against leaky</summary>
+<pre class="code"><code>honest = clone(preparation).fit(X_train)
+leaky = clone(preparation).fit(X)
+
+def area_shares(fitted):
+    return fitted.named_steps["columns"].named_transformers_["area"][0].shares_["pickup_area"]
+
+test_only = X_test.loc[X_test["pickup_area"].isin(unseen_areas)]
+pd.DataFrame({
+    "rides in X_test": test_only["pickup_area"].value_counts(),
+    "share, fitted on training rides": area_shares(honest).reindex(unseen_areas, fill_value=0.0),
+    "share, fitted on all rides": area_shares(leaky).reindex(unseen_areas),
+    "prepared value, honest": honest.transform(test_only)["area__pickup_area_frequency"].groupby(test_only["pickup_area"].to_numpy()).first(),
+    "prepared value, leaky": leaky.transform(test_only)["area__pickup_area_frequency"].groupby(test_only["pickup_area"].to_numpy()).first(),
+}).round(4)</code></pre>
+<pre class="output">             rides in X_test  share, honest  share, all rides  prepared, honest  prepared, leaky
+Sopište                    2            0.0            0.0051           -1.8294          -1.5916
+Studeničani                2            0.0            0.0051           -1.8294          -1.5916</pre>
+<pre class="code"><code>known_test_wait = X_test["wait_min"].dropna()
+wait_stats = pd.DataFrame({"training rides": [X_train["wait_min"].mean(), X_train["wait_min"].std(ddof=0), X_train["wait_min"].quantile(0.99)],
+                           "all rides": [X["wait_min"].mean(), X["wait_min"].std(ddof=0), X["wait_min"].quantile(0.99)]},
+                          index=["mean", "standard deviation", "99th percentile"])
+standardized = {name: (known_test_wait - wait_stats.loc["mean", name]) / wait_stats.loc["standard deviation", name]
+                for name in wait_stats}
+wait_stats.loc["spread of the standardized test waits"] = [standardized[name].std(ddof=0) for name in wait_stats]
+wait_stats.loc["largest standardized test wait"] = [standardized[name].max() for name in wait_stats]
+wait_stats.loc["test rides beyond the 99th percentile"] = [
+    (known_test_wait &gt; wait_stats.loc["99th percentile", name]).sum() for name in wait_stats]
+wait_stats.round(2)</code></pre>
+<pre class="output">                                       training rides  all rides
+mean                                             5.38       5.73
+standard deviation                               2.47       3.79
+99th percentile                                 13.24      25.35
+spread of the standardized test waits            2.52       1.64
+largest standardized test wait                  10.80       6.93
+test rides beyond the 99th percentile            6.00       4.00</pre>
+<table class="tbl compact">
+  <thead><tr><th></th><th>Fitted on training rides</th><th>Fitted on all rides</th></tr></thead>
+  <tbody>
+    <tr><th>mean / SD of the wait</th><td>5.38 / 2.47 min</td><td>5.73 / 3.79 min</td></tr>
+    <tr><th>spread of the standardized test waits</th><td class="good">2.52</td><td class="bad">1.64</td></tr>
+    <tr><th>largest standardized test wait</th><td>10.8</td><td>6.9</td></tr>
+    <tr><th>99th percentile of the wait</th><td>13.2 min</td><td>25.4 min</td></tr>
+    <tr><th>test rides beyond it</th><td class="good">6</td><td class="bad">4</td></tr>
+  </tbody>
+</table>
+<p><strong>Answer.</strong> Fitted honestly, the preparation has never seen Sopište or Studeničani, so each gets a share of <strong>0</strong>, which becomes \(-1.83\) after scaling ("nobody is picked up here"). Fitted on all rides it has counted the 2 test rides of each and knows a share of <strong>0.0051</strong> (\(-1.59\)): it already knows the future areas. For the waiting time, the six long test waits (24 to 32 minutes) are part of "all rides", so they stretch the SD that is meant to measure them from 2.47 to 3.79 and move the 99th percentile from 13 to 25 minutes. The test waits spread <strong>2.52 times</strong> as wide as the training waits on the training scale but only <strong>1.64</strong> on the leaky scale, the largest wait shrinks from 10.8 to 6.9 SD, and only <strong>4 instead of 6</strong> test rides lie beyond the 99th percentile. The leaky preparation makes the test rides look more ordinary than they are; fitted on the training rides only, it shows the real warning, that waits in autumn 2026 grew longer than anything in the training data.</p>
+  </details>
+  <div class="callout warn"><strong class="callout-title">Common mistakes</strong><p>(1) Saying the leak is harmless because "the difference is small": the point is its <em>direction</em>, always optimistic. (2) Explaining only the SD and forgetting the percentile: the same inclusion moves both. (3) Thinking the leak needs the <em>target</em>: no rating was used here, and the test features alone already leak. (4) Fitting on all rides for a cleaner table (or because "it is the same kind of data") and calling it a preparation.</p></div>
+
+  <div class="widget" id="w-leak">
+    <div class="widget-title">Leakage comparison: statistics from training rides only against statistics that include test rides</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Share of the test rides that leak into the fit <input type="range" name="leak" min="0" max="100" step="5" value="100"> <output data-for="leak"></output> %</label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="meanH"></b><span>mean, training only</span></div>
+        <div class="stat"><b data-out="sdH"></b><span>SD, training only</span></div>
+        <div class="stat"><b data-out="q99H"></b><span>99th pct, training only</span></div>
+        <div class="stat"><b data-out="spreadH"></b><span>spread of test waits (SD units)</span></div>
+        <div class="stat"><b data-out="nH"></b><span>test rides beyond the 99th pct</span></div>
+        <div class="stat"><b data-out="meanL"></b><span>mean, with leak</span></div>
+        <div class="stat"><b data-out="sdL"></b><span>SD, with leak</span></div>
+        <div class="stat"><b data-out="q99L"></b><span>99th pct, with leak</span></div>
+        <div class="stat"><b data-out="spreadL"></b><span>spread of test waits (SD units)</span></div>
+        <div class="stat"><b data-out="nL"></b><span>test rides beyond the 99th pct</span></div>
+      </div>
+      <p class="note">Blue: the 89 known test waits standardized with the training mean and SD. Orange: the same waits standardized with statistics that also contain the leaked share of the test rides (the first rides by date). At 0% the two histograms coincide; at 100% you see the lab's numbers: SD 2.47 against 3.79, spread 2.52 against 1.64, 6 against 4 rides beyond the 99th percentile. The more of the test set leaks, the more ordinary it looks.</p>
+    </div>
+  </div>
+
+  <h3>5.3 The decisions</h3>
+  <p><strong>Task.</strong> Record every preparation decision in a table, with the reason the data give for it.</p>
+  <div class="callout tip"><strong class="callout-title">How to think about it</strong>
+    <p>A decision table has three parts for each row: <em>what</em> you did to <em>which columns</em>, and the <em>reason from the data</em>, with the number that supports it. "Median because it is robust" is half an answer; "median, because the waits are right-skewed (skew 1.21) and the gaps follow no pattern (smallest p 0.016 above 0.004)" is a full one. Cite the sub-task where the evidence was computed.</p></div>
+  <details class="reveal task"><summary>5.3 solution: the decision table</summary>
+<table class="tbl compact">
+  <thead><tr><th>Step</th><th>Columns</th><th>Decision</th><th>Reason from the data</th></tr></thead>
+  <tbody>
+    <tr><th>Reading</th><td>all</td><td><code>na_values="n.a."</code></td><td><code>n.a.</code> is the only non-number in the numeric columns and a fake category of <code>payment</code> (1.1)</td></tr>
+    <tr><th>Response gaps</th><td><code>rating</code></td><td>the 8 unrated rides are dropped</td><td>the rating is what the model predicts; a filled rating is an invented answer (1.3)</td></tr>
+    <tr><th>Feature gaps</th><td>features</td><td>filled, not deleted</td><td>deletion keeps 250 of 400 rides and cuts street hails from 42.5% to 32.8%, because the fare gaps depend on the channel (1.3)</td></tr>
+    <tr><th>Split</th><td>all</td><td>from 1 August 2026 the test rides (294 / 98); everything learned from the training rides</td><td>the model predicts future rides, the test rides stand in for them (2.1)</td></tr>
+    <tr><th>Fill</th><td><code>payment</code></td><td>most frequent, <code>cash</code></td><td>MCAR: no column predicts the gaps, all p above 0.05 (1.2)</td></tr>
+    <tr><th>Fill</th><td><code>wait_min</code></td><td>median 5 min, no indicator</td><td>no pattern after the Bonferroni correction; the median suits a skewed column (1.2)</td></tr>
+    <tr><th>Fill</th><td><code>fuel_surcharge</code></td><td>constant 0, no indicator</td><td>missing for exactly the electric cars; the surcharge does not exist and <code>vehicle_electric</code> already records it (1.2)</td></tr>
+    <tr><th>Fill</th><td><code>fare</code></td><td><code>IterativeImputer</code> from distance and duration, plus <code>fare_missing</code></td><td>MAR on the channel (37% of street hails); best error 77 den against 111 and 228; the flag keeps the information that the fare was not recorded (2.2, 2.3)</td></tr>
+    <tr><th>Time gaps</th><td><code>daily_rides</code></td><td><code>asfreq("D")</code>, <code>interpolate(limit=3, limit_area="inside")</code></td><td>29 days missing; short gaps filled, the 14-day gap keeps 11 days missing instead of being invented (2.4)</td></tr>
+    <tr><th>Errors</th><td><code>distance_km</code></td><td>city rides above 50 km set to missing and refilled</td><td>4 rides of 420 to 500 km in 12 to 15 minutes (about 2 000 km/h); fares imply 4 to 5 km (3.2)</td></tr>
+    <tr><th>Genuine extremes</th><td><code>distance_km</code></td><td>the 10 intercity rides are kept</td><td>flagged by the IQR rule, but fare and speed (about 60 km/h) confirm them (3.1, 3.2)</td></tr>
+    <tr><th>Combinations</th><td>distance, duration</td><td>the 4 rides flagged by both detectors are kept</td><td>short rides in standstill traffic, consistent with their fares (3.3)</td></tr>
+    <tr><th>Capping</th><td><code>wait_min</code></td><td>not capped</td><td>6 test waits of 24 to 32 min are realistic and come with lower ratings; capping would erase that (3.4)</td></tr>
+    <tr><th>Encoding</th><td><code>traffic</code></td><td>ordinal 0 to 3, then min-max</td><td>the levels have a natural order (4.1)</td></tr>
+    <tr><th>Encoding</th><td>ride_type, booking_channel, payment, vehicle</td><td>one-hot, <code>drop="if_binary"</code>, <code>handle_unknown="ignore"</code>: 10 columns</td><td>no order; one column for two levels; unseen category becomes zeros (4.1)</td></tr>
+    <tr><th>Encoding</th><td><code>pickup_area</code></td><td>share of the training rides (Aerodrom 0.1293), 0 if unseen, then standardized</td><td>26 areas, many rare; Sopište and Studeničani only in the test rides (4.1)</td></tr>
+    <tr><th>Scaling</th><td>distance, duration, fare</td><td><code>RobustScaler</code></td><td>skew of 5 to 6 is city against intercity; under 1 within city rides (4.2)</td></tr>
+    <tr><th>Scaling</th><td>driver_trips, wait_min</td><td>Box-Cox (\(\lambda\) = 0.005, 0.12)</td><td>long right tail; trips skew 1.71 falls to 0.00 (4.2)</td></tr>
+    <tr><th>Scaling</th><td><code>tip</code></td><td>Yeo-Johnson (\(\lambda\) = 0.42)</td><td>62 zero tips, which Box-Cox cannot take; skew 1.17 to \(-0.22\) (4.2)</td></tr>
+    <tr><th>Scaling</th><td>fuel_surcharge, area share</td><td><code>StandardScaler</code></td><td>symmetric, skew 0.02 (4.2)</td></tr>
+    <tr><th>Dropped</th><td>ride_id, ride_date</td><td>not passed on</td><td>an identifier says nothing about a ride; the date served for the split (5.1)</td></tr>
+    <tr><th>Leakage</th><td>the whole pipeline</td><td>fitted on <code>X_train</code> only, applied to <code>X_test</code></td><td>fitted on all rides it would know the test-only areas and shrink the spread of the test waits from 2.52 to 1.64 (5.2)</td></tr>
+  </tbody>
+</table>
+  </details>
+  <div class="callout warn"><strong class="callout-title">Common mistake</strong><p>A table of <em>what</em> without <em>why</em>, or reasons that are general knowledge ("scaling helps models") instead of numbers from this dataset. One caveat to mention if asked: the fuel-surcharge zeros are standardized too, which puts all electric cars at \(-2.29\) SD, a separate cluster; that is acceptable because <code>vehicle_electric</code> marks the same rides.</p></div>
+
+  <div class="quiz" data-section="s6"></div>
+</section>
+
+<section id="s7">
+  <h2>Patterns to remember</h2>
+  <p>The five tasks are one workflow seen from five sides. These are the recipes that carry over to any table, and the mistakes that cost the points.</p>
+
+  <h3>The order of operations</h3>
+  <ol class="steps">
+    <li><strong>Read</strong> with the right marker, then count the gaps per column.</li>
+    <li><strong>Explain</strong> each gap: depends on another column (MAR), value does not exist, or no pattern (MCAR).</li>
+    <li><strong>Drop</strong> rows without the target; keep the rest.</li>
+    <li><strong>Split</strong> (by time when the model predicts the future).</li>
+    <li><strong>Judge</strong> unusual values with other columns <em>before</em> any fill that learns from them.</li>
+    <li><strong>Fit</strong> fills, encoders and scalers on the training rides inside one pipeline; <strong>apply</strong> to the test rides.</li>
+    <li><strong>Write</strong> every decision with its number.</li>
+  </ol>
+
+  <h3>Which treatment for which situation</h3>
+  <table class="tbl compact">
+    <thead><tr><th>Situation</th><th>Treatment</th></tr></thead>
+    <tbody>
+      <tr><td>MCAR label</td><td><code>SimpleImputer(strategy="most_frequent")</code></td></tr>
+      <tr><td>MCAR skewed number</td><td><code>SimpleImputer(strategy="median")</code></td></tr>
+      <tr><td>value does not exist</td><td><code>SimpleImputer(strategy="constant", fill_value=0)</code>, no indicator when another column records why</td></tr>
+      <tr><td>MAR number with related columns</td><td><code>IterativeImputer(random_state=SEED)</code> or <code>KNNImputer</code> on standardized columns, plus <code>MissingIndicator</code> if the absence carries information</td></tr>
+      <tr><td>gaps in a daily series</td><td><code>asfreq("D")</code>, <code>interpolate(method="time", limit=3, limit_area="inside")</code></td></tr>
+      <tr><td>flagged value that contradicts other columns</td><td>error: repair with a fixed rule (set missing, refill)</td></tr>
+      <tr><td>flagged value that other columns confirm</td><td>genuine: keep</td></tr>
+      <tr><td>ordered label</td><td><code>OrdinalEncoder(categories=[order])</code></td></tr>
+      <tr><td>unordered label, few levels</td><td><code>OneHotEncoder(drop="if_binary", handle_unknown="ignore")</code></td></tr>
+      <tr><td>label with many rare levels</td><td>frequency encoding learned on the training rides</td></tr>
+      <tr><td>two populations behind the skew</td><td><code>RobustScaler</code></td></tr>
+      <tr><td>right tail, strictly positive / with zeros</td><td>Box-Cox / Yeo-Johnson</td></tr>
+    </tbody>
+  </table>
+
+  <div class="callout exam"><strong class="callout-title">Mistakes that lose points</strong>
+    <ul>
+      <li>Computing any median, mean, share, percentile or scale on all rides (leak).</li>
+      <li>Deleting gaps without checking who disappears; filling the target.</li>
+      <li>Reporting a number without the decision, or a decision without the number.</li>
+      <li>Calling a flagged value an error (or genuine) without evidence from another column.</li>
+      <li>Treating "no significant p-value" as proof of MCAR, or an uncorrected p of 0.016 among twelve tests as proof of dependence.</li>
+      <li>Alphabetical ordinal codes; one-hot on a 26-level label; Box-Cox on zeros.</li>
+      <li>Forgetting that <code>drop="if_binary"</code> makes 10, not 11 or 12, columns here.</li>
+    </ul></div>
+
+  <details class="reveal"><summary>Self-check: a new ride arrives from an area the model has never seen. What does each encoder do?</summary>
+    <p>The frequency encoder gives it a share of 0 (via <code>fillna(0)</code>), one-hot with <code>handle_unknown="ignore"</code> gives all zeros, and a plain one-hot without it raises an error. A fitted ordinal encoder with fixed categories would also raise an error for an unknown traffic level.</p>
+  </details>
+
+  <div class="quiz" data-section="s7"></div>
+</section>
+
+
+</main>
+<script src="../assets/manifest.js"></script>
+<script src="../assets/app.js"></script>
+<script>
+VNP.onReady(function () {
+  const S = VNP.stats;
+  const ROWS = ["h00010","p00000","h00000","a00000","h00000","a00010","h10000","p10000","h01000","p00000","h01000","h00000","a00000","a00010","a00000","p00000","h00000","h00000","h00000","h00000","p00000","h00000","p00010","a00000","h01000","a00000","p00010","p01000","h01000","p00000","p00000","h10000","a00000","a00000","h01000","a00000","h00000","h00000","h00000","h01000","h00000","p00000","p00000","p00000","p00000","p00000","h00000","p01000","p00000","h00000","a00010","p00011","h01000","h00000","p00000","h01110","p00000","h00000","h01000","a00010","p00010","p00000","p00000","p00000","p00000","p10110","h00000","h00000","p00100","h01000","p00000","a01000","a00000","a00000","h00000","p00000","p00000","p10100","h00000","p00000","h00000","h01000","h00000","h01000","p00010","a00000","p00000","h00000","h01000","h01010","h00000","h01000","h00000","h01000","p00000","a00000","a10000","h00000","a00000","p00000","a00000","h00000","h00100","h01100","h00010","a00000","a00000","a00000","h00100","p00000","a10000","p00000","p00000","a00000","p00000","a00000","a00000","h00010","h10000","p00000","h01000","h01010","h00000","a00000","h00010","h00000","h00000","a00000","h01000","h00000","h00000","h01000","p00000","p00010","p00010","p00000","h00000","a00010","p00010","h00001","p00000","p00000","h00000","h01000","p00000","p00100","h01001","a10000","h10000","p00000","p00001","h00000","h00000","h01000","a00000","p00000","a00000","h00000","p00000","a00000","h00000","h11000","p00000","a01000","h00000","p00000","p00000","p00000","h01100","p00000","h01000","p00010","a00100","p00000","p00000","h01010","h01000","h00000","h00000","p00010","h00000","h01000","h00000","h00000","p00000","h00000","h00000","h00010","h00000","a00000","a00100","a00000","h01000","a00100","a00000","h01010","a00100","p00000","a00000","h01000","p00000","p00001","h00000","a00000","p00000","a00000","p00000","a00000","a00000","h11000","h00010","p00000","h00000","a00000","h00000","h00000","h01000","h01000","p10010","h01000","a00100","a00000","h00000","h00000","p00000","h00010","h01000","h01000","h11000","h01000","a00000","h01000","p00000","h00000","h00000","h00010","a00001","h01000","a00000","p00000","h01010","h01010","a00000","h01000","a00000","p00000","h01000","h00000","p00000","h00000","h01000","a00000","h00100","a00000","p00010","p00000","p00000","a00000","p00000","h01000","a00000","p00000","h01100","p00000","p00000","a00010","a00000","h01000","h00000","h00000","p00000","a00000","p00000","h00000","a00000","a00100","h00000","a00000","h00000","h01010","p00000","a00000","h01000","p00000","p00000","h00010","h10000","h00000","h00000","p00000","h00000","a00010","a00000","a00000","h00000","a00000","p00010","p00000","a00010","p00000","a00010","a00000","h01000","a00010","h00000","a00000","a00000","h00100","h00000","h00000","h00010","p00000","p00001","a00000","a00100","a00000","p00000","p00000","a00000","a00000","p10000","h00000","a00000","a00000","a00000","h00000","p00100","a00000","a00000","a00000","p00001","p00010","p00000","a00000","p00000","p00000","a00000","a00100","a00000","p00000","h00010","p00100","p00000","p00010","h00000","h01000","p00000","a00100","a10000","p00000","p00000","h00000","p00010","h10000","a00000","a00010","h00000","h00000","h01000","p00000","p00000","a00000","h00000","p00100","h00000","h01010","h01000","a00000","p00000","p00000","a00000","a00000","p00000","h10000","a00000","a00000","h00000","p00000","h01000","a00100","h01000","a00000","h01000","a00000","a00000","a00010","a00000","h00000","a10000","h00010","h01000","h00000","a00100","h00000","h01000","a00000","p00000","a00000","h00000","h00010"];
+  const W2 = {"mean":349.4736842105263,"median":260.0,"gmedian":{"city":260.0,"intercity":3000.0},"gmean":{"city":268.42391304347825,"intercity":2835.0},"rec":[[84005,"c",260.0,264.0,249.7],[84010,"c",210.0,238.0,174.6],[84015,"c",210.0,246.0,218.2],[84020,"c",300.0,272.0,383.9],[84030,"c",310.0,236.0,315.7],[84045,"c",270.0,954.0,288.3],[84050,"c",200.0,230.0,184.7],[84055,"c",220.0,226.0,274.8],[84060,"c",320.0,242.0,244.4],[84065,"c",330.0,254.0,423.8],[84075,"c",270.0,294.0,269.2],[84080,"c",210.0,264.0,142.0],[84085,"c",200.0,270.0,135.2],[84095,"c",240.0,364.0,627.0],[84100,"c",330.0,266.0,300.5],[84105,"c",230.0,268.0,235.4],[84110,"c",200.0,254.0,228.5],[84115,"c",210.0,264.0,212.0],[84120,"c",250.0,250.0,196.7],[84125,"c",350.0,324.0,427.6],[84130,"c",430.0,308.0,526.0],[84135,"i",2160.0,2618.0,2067.9],[84145,"i",2270.0,1996.0,2205.5],[84150,"c",240.0,368.0,686.6],[84155,"c",300.0,310.0,385.7],[84160,"c",280.0,266.0,321.6],[84165,"c",330.0,264.0,389.7],[84170,"c",290.0,266.0,196.9],[84175,"c",270.0,256.0,295.8],[84180,"i",1100.0,336.0,1003.1],[84185,"c",240.0,240.0,728.4],[84190,"c",300.0,244.0,311.2],[84195,"c",210.0,240.0,160.4],[84205,"c",230.0,268.0,278.8],[84215,"c",460.0,294.0,529.6],[84225,"c",310.0,280.0,385.4],[84235,"c",200.0,234.0,220.4],[84240,"c",220.0,294.0,224.8],[84245,"c",180.0,228.0,85.2],[84250,"c",240.0,304.0,206.7],[84255,"c",270.0,280.0,342.2],[84265,"c",220.0,246.0,260.8],[84270,"c",200.0,216.0,105.7],[84275,"c",380.0,238.0,410.1],[84285,"i",4250.0,3150.0,4195.1],[84290,"c",270.0,276.0,309.0],[84295,"c",320.0,330.0,395.7],[84300,"c",180.0,234.0,24.9]]};
+  const W3 = {"train":[7,2,6,4,5,5,6,6,4,7,3,6,2,4,12,6,4,8,4,4,3,8,5,5,3,6,7,5,4,4,3,7,5,4,8,3,5,5,4,5,5,7,5,7,8,7,4,6,4,5,3,5,4,7,3,9,8,5,6,3,3,3,4,5,3,7,3,1,12,8,3,5,3,8,4,5,7,5,9,3,3,9,6,5,7,5,4,7,2,5,5,5,5,6,6,4,4,3,12,6,6,7,2,5,5,3,3,5,5,4,9,2,4,6,4,8,5,12,7,4,9,5,5,6,3,3,4,6,5,5,5,4,5,3,9,10,7,4,5,6,4,8,6,6,8,7,4,2,2,5,11,4,5,5,4,3,12,4,7,5,3,9,5,5,5,3,9,3,9,5,3,6,2,9,5,3,5,7,5,4,6,4,6,4,4,7,15,8,6,4,7,9,5,7,4,5,4,7,4,3,9,3,3,6,3,14,12,10,3,3,5,2,7,2,7,6,3,13,5,8,2,3,5,3,4,4,7,12,1,3,5,11,4,4,5,7,3,8,6,3,7,5,8,7,7,4,3,3,3,8,3,4,7,3,7,6,3,2,9,8,5,2,5,4,3,15,3,8,6,3,4,3,5,4,3,5,4],"test":[4,5,7,9,5,24,7,7,25,2,3,3,4,8,3,4,6,5,10,7,30,8,5,2,7,2,11,3,4,4,10,3,4,5,6,5,5,5,8,2,10,2,4,8,2,4,5,3,6,32,5,26,3,3,4,8,4,4,4,2,4,3,9,4,4,3,5,8,6,4,4,9,2,7,6,6,7,4,3,3,7,12,10,4,30,3,11,12,4]};
+
+  /* ---------- w-missing ---------- */
+  (function () {
+    const cols = ['payment', 'fare', 'wait_min', 'fuel_surcharge', 'rating'];
+    const rate = cols.map((c, i) => 100 * ROWS.filter(r => r[1 + i] === '1').length / ROWS.length);
+    const hailAll = 100 * ROWS.filter(r => r[0] === 'h').length / ROWS.length;
+    const el0 = document.querySelector('#w-missing');
+    const plot = VNP.plot(el0.querySelector('.plot-host'), { w: 640, h: 230, x: [-0.6, 4.6], y: [0, 20],
+      xticks: [0, 1, 2, 3, 4], xfmt: v => cols[Math.round(v)] || '', ylabel: 'rides with a gap (%)', yticks: 4 });
+    VNP.widget('#w-missing', function (v, el) {
+      const on = cols.map(c => !!v[c]);
+      const kept = ROWS.filter(r => !on.some((o, i) => o && r[1 + i] === '1'));
+      const hailKept = kept.length ? 100 * kept.filter(r => r[0] === 'h').length / kept.length : 0;
+      plot.clear();
+      plot.bars(rate.map((rt, i) => [i - 0.35, i + 0.35, rt]), { color: (b, i) => on[i] ? 'var(--c1)' : 'var(--line)', gap: 2 });
+      rate.forEach((rt, i) => plot.text(i, rt + 0.8, VNP.fmt(rt, 1) + '%', { anchor: 'middle', size: 11 }));
+      VNP.out(el, { kept: kept.length }, 0);
+      VNP.out(el, { lost: 100 * (1 - kept.length / ROWS.length), hailAll: hailAll, hailKept: hailKept }, 1);
+    });
+  })();
+
+  /* ---------- w-fill ---------- */
+  (function () {
+    const lg = v => Math.log10(Math.max(v, 1));
+    const ticks = [100, 200, 500, 1000, 2000, 4000].map(lg);
+    const el0 = document.querySelector('#w-fill');
+    const plot = VNP.plot(el0.querySelector('.plot-host'), { w: 640, h: 330, x: [lg(100), lg(5000)], y: [lg(100), lg(5000)],
+      xticks: ticks, yticks: ticks, xfmt: v => Math.round(Math.pow(10, v)), yfmt: v => Math.round(Math.pow(10, v)),
+      xlabel: 'true fare (den, log scale)', ylabel: 'filled fare (den)' });
+    VNP.widget('#w-fill', function (v, el) {
+      const fill = r => {
+        switch (v.how) {
+          case 'mean': return W2.mean;
+          case 'group': return r[1] === 'c' ? W2.gmedian.city : W2.gmedian.intercity;
+          case 'knn': return r[3];
+          case 'iter': return r[4];
+          default: return W2.median;
+        }
+      };
+      const err = rs => rs.length ? S.mean(rs.map(r => Math.abs(fill(r) - r[2]))) : 0;
+      plot.clear();
+      plot.seg(lg(100), lg(100), lg(5000), lg(5000), { color: 'var(--ink-3)', dash: '5 4' });
+      plot.dots(W2.rec.map(r => [lg(r[2]), lg(fill(r))]), { r: 4.5, color: (p, i) => W2.rec[i][1] === 'i' ? 'var(--c2)' : 'var(--c1)', opacity: 0.8 });
+      const city = W2.rec.filter(r => r[1] === 'c'), inter = W2.rec.filter(r => r[1] === 'i');
+      VNP.out(el, { mae: err(W2.rec), maeCity: err(city), maeInter: err(inter) }, 1);
+    });
+  })();
+
+  /* ---------- w-cap ---------- */
+  (function () {
+    const el0 = document.querySelector('#w-cap');
+    const plot = VNP.plot(el0.querySelector('.plot-host'), { w: 640, h: 250, x: [0, 34], y: [0, 30],
+      xlabel: 'waiting time (min)', ylabel: '% of rides', xticks: 9, yticks: 5 });
+    const clip = (a, lo, hi) => a.map(x => Math.min(hi, Math.max(lo, x)));
+    VNP.widget('#w-cap', function (v, el) {
+      const lo = S.quantile(W3.train, v.p / 100), hi = S.quantile(W3.train, 1 - v.p / 100);
+      const capped = clip(W3.train, lo, hi);
+      const hist = a => S.histogram(a, 34, [0, 34]).map(b => [b[0], b[1], 100 * b[2] / a.length]);
+      plot.clear();
+      plot.bars(hist(W3.train), { color: 'var(--c1)', gap: 1 });
+      if (v.applyTest) plot.dots(hist(W3.test).map(b => [(b[0] + b[1]) / 2, b[2]]), { r: 4, color: 'var(--c2)' });
+      plot.seg(lo, 0, lo, 30, { color: 'var(--ink)', dash: '5 4' });
+      plot.seg(hi, 0, hi, 30, { color: 'var(--ink)', dash: '5 4' });
+      const changed = a => a.filter(x => x < lo || x > hi).length;
+      VNP.out(el, { lo: lo, hi: hi, meanRaw: S.mean(W3.train), meanCap: S.mean(capped), sdRaw: S.sd(W3.train, 0), sdCap: S.sd(capped, 0) }, 2);
+      VNP.out(el, { nTrain: changed(W3.train), nTest: changed(W3.test) }, 0);
+    });
+  })();
+
+  /* ---------- w-leak ---------- */
+  (function () {
+    const el0 = document.querySelector('#w-leak');
+    const plot = VNP.plot(el0.querySelector('.plot-host'), { w: 640, h: 260, x: [-2, 12], y: [0, 30],
+      xlabel: 'test waiting time, standardized (SD units)', ylabel: 'test rides', xticks: 8, yticks: 5 });
+    VNP.widget('#w-leak', function (v, el) {
+      const k = Math.round(v.leak / 100 * W3.test.length);
+      const pool = W3.train.concat(W3.test.slice(0, k));
+      const stat = a => ({ m: S.mean(a), s: S.sd(a, 0), q: S.quantile(a, 0.99) });
+      const H = stat(W3.train), L = stat(pool);
+      const z = st => W3.test.map(w => (w - st.m) / (st.s || 1));
+      const hist = a => S.histogram(a, 56, [-2, 12]);
+      const hh = hist(z(H)), hl = hist(z(L));
+      const top = Math.max(5, Math.max.apply(null, hh.map(b => b[2]).concat(hl.map(b => b[2])))) + 2;
+      plot.domain({ x: [-2, 12], y: [0, top] });
+      plot.clear();
+      plot.bars(hh, { color: 'var(--c1)', gap: 1 });
+      plot.line(hl.map(b => [(b[0] + b[1]) / 2, b[2]]), { color: 'var(--c2)', width: 2.5 });
+      const spread = st => S.sd(z(st), 0), beyond = st => W3.test.filter(w => w > st.q).length;
+      VNP.out(el, { meanH: H.m, sdH: H.s, q99H: H.q, spreadH: spread(H), meanL: L.m, sdL: L.s, q99L: L.q, spreadL: spread(L) }, 2);
+      VNP.out(el, { nH: beyond(H), nL: beyond(L) }, 0);
+    });
+  })();
+
+});
+</script>
+</body>
+</html>

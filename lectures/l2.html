@@ -1,0 +1,975 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>L2 · Acquiring, storing and preparing data — I2DS exam prep</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-page="l2">
+<main class="page">
+
+<header class="page-head">
+  <p class="eyebrow">Lecture 2</p>
+  <h1>Acquiring, storing and preparing data</h1>
+  <p class="lede">From the first byte to a model-ready table: where data come from and whether you may take them, what kind of variable each column is, how files are stored, how to slice, group and join tables in pandas 3, how to clean missing values and outliers, how to encode and scale features, and which legal rules apply.</p>
+</header>
+
+<div class="callout key">
+  <strong class="callout-title">What you must know for the exam</strong>
+  <ul>
+    <li>Compare API, feed and scraping, and decide whether scraping is permitted (checks in a fixed order); name the five Vs.</li>
+    <li>Classify a variable by level of measurement (nominal, ordinal, interval, ratio), list the six data-quality dimensions and reshape a table into tidy form with <code>melt</code>.</li>
+    <li>Explain why columnar storage (Parquet) suits analysis better than CSV.</li>
+    <li>Read pandas code: <code>.loc</code>/<code>.iloc</code>, boolean masks, <code>groupby().agg()</code>, <code>merge(how=, validate=)</code>, row counts after a join of a given cardinality.</li>
+    <li>Copy-on-Write in pandas 3: what changes the original and why chained assignment does nothing.</li>
+    <li>Name the missingness mechanism (MCAR / MAR / MNAR) of a situation and pick a treatment; detect outliers with IQR fences and z-scores (with a calculation) and treat them.</li>
+    <li>Choose an encoding (one-hot, ordinal, binary, date features) and compute standardisation and min-max scaling.</li>
+    <li>Apply GDPR/LPDP (personal data, anonymisation, lawful basis) and data licences (CC0, CC BY, ODbL, CC BY-NC) to a collection task.</li>
+  </ul>
+</div>
+
+<section id="s1">
+  <h2>Data, sources and open data</h2>
+  <p>Everything in this course starts from <strong>data</strong>. Lecture 1 placed <em>acquisition</em> as the second step of the data science process; this section says where data come from and which door to use. <a class="sref" data-p="4-8"></a></p>
+
+  <div class="callout def"><strong class="callout-title">Datum, data, metadata</strong>
+    <p>A <strong>datum</strong> is a recorded value or observation; <strong>data</strong> are collections of such values, interpreted through their <em>context and metadata</em> (data about the data: units, definitions, collection date, licence). The number 2.2 alone means nothing; "temperature in Skopje at 07:00 in °C" makes it data.</p></div>
+
+  <h3>Where data come from</h3>
+  <p>Data originate in <strong>business transactions</strong>, <strong>web and social media</strong>, <strong>sensors and the Internet of Things</strong>, <strong>public open data</strong>, <strong>logs and machine data</strong>, and <strong>text, images and video</strong> (Figure 1 of the lecture). <a class="sref" data-p="5"></a></p>
+
+  <h3>The five Vs</h3>
+  <p>The five Vs are a <em>descriptive framework</em> for large-scale data. They are <strong>not a formal definition and not a size threshold</strong>: nobody can say "data with 3.2 Vs is big data".</p>
+  <table class="tbl">
+    <thead><tr><th>V</th><th>Meaning</th><th>Taxi-data illustration</th></tr></thead>
+    <tbody>
+      <tr><th>Volume</th><td>The amount of data to be stored and processed</td><td>3,475,226 trips in one month</td></tr>
+      <tr><th>Variety</th><td>The diversity of types and structures</td><td>tables, JSON, text, images in one project</td></tr>
+      <tr><th>Velocity</th><td>The rate at which new data arrive</td><td>a trip record every few milliseconds city-wide</td></tr>
+      <tr><th>Veracity</th><td>The degree to which the data can be trusted</td><td>mistyped distances, wrong codes</td></tr>
+      <tr><th>Value</th><td>The use that justifies collecting them</td><td>planning taxi supply by hour</td></tr>
+    </tbody>
+  </table>
+  <div class="callout exam"><strong class="callout-title">Exam trap</strong><p>"Veracity" is about <em>trust</em>, not about "truthfulness of the analyst"; "Variety" is about <em>types/structures</em>, not the number of rows. A question like "customers' reviews arrive as text, photos and star ratings" is Variety; "sensor readings arrive 1,000 times per second" is Velocity.</p></div>
+
+  <h3>Gathering data online: API, feed, scraping</h3>
+  <p>Three channels, in order of preference. <a class="sref" data-p="6"></a></p>
+  <table class="tbl">
+    <thead><tr><th>Channel</th><th>Format</th><th>Python tool</th><th>Properties</th></tr></thead>
+    <tbody>
+      <tr><th>API (web service)</th><td>HTTP request, JSON or XML response</td><td><code>requests</code>, <code>httpx</code></td><td>Documented contract; may need authentication, have rate limits or cost money</td></tr>
+      <tr><th>RSS / Atom feed (news site, blog)</th><td>XML</td><td><code>feedparser</code></td><td>Standard format, commonly the recent items only</td></tr>
+      <tr><th>Web scraping (web page)</th><td>HTML downloaded and parsed</td><td><code>BeautifulSoup</code>, <code>Playwright</code></td><td>Page structure may change; collection <em>and</em> reuse need separate checks</td></tr>
+    </tbody>
+  </table>
+  <p>An API returns structured data under a documented contract, a feed publishes recent items in a standard format, and scraping extracts data from pages written for <em>people</em>. <strong>An API or a download is preferred whenever one exists.</strong> <code>BeautifulSoup</code> parses static HTML; <code>Playwright</code> drives a real browser, needed when a page builds its content with JavaScript.</p>
+
+  <h3>Web scraping: technical, legal and ethical limits</h3>
+  <p>Scraping is considered only when no suitable API, feed or download exists. <strong>Technical accessibility alone does not authorise reuse</strong>: that a page loads in your browser does not mean you may copy and republish it. <a class="sref" data-p="7"></a></p>
+  <figure class="fig">
+    <svg viewBox="0 0 700 330" width="700" role="img" aria-label="Checks before scraping a site, in order">
+      <defs><marker id="ar2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="var(--ink-3)"/></marker></defs>
+      <g font-size="12.5">
+        <rect x="10" y="10" width="190" height="46" rx="8" fill="var(--surface-2)" stroke="var(--line)"/><text x="105" y="29" text-anchor="middle">1. Suitable API, feed</text><text x="105" y="46" text-anchor="middle">or download exists?</text>
+        <rect x="270" y="10" width="170" height="46" rx="8" fill="var(--good-soft)" stroke="var(--good)"/><text x="355" y="38" text-anchor="middle">Preferred channel</text>
+        <rect x="10" y="85" width="190" height="46" rx="8" fill="var(--surface-2)" stroke="var(--line)"/><text x="105" y="104" text-anchor="middle">2. robots.txt excludes</text><text x="105" y="121" text-anchor="middle">the path?</text>
+        <rect x="270" y="85" width="170" height="46" rx="8" fill="var(--bad-soft)" stroke="var(--bad)"/><text x="355" y="113" text-anchor="middle">Collection withheld</text>
+        <rect x="10" y="160" width="190" height="46" rx="8" fill="var(--surface-2)" stroke="var(--line)"/><text x="105" y="179" text-anchor="middle">3. Terms prohibit</text><text x="105" y="196" text-anchor="middle">automated collection?</text>
+        <rect x="270" y="160" width="170" height="46" rx="8" fill="var(--warn-soft)" stroke="var(--warn)"/><text x="355" y="188" text-anchor="middle">Permission required</text>
+        <rect x="10" y="235" width="190" height="46" rx="8" fill="var(--surface-2)" stroke="var(--line)"/><text x="105" y="254" text-anchor="middle">4. Personal data</text><text x="105" y="271" text-anchor="middle">involved?</text>
+        <rect x="270" y="235" width="170" height="46" rx="8" fill="var(--warn-soft)" stroke="var(--warn)"/><text x="355" y="256" text-anchor="middle">Legal basis and</text><text x="355" y="272" text-anchor="middle">minimisation</text>
+        <rect x="500" y="235" width="190" height="46" rx="8" fill="var(--accent-soft)" stroke="var(--accent)"/><text x="595" y="256" text-anchor="middle">Otherwise: scrape politely,</text><text x="595" y="272" text-anchor="middle">record the decision</text>
+      </g>
+      <g stroke="var(--ink-3)" stroke-width="1.6" fill="none" marker-end="url(#ar2)">
+        <line x1="200" y1="33" x2="268" y2="33"/><line x1="200" y1="108" x2="268" y2="108"/><line x1="200" y1="183" x2="268" y2="183"/><line x1="200" y1="258" x2="268" y2="258"/>
+        <line x1="105" y1="56" x2="105" y2="83"/><line x1="105" y1="131" x2="105" y2="158"/><line x1="105" y1="206" x2="105" y2="233"/>
+        <line x1="440" y1="258" x2="498" y2="258" stroke-dasharray="4 3"/>
+      </g>
+      <g font-size="11" fill="var(--ink-3)"><text x="234" y="27" text-anchor="middle">yes</text><text x="234" y="102" text-anchor="middle">yes</text><text x="234" y="177" text-anchor="middle">yes</text><text x="234" y="252" text-anchor="middle">yes</text><text x="116" y="73">no</text><text x="116" y="148">no</text><text x="116" y="223">no</text><text x="468" y="252" text-anchor="middle">no</text></g>
+    </svg>
+    <figcaption>Figure 2 of the lecture, redrawn: every "yes" on the left column ends in a restriction; only when all four answers are "no" is scraping an option.</figcaption>
+  </figure>
+  <ul>
+    <li><strong>robots.txt</strong> (RFC 9309, 2022) states which paths automated clients are <em>requested</em> to avoid. It is a convention, <strong>not an access authorisation</strong>: a path not excluded is not thereby permitted.</li>
+    <li>The <strong>terms of service</strong> may forbid automated collection or reuse.</li>
+    <li>Collecting <strong>personal data</strong> requires a legal basis under the applicable data-protection law.</li>
+    <li><strong>Copyright and database rights</strong> also apply to content that is publicly visible.</li>
+    <li>A <em>compliant scraper</em> limits its request rate, identifies itself (User-Agent) and caches responses (never downloads the same page twice). <strong>The decision is recorded</strong>, so the collection can be justified later.</li>
+  </ul>
+
+  <div class="widget" id="w-scrape">
+    <div class="widget-title">Is this scraping allowed? Walk through the checks</div>
+    <div class="widget-body">
+      <div class="controls"><button class="btn small" type="button" data-action="restart">Restart</button></div>
+      <div class="game-host"></div>
+      <div class="readout"><div class="stat"><b data-out="score"></b><span>score</span></div><div class="stat"><b data-out="prog"></b><span>case</span></div></div>
+      <p class="note">Apply the checks of Figure 2 <em>in order</em>: API first, then robots.txt, then terms, then personal data. The first check that fires decides the outcome.</p>
+    </div>
+  </div>
+
+  <h3>Open data portals and the formats they publish</h3>
+  <p><strong>Open data</strong> may be accessed, used, modified and shared by anyone, under an open licence or applicable public-domain status. <a class="sref" data-p="8"></a></p>
+  <ul>
+    <li><strong>data.europa.eu</strong> is the official portal for European public data and harvests the national portals.</li>
+    <li><strong>data.gov.mk</strong>, the Macedonian national portal, lists 781 data sets (CKAN API, 4 October 2026).</li>
+    <li><strong>World Bank Open Data</strong> and <strong>OECD Data</strong> provide indicators by country and year.</li>
+    <li><strong>Hugging Face</strong> and <strong>Kaggle</strong> host machine-learning data; documentation and reuse terms vary by data set.</li>
+  </ul>
+  <p>The cached format facets of the Macedonian portal are dominated by <strong>CSV (461)</strong> and spreadsheets (<strong>XLSX 451</strong>, XLS 89), then PDF 42, DOC 27, XML 18 and <strong>JSON only 7</strong>. The lesson: public data mostly arrive as flat tables, JSON is uncommon, and PDFs need extraction before analysis. The facet counts may overlap across spellings and formats, so they are <em>not</em> counts of distinct resources.</p>
+
+  <details class="reveal task">
+    <summary>Exam-style task: you need daily air-quality values. The city site has a JSON API (free key, 60 requests/min) and also an HTML table. Which channel and why?</summary>
+    <p>Use the <strong>API</strong>: it is a documented contract with structured output, so there is no HTML parsing, the structure will not silently change, and the terms of use are explicit. Respect the 60 requests/min limit. Scraping the HTML table would be the last resort, to be used only if the API did not provide the data.</p>
+  </details>
+
+  <div class="quiz" data-section="s1"></div>
+</section>
+
+<section id="s2">
+  <h2>Data types, measurement and quality</h2>
+  <p>Once you hold a data set you ask three questions: what <em>shape</em> is it (structured or not), what kind of <em>variable</em> is each column, and how <em>good</em> is it. Then you reshape it so tools can work with it. <a class="sref" data-p="9-15"></a></p>
+
+  <h3>Structured, semi-structured, unstructured</h3>
+  <div class="grid3">
+    <div class="card"><h4>Structured: a table</h4><p>Every record has the same fields, one type per column. Example: <code>id, city, temp</code> rows for Skopje 2.2, Bitola -0.4, Ohrid 3.1, Štip 1.8.</p></div>
+    <div class="card"><h4>Semi-structured: JSON, XML</h4><p>Records carry their <em>own keys</em>; fields may be missing or nested. <code>{"id": 2, "city": "Bitola", "temp": -0.4, "station": {"alt_m": 586}}</code> and <code>{"id": 3, "tags": ["lake"]}</code> in the same file.</p></div>
+    <div class="card"><h4>Unstructured: text and media</h4><p>No predefined analytical fields (a news sentence, an image, audio, video). Structure must be <em>extracted</em>, for example by a language model.</p></div>
+  </div>
+  <p>A <strong>schema</strong> defines field names, types and constraints. Structured data conform to one; semi-structured records carry keys and nesting with optional validation; extracting fields from unstructured data <em>creates</em> a structured representation. <a class="sref" data-p="10"></a></p>
+
+  <h3>Tabular data: observations, variables, dimension</h3>
+  <p>In a table each <strong>row is an observation</strong> of one type of object or event and each <strong>column is a variable</strong> (attribute, feature). The number of variables is the <strong>dimension</strong>. The running example is the <em>NYC yellow-taxi trips of January 2025</em>: 3,475,226 rows and 20 columns, so one row is one trip and the dimension is 20. <a class="sref" data-p="11"></a></p>
+  <div class="callout warn"><strong class="callout-title">Common mistake</strong><p>"Dimension" here is the number of <em>columns</em>, not the number of rows and not the rank of a matrix. The taxi table has dimension 20, not 3,475,226.</p></div>
+
+  <h3>Quantitative and categorical variables</h3>
+  <ul>
+    <li><strong>Quantitative</strong>: numerical, supports arithmetic. <em>Continuous</em> if any value in an interval is possible (trip distance); <em>discrete</em> if only separated values are possible (number of passengers).</li>
+    <li><strong>Categorical</strong>: takes values from a set of labels. Payment type is coded 0-5 in the file, but the <strong>codes are labels and must not be averaged</strong>. An <strong>ordinal</strong> variable has ordered labels (education level).</li>
+  </ul>
+  <p><a class="sref" data-p="12"></a></p>
+
+  <h3>Levels of measurement (Stevens, 1946)</h3>
+  <p>The level of measurement decides which operations and summaries are <em>meaningful</em>. <a class="sref" data-p="13"></a></p>
+  <table class="tbl">
+    <thead><tr><th>Level</th><th>Example</th><th>= ≠</th><th>&lt; &gt;</th><th>+ −</th><th>× ÷</th><th>Central value</th></tr></thead>
+    <tbody>
+      <tr><th>Nominal</th><td>payment type, city</td><td class="good">✓</td><td></td><td></td><td></td><td>mode</td></tr>
+      <tr><th>Ordinal</th><td>education level, rating</td><td class="good">✓</td><td class="good">✓</td><td></td><td></td><td>median</td></tr>
+      <tr><th>Interval</th><td>temperature in °C, year</td><td class="good">✓</td><td class="good">✓</td><td class="good">✓</td><td></td><td>mean</td></tr>
+      <tr><th>Ratio</th><td>distance, duration, count</td><td class="good">✓</td><td class="good">✓</td><td class="good">✓</td><td class="good">✓</td><td>mean, ratios</td></tr>
+    </tbody>
+  </table>
+  <p>Nominal and ordinal are <em>categorical (qualitative)</em>; interval and ratio are <em>quantitative</em>. The key difference between the last two is the <strong>true zero</strong>: 0 m means "no distance", so 10 km is twice 5 km (ratio); 0 °C is just a convention, so <strong>20 °C is not twice as warm as 10 °C</strong> (interval: differences are meaningful, ratios are not). A year is interval for the same reason. Kelvin would be ratio.</p>
+
+  <div class="widget" id="w-level">
+    <div class="widget-title">Level-of-measurement mini-game</div>
+    <div class="widget-body">
+      <div class="controls"><button class="btn small" type="button" data-action="restart">Restart</button></div>
+      <div class="game-host"></div>
+      <div class="readout"><div class="stat"><b data-out="score"></b><span>score</span></div><div class="stat"><b data-out="prog"></b><span>case</span></div></div>
+      <p class="note">Ask two questions: are the values just labels (nominal)? Is there an order (ordinal)? Do differences make sense (interval)? Does zero mean "none" (ratio)?</p>
+    </div>
+  </div>
+
+  <div class="callout exam"><strong class="callout-title">Exam trap</strong><p>Numeric codes are not numbers: payment type 1 = card, 2 = cash is <strong>nominal</strong> even though it is stored as an integer. A star rating 1-5 is <strong>ordinal</strong>: the gap between 1 and 2 stars is not guaranteed to equal the gap between 4 and 5, so the median is the safe summary. A count (passengers) is <strong>ratio</strong> and discrete.</p></div>
+
+  <h3>Dimensions of data quality</h3>
+  <p>Data quality is the <strong>fitness of data for a stated purpose</strong>; it is assessed <em>per dimension</em>, not as one score. Each dimension is checked by a rule that can be counted (share of missing values, of invalid codes, of duplicated keys). The six dimensions follow the UK Government Data Quality Framework (2020). <a class="sref" data-p="14"></a></p>
+  <table class="tbl">
+    <thead><tr><th>Dimension</th><th>Question</th><th>Taxi example</th></tr></thead>
+    <tbody>
+      <tr><th>Completeness</th><td>Required values are present</td><td>passenger count missing</td></tr>
+      <tr><th>Validity</th><td>Values conform to specified types and ranges</td><td>an undefined payment code</td></tr>
+      <tr><th>Accuracy</th><td>Values correspond to the real world</td><td>a mistyped distance</td></tr>
+      <tr><th>Consistency</th><td>Related values agree</td><td>drop-off before pick-up</td></tr>
+      <tr><th>Timeliness</th><td>Data are recent enough for their purpose</td><td>a register updated yearly</td></tr>
+      <tr><th>Uniqueness</th><td>Each entity is represented once</td><td>a trip stored twice</td></tr>
+    </tbody>
+  </table>
+  <p>Mnemonic: <strong>C-V-A-C-T-U</strong>. The dimensions <em>conflict</em>: a timely feed is often less complete than a later, corrected release. Quality problems found during acquisition are recorded with the data so that later analysis can account for them.</p>
+  <div class="callout tip"><strong class="callout-title">Telling validity from accuracy</strong><p><em>Validity</em> can be checked without knowing the truth (an age of -5 or a code 9 that is not in the codebook breaks a rule). <em>Accuracy</em> needs a real-world reference: a distance of 3.2 km that is really 32 km is valid yet inaccurate.</p></div>
+
+  <h3>Reshaping a reporting table into tidy form</h3>
+  <p>Wickham (2014): in <strong>tidy data</strong> (1) each variable is a column, (2) each observation is a row, (3) each type of observational unit is a table. A 3 × 3 report of counts has the <em>day names</em> in its header: <code>Friday</code>, <code>Saturday</code>, <code>Sunday</code> are <em>values</em> of the variable Day, not variables. <a class="sref" data-p="15"></a></p>
+  <div class="grid2">
+    <div>
+      <table class="tbl compact num">
+        <thead><tr><th>Messy</th><th>Friday</th><th>Saturday</th><th>Sunday</th></tr></thead>
+        <tbody><tr><th>Morning</th><td>15</td><td>158</td><td>10</td></tr><tr><th>Afternoon</th><td>2</td><td>90</td><td>20</td></tr><tr><th>Evening</th><td>55</td><td>12</td><td>45</td></tr></tbody>
+      </table>
+    </div>
+    <div>
+      <table class="tbl compact num">
+        <thead><tr><th>Time</th><th>Day</th><th>Number</th></tr></thead>
+        <tbody><tr><td>Morning</td><td>Friday</td><td>15</td></tr><tr><td>Afternoon</td><td>Friday</td><td>2</td></tr><tr><td>Evening</td><td>Friday</td><td>55</td></tr><tr><td>Morning</td><td>Saturday</td><td>158</td></tr><tr><td>…</td><td>…</td><td>…</td></tr><tr><td>Evening</td><td>Sunday</td><td>45</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+  <pre class="code" data-title="melt: header values become a column"><code>tidy = (messy.rename_axis("Time")     # the row index gets the name "Time"
+             .reset_index()            # ... and becomes an ordinary column
+             .melt(id_vars="Time",     # keep this column as is
+                   var_name="Day",     # the old headers go into a column "Day"
+                   value_name="Number"))  # the cell values go into "Number"</code></pre>
+  <pre class="output">        Time       Day  Number
+0    Morning    Friday      15
+1  Afternoon    Friday       2
+2    Evening    Friday      55
+3    Morning  Saturday     158
+4  Afternoon  Saturday      90
+5    Evening  Saturday      12
+6    Morning    Sunday      10
+7  Afternoon    Sunday      20
+8    Evening    Sunday      45</pre>
+  <p>A <code>melt</code> turns header values into a column (wide to long): 3 × 3 cells give 9 rows. Messy tables can also mix several variables in one column or several observational units in one table. <code>pivot</code> reverses the reshape, but only when each Time-Day pair is <strong>unique</strong> (otherwise use <code>pivot_table</code> with an aggregation).</p>
+  <div class="callout example"><strong class="callout-title">Worked example</strong><p>A table has columns <code>city, temp_2023, temp_2024</code> (2 cities). It is not tidy: the year is a variable hidden in the headers. <code>df.melt(id_vars="city", var_name="year", value_name="temp")</code> gives 4 rows with columns <code>city, year, temp</code>.</p></div>
+
+  <details class="reveal task">
+    <summary>Exam-style task: how many rows and columns does <code>messy.reset_index().melt(id_vars="index")</code> return for the 3 × 3 table above?</summary>
+    <p>After <code>reset_index()</code> there are 4 columns (<code>index</code> plus the 3 days). <code>melt</code> keeps <code>index</code> and stacks the other 3 columns for each of the 3 rows: <strong>9 rows and 3 columns</strong> (<code>index</code>, <code>variable</code>, <code>value</code> - the default names when <code>var_name</code>/<code>value_name</code> are omitted).</p>
+  </details>
+
+  <div class="quiz" data-section="s2"></div>
+</section>
+
+<section id="s3">
+  <h2>Storage formats</h2>
+  <p>A table is a logical object; on disk it must be written as a one-dimensional sequence of bytes. <em>Which</em> order you choose decides what is cheap to read. <a class="sref" data-p="16-18"></a></p>
+
+  <h3>Row-oriented and column-oriented storage</h3>
+  <ul>
+    <li><strong>Row-oriented</strong> (CSV, JSON Lines): records are written one after another: <code>1 Skopje 2.2 | 2 Bitola -0.4 | 3 Ohrid 3.1</code>. Good for exchanging or appending whole records.</li>
+    <li><strong>Column-oriented</strong> (Parquet): values are grouped <em>by column</em> (inside a row group): <code>1 2 3 | Skopje Bitola Ohrid | 2.2 -0.4 3.1</code>. A query on <code>temp</code> alone reads one column chunk per row group and <strong>skips the unrelated columns</strong>; similar values next to each other also <em>compress well</em>.</li>
+  </ul>
+  <p>CSV and JSON Lines are row-oriented <em>text</em>; Parquet is columnar <em>binary</em>. <strong>File formats alone do not provide database transactions</strong> (atomic, isolated multi-user updates); that needs a database system. <a class="sref" data-p="17"></a></p>
+
+  <div class="widget" id="w-store">
+    <div class="widget-title">Row vs column storage: which cells must be read?</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Query <select name="q">
+          <option value="avg">average of temp (one column)</option>
+          <option value="row">the full record with id 4 (one row)</option>
+          <option value="two">city and temp of all rows (two columns)</option>
+        </select></label>
+      </div>
+      <div class="store-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="rowread"></b><span>cells read, row-oriented</span></div>
+        <div class="stat"><b data-out="colread"></b><span>cells read, column-oriented</span></div>
+        <div class="stat"><b data-out="rowseek"></b><span>separate regions, row file</span></div>
+        <div class="stat"><b data-out="colseek"></b><span>separate regions, column file</span></div>
+      </div>
+      <p class="note">Highlighted cells are read. Choose "average of temp": the column layout reads one contiguous block, the row layout must walk through the whole file. Choose "full record": now the row layout wins. Analysis mostly asks column questions, which is why Parquet suits it.</p>
+    </div>
+  </div>
+
+  <h3>CSV versus Parquet, measured</h3>
+  <p>The lecture measured the January 2025 taxi file (cached local experiment, 4 October 2026, median of three repetitions, uncontrolled filesystem cache). <a class="sref" data-p="18"></a></p>
+  <div class="grid2">
+    <div>
+      <table class="tbl num">
+        <thead><tr><th>File</th><th>Size (MB)</th></tr></thead>
+        <tbody><tr><th>CSV</th><td>377</td></tr><tr><th>CSV (gzip)</th><td>69</td></tr><tr><th>Parquet (Snappy)</th><td>72</td></tr><tr><th>Parquet (Zstd)</th><td class="good">59</td></tr></tbody>
+      </table>
+    </div>
+    <div>
+      <table class="tbl num">
+        <thead><tr><th>Operation</th><th>Time (s)</th></tr></thead>
+        <tbody><tr><th>pandas: CSV, all columns</th><td class="bad">2.69</td></tr><tr><th>pandas: Parquet, all columns</th><td>0.03</td></tr><tr><th>pandas: Parquet, 3 columns</th><td>0.03</td></tr><tr><th>DuckDB: aggregate on CSV</th><td>0.22</td></tr><tr><th>DuckDB: aggregate on Parquet</th><td class="good">0.01</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+  <p>The CSV is about <strong>6.4 times larger</strong> than Zstd-compressed Parquet (377 MB against about 58-59 MB) and pandas loads it about <strong>91 times more slowly</strong> (2.69 s against 0.03 s). Gzip reduces CSV size but gzip load time was not measured. These ratios come from one experiment and are <strong>not general guarantees</strong>.</p>
+  <div class="callout warn"><strong class="callout-title">Why Parquet is faster</strong><p>(1) <em>Binary and typed</em>: no text parsing, each column has a stored dtype. (2) <em>Columnar</em>: a query reads only the columns it needs (projection). (3) <em>Compression</em>: values of one column are alike (many repeats, small ranges), so they compress well. (4) Row-group statistics allow skipping chunks. CSV is nevertheless <em>human-readable and universal</em>, which is why open portals still publish it.</p></div>
+
+  <details class="reveal task">
+    <summary>Exam-style task: an analyst repeatedly computes the mean fare per hour from a 20-column file. Which format and why?</summary>
+    <p><strong>Parquet.</strong> The query touches only 2 of 20 columns (pickup time and fare). A columnar file reads just those column chunks, while CSV must parse every character of every row. Parquet is also smaller (compression) and keeps dtypes, so no re-parsing of dates and numbers.</p>
+  </details>
+
+  <div class="quiz" data-section="s3"></div>
+</section>
+
+<section id="s4">
+  <h2>Working with tables in pandas</h2>
+  <p>All code in this lecture runs on <strong>pandas 3</strong> (3.0.6 in the course environment). The data are the January 2025 yellow-taxi trips. <a class="sref" data-p="19-26"></a></p>
+
+  <h3>The DataFrame: index, columns, dtypes</h3>
+  <pre class="code" data-title="load and inspect"><code>trips = pd.read_parquet("yellow_tripdata_2025-01.parquet")
+trips.shape      # (3475226, 20)  rows x columns
+trips.dtypes     # one dtype per column
+trips.info()     # dtypes, non-null counts, memory (about 517 MB here)</code></pre>
+  <ul>
+    <li>A <strong>DataFrame</strong> is a table of labelled columns sharing one <strong>index</strong> (row labels; here a <code>RangeIndex</code> 0 … 3,475,225). Each column is a <strong>Series</strong> of a single dtype: <code>datetime64[us]</code> for pick-up time, <code>int32</code> for zone ids, <code>float64</code> for fares, <code>str</code> for text.</li>
+    <li><strong>pandas 3: the default string dtype <code>str</code></strong> (PyArrow-backed when installed) replaces the old generic <code>object</code> columns for text. Missing text is <code>NaN</code>: 540,149 <code>store_and_fwd_flag</code> values are missing.</li>
+    <li><strong>pandas 3: Copy-on-Write</strong>: every selection behaves as a copy; changing it never changes <code>trips</code>. The original is changed only by writing to it directly, e.g. <code>trips.loc[mask, "fare_amount"] = 0</code>. Details in section 5.</li>
+  </ul>
+  <p><a class="sref" data-p="20"></a></p>
+
+  <h3>Selecting rows and columns: masks, <code>.loc</code>, <code>.iloc</code>, <code>.query</code></h3>
+  <pre class="code" data-title="the lecture's JFK example"><code>cols = ["tpep_pickup_datetime", "trip_distance", "fare_amount", "tip_amount"]
+# zone 132 is JFK Airport; payment type 1 is a credit card
+mask = (trips["PULocationID"] == 132) &amp; (trips["payment_type"] == 1)
+jfk  = trips.loc[mask, cols]        # rows by mask, columns by label
+
+same = trips.query("PULocationID == 132 and payment_type == 1")[cols]
+jfk.equals(same), len(jfk)          # (True, 101313)</code></pre>
+  <p>101,313 of 3,475,226 trips (2.9 %) are card-paid pick-ups at JFK. The result keeps the <strong>original row labels</strong> (86, 93, 215 …), so every row can be traced back. <a class="sref" data-p="21"></a></p>
+  <ul>
+    <li>A comparison on a column returns a <strong>boolean mask</strong>: one True/False per row, aligned on the index.</li>
+    <li>Combine masks with <code>&amp;</code>, <code>|</code>, <code>~</code> (not <code>and</code>/<code>or</code>), and <strong>parenthesise each comparison</strong>: <code>&amp;</code> binds tighter than <code>==</code>, so <code>trips.zone == 132 &amp; trips.pay == 1</code> fails with "The truth value of a Series is ambiguous".</li>
+    <li><code>.loc[rows, columns]</code> selects by <em>label</em> (a label slice <code>"b":"d"</code> includes <strong>both ends</strong>); <code>.iloc[rows, columns]</code> selects by <em>integer position</em> (<code>1:3</code> excludes 3, like Python).</li>
+    <li><code>.query("...")</code> writes the same filter as one string.</li>
+  </ul>
+  <pre class="code" data-title="small table, verified with pandas 3"><code>df = pd.DataFrame({"city": ["Skopje", "Bitola", "Ohrid", "Skopje", "Bitola"],
+                   "age":  [34, 41, 29, 23, 52],
+                   "inc":  [900, 700, 650, 500, 1100]}, index=list("abcde"))
+df.loc[df.age &gt; 30, "city"].tolist()      # ['Skopje', 'Bitola', 'Bitola']
+df.iloc[1:3, 0:2]                          # rows b, c ; columns city, age
+df.loc["b":"d", "age"].tolist()            # [41, 29, 23]  (label slice: end included)
+df[(df.age &gt; 25) &amp; (df.inc &gt;= 700)].index.tolist()   # ['a', 'b', 'e']
+df.query("age &lt; 30 or inc &gt; 1000").index.tolist()   # ['c', 'd', 'e']</code></pre>
+
+  <h3>Grouping with <code>groupby</code>: split, apply, combine</h3>
+  <pre class="code" data-title="trips and mean fare by hour"><code>t = trips["tpep_pickup_datetime"]
+jan = trips[(t &gt;= "2025-01-01") &amp; (t &lt; "2025-02-01")
+            &amp; (trips["fare_amount"] &gt; 0)]          # half-open interval: all of January
+by_hour = (jan.groupby(t.dt.hour.rename("pickup_hour"))
+              .agg(trip_count=("fare_amount", "size"),
+                   mean_fare =("fare_amount", "mean")))
+by_hour.round(2)                                    # 24 rows</code></pre>
+  <table class="tbl compact num"><thead><tr><th>pickup_hour</th><th>trip_count</th><th>mean_fare</th></tr></thead>
+    <tbody><tr><td>0</td><td>87,781</td><td>18.96</td></tr><tr><td>1</td><td>60,517</td><td>17.35</td></tr><tr><td>2</td><td>41,018</td><td>16.58</td></tr><tr><td>…</td><td>…</td><td>…</td></tr><tr><td>18</td><td>253,925</td><td>16.70</td></tr></tbody></table>
+  <p>The result has <strong>one row per group</strong> (24 hours) built from 3,329,688 rows. <code>size</code> counts rows (including missing fares); <code>count</code> counts non-missing; <code>mean</code> skips missing values. The <code>.dt</code> accessor extracts the hour from the datetime column. Trips peak at <strong>18:00 (254 thousand)</strong>, the minimum is at 4:00 (19 thousand), and the mean fare is highest at 5:00 ($25.70) - the chart does not establish why. <a class="sref" data-p="22-23"></a></p>
+  <div class="callout tip"><strong class="callout-title">size vs count</strong><p>For a group with fares <code>[10.0, NaN]</code>: <code>size</code> = 2, <code>count</code> = 1, <code>mean</code> = 10.0. Also: <strong><code>groupby</code> drops rows whose key is missing</strong> (by default <code>dropna=True</code>). In the lecture, 1,285 trips from zone 265 ("Outside of NYC") have no borough, so they vanish from the <code>groupby("Borough")</code> table.</p></div>
+
+  <h3>Combining tables: <code>merge</code> and <code>concat</code></h3>
+  <pre class="code" data-title="merge on a key, concat along the rows"><code>pd.merge(orders, regions, on="Client", how="left", indicator=True)
+pd.concat([jan, feb], ignore_index=True)</code></pre>
+  <table class="tbl compact"><thead><tr><th>Client</th><th>Item</th><th>Month</th><th>Region</th><th>_merge</th></tr></thead>
+    <tbody><tr><td>John Doe</td><td>Coca-Cola</td><td>January</td><td>NY</td><td>both</td></tr><tr><td>Jackie Qi</td><td>Pepsi-Cola</td><td>January</td><td>NC</td><td>both</td></tr><tr><td>Ana Ilievska</td><td>Fanta</td><td>January</td><td>NaN</td><td>left_only</td></tr></tbody></table>
+  <ul>
+    <li><code>merge</code> combines <em>columns</em> of two tables on matching key values. <code>how=</code> decides which unmatched rows survive: <strong>inner</strong> only matches (here 2 rows), <strong>left</strong> all left rows (Ana kept, Region NaN), <strong>right</strong> all right rows, <strong>outer</strong> all rows of both. <code>indicator=True</code> adds <code>_merge</code> with <code>both</code> / <code>left_only</code> / <code>right_only</code>.</li>
+    <li><code>concat</code> <em>appends rows</em> of frames and aligns them by <strong>column name</strong>; a column missing in one frame is filled with NaN; <code>ignore_index=True</code> renumbers rows 0 … n-1.</li>
+  </ul>
+  <p><a class="sref" data-p="24"></a></p>
+
+  <h3>Merging trips with the zone lookup: <code>validate</code> and <code>indicator</code></h3>
+  <pre class="code"><code>zones = pd.read_csv("taxi_zone_lookup.csv")      # one row per zone
+zones["LocationID"].is_unique                    # True
+m = jan.merge(zones, how="left",
+              left_on="PULocationID", right_on="LocationID",
+              validate="many_to_one", indicator=True)
+len(jan), len(m), m["_merge"].value_counts()</code></pre>
+  <pre class="output">True; (3329688, 3329688); both 3329688, left_only 0</pre>
+  <ul>
+    <li><code>validate="many_to_one"</code> checks that every key is <strong>unique in the lookup (right) table</strong> before merging. If zone 132 were listed twice, pandas stops with <code>MergeError: Merge keys are not unique in right dataset</code> instead of silently duplicating trips.</li>
+    <li>A left merge with a many-to-one lookup <strong>keeps the row count</strong>: 3,329,688 before and after, all matched, 0 left-only.</li>
+  </ul>
+  <p>Borough sizes and mean fares: Manhattan 2,968,216 trips (mean $14.79), Queens 278,222 ($53.35, JFK and LaGuardia), Brooklyn 59,523 ($26.60), Bronx 13,813 ($30.18). <a class="sref" data-p="25"></a></p>
+
+  <h3>Join cardinality and duplicated measures</h3>
+  <p>The cardinality of a join is determined by how many times each key occurs on each side. <a class="sref" data-p="26"></a></p>
+  <table class="tbl compact"><thead><tr><th>validate=</th><th>Left keys</th><th>Right keys</th><th>Typical use</th></tr></thead>
+    <tbody><tr><th>one_to_one</th><td>unique</td><td>unique</td><td>two tables about the same entities</td></tr><tr><th>one_to_many</th><td>unique</td><td>repeated allowed</td><td>customers to orders</td></tr><tr><th>many_to_one</th><td>repeated allowed</td><td>unique</td><td>trips to zone lookup</td></tr><tr><th>many_to_many</th><td>any</td><td>any</td><td>rarely wanted; rows multiply</td></tr></tbody></table>
+  <div class="formula">\[ \text{rows for key } k = n_L(k)\cdot n_R(k) \]<span class="cap">A key that occurs \(n_L\) times on the left and \(n_R\) times on the right produces \(n_L \cdot n_R\) result rows (inner part); inner = sum over matched keys, left adds the unmatched left rows, right the unmatched right rows, outer both.</span></div>
+  <div class="callout example"><strong class="callout-title">Lecture example: duplicated measures</strong>
+    <p>Left table <code>T1 fare 10, T2 fare 20</code>; the tag table has T1 twice (<code>airport</code>, <code>card</code>). After a left join the result has 3 rows: T1/airport, T1/card, T2/NaN. <code>sum(fare)</code> changes from <strong>30 to 40</strong>, because T1's fare of 10 is counted twice. The tag table was one-to-many from the fare table's point of view, so joining then summing a left-table measure is wrong.</p></div>
+  <pre class="code"><code>f  = pd.DataFrame({"trip_id": ["T1", "T2"], "fare": [10, 20]})
+tg = pd.DataFrame({"trip_id": ["T1", "T1"], "tag": ["airport", "card"]})
+f.merge(tg, how="left", on="trip_id")["fare"].sum()          # 40, not 30
+f.merge(tg, on="trip_id", validate="one_to_one")  # MergeError: not unique in right</code></pre>
+  <p>Remedy: check key uniqueness, count unmatched rows and compare row counts <em>before</em> aggregating; or aggregate the many-side first (one row per key), then join.</p>
+
+  <div class="widget" id="w-join">
+    <div class="widget-title">Join explorer: how × cardinality</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Cardinality <select name="card">
+          <option value="11">1:1</option><option value="1m">1:m (right repeats)</option><option value="m1">m:1 (left repeats)</option><option value="mm" selected>m:m</option></select></label>
+        <label>how <select name="how"><option value="inner">inner</option><option value="left" selected>left</option><option value="right">right</option><option value="outer">outer</option></select></label>
+        <label>validate <select name="val"><option value="">none</option><option value="one_to_one">one_to_one</option><option value="one_to_many">one_to_many</option><option value="many_to_one">many_to_one</option><option value="many_to_many">many_to_many</option></select></label>
+      </div>
+      <div class="join-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="nl"></b><span>left rows</span></div>
+        <div class="stat"><b data-out="nr"></b><span>right rows</span></div>
+        <div class="stat"><b data-out="nres"></b><span>result rows</span></div>
+        <div class="stat"><b data-out="sumf"></b><span>sum(fare), left measure</span></div>
+        <div class="stat"><b data-out="vres"></b><span>validate</span></div>
+      </div>
+      <p class="note">Every left row has fare 10. Pick m:m with a left join: key A (2 left x 3 right) gives 6 rows and the fare sum explodes. Then switch validate to many_to_one: pandas refuses. With m:1 and a left join the row count equals the left row count: the safe lookup pattern.</p>
+    </div>
+  </div>
+
+  <details class="reveal task">
+    <summary>Exam-style task: left has keys [1, 1, 2, 3], right has keys [1, 1, 1, 2, 4]. How many rows does each join return?</summary>
+    <p>Key 1: 2 × 3 = 6 rows; key 2: 1 × 1 = 1 row; key 3 only left; key 4 only right. <strong>inner = 7, left = 7 + 1 = 8, right = 7 + 1 = 8, outer = 7 + 1 + 1 = 9</strong> (verified with pandas).</p>
+  </details>
+  <details class="reveal task">
+    <summary>Exam-style task: what do these return? <code>df.iloc[1:3, 0:2]</code> and <code>df.loc["b":"d", "age"]</code> for the 5-row table above.</summary>
+    <p>First: rows at positions 1 and 2 (labels b, c) and columns at positions 0 and 1 (city, age): two rows, two columns. Second: label slice with both ends included, so rows b, c, d: the Series <code>[41, 29, 23]</code>.</p>
+  </details>
+
+  <div class="quiz" data-section="s4"></div>
+</section>
+
+<section id="s5">
+  <h2>Data preparation and cleaning</h2>
+  <p>Preparation sits between acquisition and modelling in the process of Lecture 1, and in practice it takes most of the time. The rule of this section: <strong>every cleaning step is code, replayable on new data</strong>. <a class="sref" data-p="27-28"></a></p>
+
+  <h3>Typical errors in raw tabular data</h3>
+  <table class="tbl compact">
+    <thead><tr><th>id</th><th>city</th><th>sex</th><th>age</th><th>Problem in the row</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td class="bad">␣Skopje</td><td>F</td><td>34</td><td>stray whitespace</td></tr>
+      <tr><td>2</td><td class="bad">skopje</td><td class="bad">Female</td><td class="bad">150</td><td>case variant; one fact coded several ways; implausible age</td></tr>
+      <tr><td>3</td><td class="bad">Bitola␣</td><td>M</td><td>41</td><td>trailing whitespace</td></tr>
+      <tr><td>4</td><td class="bad">(empty)</td><td class="bad">male</td><td class="bad">n/a</td><td>missing value; text in a numeric column</td></tr>
+      <tr><td>5</td><td>Ohrid</td><td>F</td><td>29</td><td>fine</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li>An <strong>interpretation error</strong> accepts an implausible value at face value (age 150).</li>
+    <li>An <strong>inconsistency error</strong> records one fact several ways ("F", "Female", "female").</li>
+    <li>Whitespace, case variants and entries such as "n/a" prevent grouping and parsing.</li>
+    <li>A <strong>declared mapping</strong> merges known spelling variants in bulk; each correction is stored as an <em>operation history</em> that can be replayed.</li>
+    <li>A <strong>codebook</strong> lists the allowed values of each column and separates a valid category from an unknown or inapplicable value; automated corrections must not merge genuinely different categories. A <strong>schema</strong> declares names, types and nullability.</li>
+  </ul>
+  <pre class="code" data-title="repeatable cleaning in pandas 3"><code>clean = (df.assign(
+            city = df.city.str.strip().str.title().replace("", np.nan),
+            sex  = df.sex.str.lower().str[0].str.upper(),       # F, Female, male -> F, F, M
+            age  = pd.to_numeric(df.age, errors="coerce"))      # "n/a" -> NaN
+        )
+clean.loc[clean.age &gt; 120, "age"] = np.nan     # implausible -> missing, then decide</code></pre>
+  <pre class="output">   id    city sex   age
+0   1  Skopje   F  34.0
+1   2  Skopje   F   NaN
+2   3  Bitola   M  41.0
+3   4     NaN   M   NaN
+4   5   Ohrid   F  29.0</pre>
+  <p>Note the order: first make text consistent, then convert types, then flag impossible values. <a class="sref" data-p="28"></a></p>
+
+  <h3>Copy-on-Write in pandas 3</h3>
+  <p>Version 3.0 of pandas (21 January 2026) makes Copy-on-Write the <strong>only</strong> mode. <a class="sref" data-p="29"></a></p>
+  <ul>
+    <li><strong>Every subset or derived object behaves as a copy</strong>; changing it never changes the parent (and changing the parent never changes it).</li>
+    <li>The physical copy is <em>deferred until a write</em>, so reads stay cheap. Data sharing is an optimisation, not a promise; CoW defines the observable behaviour.</li>
+    <li><strong>Chained assignment</strong> indexes twice (first a column, then a subset of it); the write reaches a temporary copy, so the table itself does <strong>not</strong> change. pandas 3 raises a <code>ChainedAssignmentError</code> warning.</li>
+    <li>The correct update selects rows <em>and</em> column in one step on the table itself: <code>df.loc[mask, "age"] = 0</code>.</li>
+  </ul>
+  <pre class="code" data-title="verified with pandas 3.0.6"><code>df = pd.DataFrame({"sex": ["F", "M", "F"], "age": [34, 150, 29]})
+mask = df.age &gt; 100
+
+sub = df[["sex", "age"]]
+sub.loc[:, "age"] = 0
+df.age.tolist(), sub.age.tolist()     # ([34, 150, 29], [0, 0, 0])  parent untouched
+
+df["age"][mask] = 0                   # chained: ChainedAssignmentError warning
+df.age.tolist()                       # [34, 150, 29]  nothing changed!
+
+df.loc[mask, "age"] = 0               # one indexing step on df itself
+df.age.tolist()                       # [34, 0, 29]</code></pre>
+  <div class="callout exam"><strong class="callout-title">Exam trap</strong><p>Before pandas 3, <code>df["age"][mask] = 0</code> sometimes worked (and sometimes warned). In pandas 3 it <em>never</em> modifies <code>df</code>. Old tutorials and AI-generated code are therefore reviewed for chained assignment. What changes the original: <code>df.loc[mask, col] = v</code>, <code>df[col] = new_series</code>, <code>df.iloc[...] = v</code>. What does <em>not</em>: assigning into any object obtained by <code>df[...]</code>, <code>df[["a","b"]]</code>, <code>df.query(...)</code> or <code>df.copy()</code>.</p></div>
+
+  <h3>Three mechanisms of missingness</h3>
+  <p>Why a value is missing decides which treatment is valid. <a class="sref" data-p="30"></a></p>
+  <table class="tbl">
+    <thead><tr><th></th><th>MCAR</th><th>MAR</th><th>MNAR</th></tr></thead>
+    <tbody>
+      <tr><th>Name</th><td>Missing completely at random</td><td>Missing at random</td><td>Missing not at random</td></tr>
+      <tr><th>Missingness depends on</th><td>nothing (independent of observed <em>and</em> unobserved values)</td><td><em>observed</em> variables only</td><td>the <em>unobserved</em> value itself (after conditioning on observed variables)</td></tr>
+      <tr><th>Example</th><td>entry lost when a coin lands heads</td><td>younger respondents skip the income question more often</td><td>patients leave a trial because of an unmeasured side effect</td></tr>
+      <tr><th>Complete-case mean</th><td>unbiased (random subsample)</td><td>can be biased: groups unequally represented</td><td>biased, and not fixable by ordinary MAR methods</td></tr>
+      <tr><th>Treatment</th><td>deletion acceptable (information lost)</td><td>imputation or weighting using the observed predictors</td><td>external information, explicit assumptions, sensitivity analysis</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li>MAR cannot be tested from the observed data alone; it is an assumption. A subgroup with <em>no</em> observed incomes lacks overlap: imputing it is extrapolation.</li>
+    <li>Under MNAR the observed data alone do not identify the missing distribution. A <strong>sensitivity analysis</strong> shifts the assumed missing values and reports how conclusions change.</li>
+    <li>A missing-value <em>indicator</em> column alone is not enough for MNAR inference.</li>
+  </ul>
+  <div class="callout tip"><strong class="callout-title">How to decide in an exam</strong><p>Ask "<em>what</em> made the value disappear?" A random accident: MCAR. Something I can see in another column (age, group, device): MAR. The value itself (rich people hide income, sick patients drop out, a sensor saturates above its range): MNAR.</p></div>
+
+  <div class="widget" id="w-miss">
+    <div class="widget-title">Missingness simulator: bias of the observed mean</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Mechanism <select name="mech"><option value="mcar">MCAR (coin flip)</option><option value="mar" selected>MAR (young skip income)</option><option value="mnar">MNAR (high incomes hidden)</option></select></label>
+        <label>Missing rate <input type="range" name="rate" min="0" max="70" step="5" value="30"> <output data-for="rate"></output> %</label>
+        <button class="btn small" type="button" data-action="resample">Resample</button>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="truem"></b><span>true mean income</span></div>
+        <div class="stat"><b data-out="obsm"></b><span>mean of observed (complete cases)</span></div>
+        <div class="stat"><b data-out="bias"></b><span>bias</span></div>
+        <div class="stat"><b data-out="truesd"></b><span>true SD</span></div>
+        <div class="stat"><b data-out="impsd"></b><span>SD after mean imputation</span></div>
+        <div class="stat"><b data-out="nmiss"></b><span>values missing (of 300)</span></div>
+      </div>
+      <p class="note">300 people; income grows with age. Blue dots are observed, pale red dots are missing. MCAR: the bias hovers around 0. MAR and MNAR: the observed mean is biased (MAR bias comes from age, so adjusting for age would fix it; MNAR bias cannot be fixed from the data). In every case mean imputation shrinks the SD.</p>
+    </div>
+  </div>
+
+  <h3>Deletion and mean imputation: baseline methods</h3>
+  <p><a class="sref" data-p="31"></a></p>
+  <ul>
+    <li><strong>Listwise deletion</strong> drops every row containing a gap. MCAR is sufficient for an unbiased complete-case mean. With gaps spread over many columns it can remove most rows even when each column misses few values (10 columns each 10 % missing leaves about \(0.9^{10} \approx 35\,\%\) of rows if independent).</li>
+    <li><strong>Mean imputation</strong> fills a numerical gap with the observed mean of its column (the most frequent value for a categorical column). It keeps the mean but <strong>shrinks the spread</strong>: in the lecture figure, with 26 % of values filled with the column mean, the SD falls from 355 to 302. Covariances and correlations are distorted and ordinary standard errors ignore the imputation uncertainty.</li>
+    <li>Both are baselines against which better imputers are measured. An <strong>all-missing column</strong> has no estimable mean: keep it only with an explicit constant or external information, otherwise drop it.</li>
+  </ul>
+  <div class="callout example"><strong class="callout-title">Worked example</strong><p>Incomes 100, 200, 300 and two missing. Observed mean = 200, SD = 100. Fill both gaps with 200: the five values are 100, 200, 300, 200, 200, mean 200 (unchanged) but SD = 70.7 (shrunk, verified). Imputed points sit exactly at the centre, so they add nothing to the spread.</p></div>
+  <pre class="code" data-title="pandas"><code>d = pd.DataFrame({"g": ["x", "x", "y", None], "v": [1, np.nan, 3, 4]})
+d.isna().sum().tolist()                 # [1, 1]
+d.dropna().shape                        # (2, 2)  listwise deletion
+d.fillna({"v": d["v"].mean()})["v"].tolist()   # [1.0, 2.667, 3.0, 4.0]</code></pre>
+
+  <h3>A decision guide for missing values</h3>
+  <p><a class="sref" data-p="32"></a> Start from the <strong>meaning</strong> of the gap, then the mechanism, then the task:</p>
+  <ol class="steps">
+    <li><strong>Missingness is informative</strong> (the absence itself means something): numerical gap, impute a value <em>plus an indicator column</em>; categorical gap, an explicit "missing" category.</li>
+    <li><strong>Unobserved value</strong>: assess the mechanism. Plausibly MCAR: deletion, reporting the information loss. MNAR: explicit assumptions and sensitivity analysis, not only an indicator.</li>
+    <li><strong>Predictive task</strong>: compare imputation methods <em>within the training folds</em> (fit the imputer on training data only, to avoid leakage). Simple baseline: training-column mean; robust baseline: training-column median; multivariate baseline: kNN or iterative imputation.</li>
+    <li><strong>Time series</strong>: forward fill only when persistence (the last value stays valid) is defensible.</li>
+  </ol>
+
+  <h3>Detecting outliers</h3>
+  <p>An <strong>outlier</strong> is an observation distant from the others, or one produced by a different process. Minima, maxima and distribution plots identify <em>candidate univariate</em> outliers, not every multivariate anomaly. <a class="sref" data-p="33"></a></p>
+  <div class="grid2">
+    <div class="card"><h4>Three-sigma rule (z-score)</h4><div class="formula">\[ z=\frac{x-\bar{x}}{s},\qquad |z|&gt;3 \Rightarrow \text{flag} \]</div><p>Flags values more than 3 standard deviations from the mean. Weakness: extreme values <em>inflate the SD itself</em> and can hide behind it (masking).</p></div>
+    <div class="card"><h4>IQR rule (Tukey fences)</h4><div class="formula">\[ [\,Q_1-1.5\,\mathrm{IQR},\;Q_3+1.5\,\mathrm{IQR}\,],\quad \mathrm{IQR}=Q_3-Q_1 \]</div><p>\(Q_1\), \(Q_3\) are the 25th and 75th percentiles. Based on quartiles, so robust: an outlier does not move its own fence much.</p></div>
+  </div>
+  <p>On the lecture's 304 simulated values the rules flag 4 and 5 points. A flagged point is a <strong>candidate for investigation, not proof of error</strong>. Isolation forests extend detection to many variables at once.</p>
+  <div class="callout example"><strong class="callout-title">Worked example (the seven values of the treatment slide)</strong>
+    <p>Values 2, 3, 4, 5, 6, 10, 100. Quartiles (pandas, linear interpolation): \(Q_1=3.5\), \(Q_3=8\), IQR = 4.5, fences \(3.5-6.75=-3.25\) and \(8+6.75=14.75\): <strong>100 is flagged, 10 is not</strong>. Mean = 18.57, sample SD = 36.0, so \(z_{100}=(100-18.57)/36.0=2.26 &lt; 3\): <strong>the three-sigma rule misses it</strong> because 100 inflated the SD.</p></div>
+  <pre class="code" data-title="both rules in pandas"><code>s = pd.Series([2, 3, 4, 5, 6, 10, 100])
+q1, q3 = s.quantile([0.25, 0.75])           # 3.5, 8.0
+iqr = q3 - q1                                # 4.5
+s[(s &lt; q1 - 1.5 * iqr) | (s &gt; q3 + 1.5 * iqr)]   # only 100
+z = (s - s.mean()) / s.std()                 # sample SD (ddof=1)
+s[z.abs() &gt; 3]                               # empty: z of 100 is 2.26</code></pre>
+
+  <div class="widget" id="w-outlier">
+    <div class="widget-title">Outlier detector: IQR fences against the three-sigma rule</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Extreme value <input type="range" name="top" min="8" max="200" step="1" value="100"> <output data-for="top"></output></label>
+        <label><input type="checkbox" name="two" checked> add a second extreme value (=top - 20)</label>
+        <label><input type="checkbox" name="cap"> cap at upper IQR fence</label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="q"></b><span>Q1 / Q3</span></div>
+        <div class="stat"><b data-out="fence"></b><span>IQR fences</span></div>
+        <div class="stat"><b data-out="sig"></b><span>mean ± 3 SD</span></div>
+        <div class="stat"><b data-out="niqr"></b><span>flagged by IQR</span></div>
+        <div class="stat"><b data-out="nz"></b><span>flagged by z-score</span></div>
+      </div>
+      <p class="note">Base values 2, 3, 4, 5, 6, 10 plus the extreme value(s). Red = flagged. Move the slider: the IQR fence stays put while the mean ± 3 SD band stretches to swallow the outlier. With two extreme values the SD inflates even more and z-scores miss both. Tick "cap" to see winsorisation.</p>
+    </div>
+  </div>
+
+  <h3>Outlier treatment: removal, transformation, capping</h3>
+  <p><a class="sref" data-p="34"></a></p>
+  <table class="tbl compact">
+    <thead><tr><th>Treatment</th><th>Seven values 2, 3, 4, 5, 6, 10, 100 become</th><th>Effect</th></tr></thead>
+    <tbody>
+      <tr><th>Removal</th><td>2, 3, 4, 5, 6, 10</td><td>changes the sample size and <em>who is represented</em>; report it</td></tr>
+      <tr><th>Log transformation</th><td>\(\log_{10}\): 100 maps to 2.00, 10 to 1.00</td><td>compresses large values, keeps all rows</td></tr>
+      <tr><th>Capping (winsorisation) at 10</th><td>2, 3, 4, 5, 6, 10, 10</td><td>changes the recorded distribution, keeps all rows</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><strong>Examine before treating</strong>: it may be a data error, a fraud case or the first member of a new cluster. Anomalies can be the most informative rows.</li>
+    <li>Thresholds such as the cap are <strong>learned on the training data</strong> and reused unchanged on new data.</li>
+    <li>Evaluation keeps valid extreme cases unless the intended population excludes them.</li>
+  </ul>
+
+  <details class="reveal task">
+    <summary>Exam-style task: ages 22, 25, 26, 28, 29, 31, 33, 35, 90. Apply the IQR rule.</summary>
+    <p>Sorted, n = 9. Pandas quantiles: \(Q_1\) at position 0.25·8 = 2 gives 26; \(Q_3\) at position 6 gives 33. IQR = 7. Fences: \(26-10.5=15.5\) and \(33+10.5=43.5\). <strong>90 is the only outlier</strong>; 22 is inside. (With another quartile convention the quartiles can shift slightly; state the one you use.)</p>
+  </details>
+
+  <div class="quiz" data-section="s5"></div>
+</section>
+
+<section id="s6">
+  <h2>Encoding, scaling and the law</h2>
+  <p>Models consume numbers. Encoding turns categories and dates into numbers, scaling puts numbers on comparable ranges, and the law decides whether you were allowed to have the data in the first place. <a class="sref" data-p="35-40"></a></p>
+
+  <h3>Category encoding: integer, one-hot, binary</h3>
+  <p>Nominal categories have no order; ordinal categories do (low &lt; medium &lt; high). Five cities in three encodings: <a class="sref" data-p="35"></a></p>
+  <table class="tbl compact num">
+    <thead><tr><th>city</th><th>integer</th><th>one-hot: Sk Bi Oh Te Pr</th><th>binary b2 b1 b0</th></tr></thead>
+    <tbody>
+      <tr><th>Skopje</th><td>0</td><td>1 0 0 0 0</td><td>0 0 0</td></tr>
+      <tr><th>Bitola</th><td>1</td><td>0 1 0 0 0</td><td>0 0 1</td></tr>
+      <tr><th>Ohrid</th><td>2</td><td>0 0 1 0 0</td><td>0 1 0</td></tr>
+      <tr><th>Tetovo</th><td>3</td><td>0 0 0 1 0</td><td>0 1 1</td></tr>
+      <tr><th>Prilep</th><td>4</td><td>0 0 0 0 1</td><td>1 0 0</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><strong>Integer encoding</strong> maps each category to \(0\ldots n-1\). Right for <em>ordinal</em> features with a <strong>declared order</strong>; for nominal features it invents an order (Ohrid = 2 "greater than" Bitola = 1), and numeric tree splits also impose one.</li>
+    <li><strong>One-hot</strong> creates one binary column per category: \(n\) columns, a single 1 per row. The default for nominal features and linear/distance-based models; no false order.</li>
+    <li><strong>Binary encoding</strong> writes the zero-based code in base 2 using \(\lceil\log_2 n\rceil\) columns (5 cities need 3 bits). Compact, but shared bits create <em>artificial similarities</em> with no meaning.</li>
+    <li><strong>High cardinality</strong> (postal codes): one-hot becomes very wide; use frequency or target encoding.</li>
+    <li>scikit-learn: <code>LabelEncoder</code> encodes <em>targets</em>; <code>OrdinalEncoder</code> encodes <em>feature</em> columns. Decide the policy for unknown categories before applying either.</li>
+  </ul>
+  <pre class="code"><code>pd.get_dummies(df["city"]).columns.tolist()       # ['Bitola', 'Ohrid', 'Skopje']  (alphabetical)
+pd.get_dummies(df["city"], drop_first=True).shape # (5, 2): one column dropped
+OrdinalEncoder().fit_transform(df[["city"]]).ravel()   # [2., 0., 1., 2., 0.]  alphabetical codes</code></pre>
+  <div class="callout warn"><strong class="callout-title">Pitfall</strong><p><code>OrdinalEncoder()</code> numbers categories <em>alphabetically</em> unless you pass <code>categories=[["low","medium","high"]]</code>. For a real ordinal feature, the order must be declared, otherwise high may become 0.</p></div>
+
+  <h3>Proxy encoding and features from dates and times</h3>
+  <p><a class="sref" data-p="36"></a></p>
+  <ul>
+    <li><strong>Proxy encoding</strong> replaces a category by a meaningful number associated with it: a country by its GDP, a city by its coordinates, a category by its frequency.</li>
+    <li>A timestamp is <strong>decomposed</strong> into calendar and clock features. For <code>23-Oct-2023 20:39:18</code> the lecture lists nine: year 2023, month 10, day 23, day of week Monday, day of year 296, weekend 0, hour 20, seconds since 00:00 = 74,358, working hours 0.</li>
+    <li><strong>Elapsed time</strong> since a reference date turns a date into one number.</li>
+    <li><strong>Cyclical features</strong> (hour, month) are encoded as sine and cosine so that 23:00 lies close to 00:00: \(\sin(2\pi h/24),\ \cos(2\pi h/24)\). For \(h=23\): \((-0.259, 0.966)\); for \(h=0\): \((0, 1)\) - near neighbours, whereas the raw numbers 23 and 0 are far apart.</li>
+    <li>Use the relevant <strong>time zone</strong>; holidays and working hours depend on local calendars. Dates recorded <em>after</em> an outcome can leak information unavailable at prediction time.</li>
+  </ul>
+  <pre class="code"><code>t = pd.Timestamp("2023-10-23 20:39:18")
+t.year, t.month, t.day, t.day_name(), t.dayofyear, t.hour   # 2023 10 23 Monday 296 20
+t.hour*3600 + t.minute*60 + t.second                        # 74358</code></pre>
+
+  <h3>Standardisation and normalisation</h3>
+  <p>Features with larger ranges dominate distance-based methods through scale alone: a difference of 500 in income swamps a difference of 20 in age in a Euclidean distance. <a class="sref" data-p="37"></a></p>
+  <div class="grid2">
+    <div class="formula">\[ z=\frac{x-\mu}{\sigma} \]<span class="cap"><strong>Standardisation</strong>: mean 0, SD 1. Not bounded; an outlier stays an outlier (large z).</span></div>
+    <div class="formula">\[ x'=\frac{x-\min}{\max-\min} \]<span class="cap"><strong>Min-max</strong>: maps training values to [0, 1]. One extreme value sets the range, so it is <strong>sensitive to outliers</strong>.</span></div>
+  </div>
+  <ul>
+    <li>Threshold <strong>trees preserve their splits</strong> under strictly monotone rescaling, so they do not need scaling; distance-based (kNN, k-means), gradient-based and regularised models do.</li>
+    <li><strong>Fit the scaler on training rows only</strong>; reuse \(\mu,\sigma\) (or min, max) unchanged on test and production data (<code>fit_transform</code> on train, <code>transform</code> on test).</li>
+    <li>A <strong>constant feature</strong> has \(\sigma=0\); <code>StandardScaler</code> uses scale 1 instead of dividing by zero.</li>
+    <li><code>StandardScaler</code> uses the <em>population</em> SD (divide by \(n\)); <code>Series.std()</code> in pandas divides by \(n-1\). Mind this in calculations.</li>
+  </ul>
+  <div class="callout example"><strong class="callout-title">Worked example</strong>
+    <p>Values 20, 30, 40, 50, 60: \(\mu=40\), \(\sigma=\sqrt{200}=14.14\). z-scores: -1.41, -0.71, 0, 0.71, 1.41. Min-max: 0, 0.25, 0.5, 0.75, 1. Replace 60 by 200: \(\mu=68\), \(\sigma=66.75\), z of the first four values squeeze to -0.72 … -0.27 while 200 gets 1.98; min-max gives 0, 0.056, 0.111, 0.167, 1: the four normal values are crushed into [0, 0.17].</p></div>
+
+  <div class="widget" id="w-scale">
+    <div class="widget-title">Scaling calculator: standardisation vs min-max</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Values (comma-separated) <input type="text" name="vals" value="20, 30, 40, 50, 60" style="width:200px"></label>
+        <label><input type="checkbox" name="out"> replace the last value by an outlier</label>
+        <label>Outlier <input type="range" name="ov" min="70" max="400" step="10" value="200"> <output data-for="ov"></output></label>
+      </div>
+      <div class="scale-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="mu"></b><span>mean μ</span></div>
+        <div class="stat"><b data-out="sd"></b><span>SD σ (divide by n)</span></div>
+        <div class="stat"><b data-out="rng"></b><span>min … max</span></div>
+        <div class="stat"><b data-out="spread"></b><span>min-max range of the non-outlier values</span></div>
+      </div>
+      <p class="note">Type your own list (at least two different numbers). Tick "replace the last value by an outlier" and drag it: the z-scores of the normal points move a little, but under min-max they collapse towards 0 - min-max is outlier-sensitive.</p>
+    </div>
+  </div>
+
+  <h3>Personal data under the GDPR and the Macedonian LPDP</h3>
+  <div class="callout def"><strong class="callout-title">Personal data (GDPR Art. 4(1))</strong>
+    <p>Any information relating to an <strong>identified or identifiable natural person</strong>, who can be identified directly or indirectly, in particular by a name, an identification number, location data or an online identifier. The Macedonian <strong>LPDP</strong> (Official Gazette 42/2020) adopts an equivalent definition.</p></div>
+  <p>A record is personal data when a person can be <strong>singled out, even without a name</strong>: a unique citizen number (EMBG), a licence plate, or a precise trip start and end point. The taxi file publishes <em>zone identifiers</em> rather than precise coordinates, but this alone does <strong>not</strong> establish anonymity. <a class="sref" data-p="39"></a></p>
+  <div class="callout tip"><strong class="callout-title">Standard background (not on the slides, but expected knowledge)</strong>
+    <p><strong>Principles</strong> (Art. 5): lawfulness, fairness and transparency; purpose limitation; data minimisation; accuracy; storage limitation; integrity and confidentiality; accountability. <strong>Lawful bases</strong> (Art. 6): consent, contract, legal obligation, vital interests, public task, legitimate interests. <strong>Anonymised</strong> data (identification no longer reasonably possible) fall outside the GDPR; <strong>pseudonymised</strong> data (identifier replaced by a code, the key kept elsewhere) are still personal data.</p></div>
+
+  <h3>Data licences and the conditions they impose</h3>
+  <table class="tbl compact">
+    <thead><tr><th>Licence</th><th>Reuse and sharing</th><th>Attribution</th><th>Share-alike</th><th>Commercial use</th></tr></thead>
+    <tbody>
+      <tr><th>CC0 1.0 / ODC-PDDL</th><td>Permitted</td><td>Not required</td><td>No</td><td>Permitted</td></tr>
+      <tr><th>CC BY 4.0</th><td>Permitted</td><td>Required</td><td>No</td><td>Permitted</td></tr>
+      <tr><th>ODC-ODbL 1.0</th><td>Permitted</td><td>Required</td><td>Yes, for the database</td><td>Permitted</td></tr>
+      <tr><th>CC BY-NC 4.0</th><td>Non-commercial only</td><td>Required</td><td>No</td><td class="bad">Not permitted</td></tr>
+      <tr><th>No licence stated</th><td>Rights must be checked</td><td>-</td><td>-</td><td>Basis required</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><strong>Facts are not themselves copyrighted</strong>; compilations may attract copyright or database rights.</li>
+    <li>EU Directive 2019/790 Art. 4 concerns text-and-data mining of lawfully accessible material where rights are not expressly reserved; national implementation and Art. 3 also matter.</li>
+    <li><strong>CC BY-NC is restricted, not an open-data licence.</strong> Privacy rights remain independent of the licence: a CC0 file full of personal data is still subject to the GDPR. <a class="sref" data-p="40"></a></li>
+  </ul>
+  <div class="callout exam"><strong class="callout-title">Exam trap</strong><p>"No licence stated" does <em>not</em> mean "free to use": all rights remain with the owner. "Share-alike" (ODbL) means derived <em>databases</em> must be shared under the same terms, not that attribution is dropped.</p></div>
+
+  <details class="reveal task">
+    <summary>Exam-style task: Standardise the value 70 in a training column with mean 50 and SD 10, and min-max scale it if the training min and max are 20 and 120.</summary>
+    <p>\(z=(70-50)/10=2\). Min-max: \((70-20)/(120-20)=0.5\).</p>
+  </details>
+
+  <div class="quiz" data-section="s6"></div>
+</section>
+
+<section id="s7">
+  <h2>Summary and exam checklist</h2>
+  <p>The lecture's eight takeaways, each with the thing you should be able to <em>do</em>. <a class="sref" data-p="41"></a></p>
+  <table class="tbl">
+    <thead><tr><th>Takeaway</th><th>Be able to…</th></tr></thead>
+    <tbody>
+      <tr><th>APIs and downloads first; scraping last, with legal limits</th><td>run through the four checks (API, robots.txt, terms, personal data) and name the outcome</td></tr>
+      <tr><th>Level of measurement decides operations; analysis expects tidy tables</th><td>classify a variable; <code>melt</code> a wide table</td></tr>
+      <tr><th>Parquet is smaller and faster than CSV</th><td>explain columnar layout, projection, compression</td></tr>
+      <tr><th>Grouping is split-apply-combine; check cardinality before summing</th><td>predict row counts after a join; use <code>validate=</code></td></tr>
+      <tr><th>Every cleaning step is code, replayable</th><td>write a chain of <code>assign</code>/<code>.loc</code> steps; avoid chained assignment</td></tr>
+      <tr><th>The missingness mechanism determines the valid treatment</th><td>MCAR / MAR / MNAR, deletion vs imputation, IQR and z-score outliers</td></tr>
+      <tr><th>Encoding and scaling make features usable</th><td>one-hot vs ordinal; compute z and min-max; fit on train only</td></tr>
+      <tr><th>Personal data and licences are part of acquisition</th><td>personal vs anonymised; pick the licence that allows a use</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Final checklist</h3>
+  <ul>
+    <li>Five Vs: Volume, Variety, Velocity, Veracity, Value; descriptive, not a size threshold.</li>
+    <li>Levels: nominal (mode) &lt; ordinal (median) &lt; interval (mean, no ratios) &lt; ratio (true zero).</li>
+    <li>Quality: Completeness, Validity, Accuracy, Consistency, Timeliness, Uniqueness.</li>
+    <li>Tidy: variable = column, observation = row, unit = table.</li>
+    <li>CSV 377 MB vs Parquet Zstd 59 MB; 2.69 s vs 0.03 s.</li>
+    <li>Join rows: \(n_L(k)\cdot n_R(k)\) per key; <code>many_to_one</code> left join keeps the left row count.</li>
+    <li>pandas 3: CoW, <code>str</code> dtype, chained assignment never updates the original.</li>
+    <li>IQR fences \(Q_1-1.5\,IQR\), \(Q_3+1.5\,IQR\); \(|z|&gt;3\); capping, log, removal.</li>
+    <li>\(z=(x-\mu)/\sigma\); \(x'=(x-\min)/(\max-\min)\); fit on training data.</li>
+  </ul>
+
+  <details class="reveal task">
+    <summary>Mixed task 1: classify each variable. (a) Shirt size S/M/L (b) Year of birth (c) Number of children (d) Phone-number prefix 070/071/075 (e) Temperature in kelvin.</summary>
+    <p>(a) ordinal; (b) interval (no true zero; differences meaningful); (c) ratio, discrete; (d) nominal (labels, do not average); (e) ratio (absolute zero).</p>
+  </details>
+  <details class="reveal task">
+    <summary>Mixed task 2: a survey asks for income. Respondents with university degrees refuse more often, degree is recorded for everyone. Mechanism and treatment?</summary>
+    <p>Missingness depends on an <em>observed</em> variable (degree): <strong>MAR</strong>. Complete-case mean is biased; use imputation or weighting that conditions on degree (e.g. group-wise or regression imputation), check overlap, and report the assumption. If instead high earners themselves refused: MNAR, needing sensitivity analysis.</p>
+  </details>
+  <details class="reveal task">
+    <summary>Mixed task 3: a data set under CC BY-NC 4.0 is offered. May a start-up train a paid product on it?</summary>
+    <p>No: CC BY-NC allows <strong>non-commercial</strong> use only, and attribution is required. Permission from the owner or another data set (CC0, CC BY, ODbL with its share-alike duty) would be needed. If it also contained personal data, the GDPR would apply independently.</p>
+  </details>
+
+  <div class="quiz" data-section="s7"></div>
+</section>
+
+</main>
+<script src="../assets/manifest.js"></script>
+<script src="../assets/app.js"></script>
+<script>
+VNP.onReady(function () {
+  const S = VNP.stats;
+  const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+  /* ---------- generic classify game ---------- */
+  function game(sel, items, options) {
+    let i = 0, score = 0, picked = null;
+    VNP.widget(sel, function (v, el, action) {
+      const host = el.querySelector('.game-host');
+      if (action === 'restart' || action === 'init') { i = 0; score = 0; picked = null; }
+      else if (action && action.indexOf('pick-') === 0 && picked === null && i < items.length) {
+        picked = action.slice(5); if (picked === items[i].a) score++;
+      } else if (action === 'next' && picked !== null) { i++; picked = null; }
+      VNP.out(el, { score: score + ' / ' + items.length, prog: Math.min(i + 1, items.length) + ' of ' + items.length });
+      if (i >= items.length) {
+        host.innerHTML = '<p><strong>Finished: ' + score + ' / ' + items.length + ' correct.</strong> ' +
+          (score === items.length ? 'Perfect.' : 'Press Restart and try the ones you missed.') + '</p>';
+        return;
+      }
+      const it = items[i];
+      let h = '<p style="font-size:13px;color:var(--ink-3);margin:0 0 4px">Case ' + (i + 1) + ' of ' + items.length + ' · score ' + score + '</p>';
+      h += '<p style="font-size:16px;margin:0 0 10px"><strong>' + it.t + '</strong></p><div style="display:flex;flex-wrap:wrap;gap:8px">';
+      options.forEach(o => {
+        let st = '';
+        if (picked !== null) { if (o.k === it.a) st = 'border-color:var(--good);background:var(--good-soft);'; else if (o.k === picked) st = 'border-color:var(--bad);background:var(--bad-soft);'; }
+        h += '<button class="btn small" type="button" style="' + st + '" data-action="pick-' + o.k + '"' + (picked !== null ? ' disabled' : '') + '>' + o.l + '</button>';
+      });
+      h += '</div>';
+      if (picked !== null) {
+        h += '<p style="margin:12px 0 8px">' + (picked === it.a ? '<span class="chip good">Correct</span> ' : '<span class="chip bad">Not quite</span> ') + it.why + '</p>' +
+          '<button class="btn small primary" type="button" data-action="next">' + (i === items.length - 1 ? 'See result' : 'Next case') + '</button>';
+      }
+      host.innerHTML = h;
+    });
+  }
+
+  game('#w-scrape', [
+    { t: 'A weather office offers a documented JSON API with a free key. You need daily temperatures.', a: 'api', why: 'A suitable API exists: it is the preferred channel, so you do not scrape.' },
+    { t: 'No API or download. The site\'s robots.txt disallows /prices/ for all bots, and you want that page.', a: 'robots', why: 'A crawler rule excludes the path, so collection is withheld (robots.txt is a request to automated clients, and ignoring it is neither polite nor defensible).' },
+    { t: 'No API. robots.txt allows the page, but the terms of service prohibit automated collection.', a: 'terms', why: 'Terms that prohibit automated collection mean you need permission first; technical accessibility does not authorise reuse.' },
+    { t: 'No API, robots.txt allows it, terms are silent, but the pages list names and photos of private individuals.', a: 'personal', why: 'Personal data are involved: you need a legal basis under the GDPR/LPDP and must minimise what you collect.' },
+    { t: 'A municipality publishes a CSV of public tenders and also shows the same list as HTML pages. You need the list.', a: 'api', why: 'A download exists, so use it instead of parsing HTML.' },
+    { t: 'A public statistics page has no API or download, robots.txt allows it, terms are silent, no personal data.', a: 'ok', why: 'All four checks are clear: scrape politely (limit the request rate, identify yourself, cache) and record the decision.' },
+    { t: 'A forum shows usernames, employers and posts. No API, robots.txt allows it, terms are silent.', a: 'personal', why: 'Usernames with employers can identify persons: personal data, so a legal basis and minimisation are required.' }
+  ], [
+    { k: 'api', l: 'Use the API / download' }, { k: 'robots', l: 'Withhold collection' }, { k: 'terms', l: 'Permission required' },
+    { k: 'personal', l: 'Legal basis + minimisation' }, { k: 'ok', l: 'Scrape politely, record decision' }]);
+
+  game('#w-level', [
+    { t: 'Payment type coded 1 = card, 2 = cash, 3 = no charge', a: 'nom', why: 'Numeric codes are only labels: nominal. Never average them.' },
+    { t: 'Customer rating: 1 to 5 stars', a: 'ord', why: 'Ordered labels without guaranteed equal gaps: ordinal (use the median).' },
+    { t: 'Temperature in degrees Celsius', a: 'int', why: 'Differences are meaningful but 0 °C is not "no temperature": interval. 20 °C is not twice 10 °C.' },
+    { t: 'Trip distance in kilometres', a: 'rat', why: 'True zero (no distance), so ratios make sense: ratio.' },
+    { t: 'City of residence', a: 'nom', why: 'Labels without order: nominal; the central value is the mode.' },
+    { t: 'Education level: primary, secondary, bachelor, master', a: 'ord', why: 'Ordered categories: ordinal.' },
+    { t: 'Calendar year (1999, 2024 …)', a: 'int', why: 'Differences (elapsed years) make sense, but year 0 is a convention, not "no time": interval.' },
+    { t: 'Number of passengers in a taxi', a: 'rat', why: 'A count with a true zero: ratio (and discrete).' },
+    { t: 'Blood group A, B, AB, 0', a: 'nom', why: 'Unordered labels: nominal.' }
+  ], [{ k: 'nom', l: 'Nominal' }, { k: 'ord', l: 'Ordinal' }, { k: 'int', l: 'Interval' }, { k: 'rat', l: 'Ratio' }]);
+
+  /* ---------- row vs column storage ---------- */
+  (function () {
+    const rows = [[1, 'Skopje', 2.2], [2, 'Bitola', -0.4], [3, 'Ohrid', 3.1], [4, 'Štip', 1.8], [5, 'Prilep', 0.9], [6, 'Tetovo', 2.7]];
+    const R = rows.length, C = 3;
+    const need = {
+      avg: (r, c) => c === 2,
+      row: (r, c) => r === 3,
+      two: (r, c) => c === 1 || c === 2 };
+    VNP.widget('#w-store', function (v, el) {
+      const q = need[v.q] ? v.q : 'avg', f = need[q];
+      const mk = (order, scanAll) => {
+        let h = '<div style="display:flex;flex-wrap:wrap;gap:3px;margin:4px 0 10px">', read = 0, regions = 0, prev = false;
+        order.forEach(([r, c]) => {
+          const n = f(r, c); let st, isRead = n || scanAll;
+          if (n) st = 'background:var(--accent-soft);border-color:var(--accent);';
+          else if (scanAll) st = 'background:var(--warn-soft);border-color:var(--warn);';
+          else st = 'opacity:.55;';
+          if (isRead) { read++; if (!prev) regions++; }
+          prev = isRead;
+          h += '<span style="border:1px solid var(--line);border-radius:4px;padding:2px 6px;font:12px var(--mono);' + st + '">' + esc(rows[r][c]) + '</span>';
+        });
+        return { html: h + '</div>', read: read, regions: regions };
+      };
+      const ro = [], co = [];
+      for (let r = 0; r < R; r++) for (let c = 0; c < C; c++) ro.push([r, c]);
+      for (let c = 0; c < C; c++) for (let r = 0; r < R; r++) co.push([r, c]);
+      const a = mk(ro, q !== 'row'), b = mk(co, false);
+      let tbl = '<div style="overflow-x:auto"><table class="tbl compact"><thead><tr><th>id</th><th>city</th><th>temp</th></tr></thead><tbody>';
+      rows.forEach((row, r) => { tbl += '<tr>' + row.map((x, c) => '<td' + (f(r, c) ? ' class="hi"' : '') + '>' + esc(x) + '</td>').join('') + '</tr>'; });
+      tbl += '</tbody></table></div>';
+      el.querySelector('.store-host').innerHTML = '<p style="margin:0 0 4px;font-weight:700;font-size:13px">Logical table (needed cells marked)</p>' + tbl +
+        '<p style="margin:10px 0 0;font-weight:700;font-size:13px">Row-oriented file (CSV): record after record. Orange = scanned but not needed</p>' + a.html +
+        '<p style="margin:0;font-weight:700;font-size:13px">Column-oriented file (Parquet): column after column</p>' + b.html;
+      VNP.out(el, { rowread: a.read + ' / ' + R * C, colread: b.read + ' / ' + R * C, rowseek: a.regions, colseek: b.regions });
+    });
+  })();
+
+  /* ---------- join explorer ---------- */
+  (function () {
+    const sets = {
+      '11': [['A', 'B', 'C'], ['A', 'B', 'D']],
+      '1m': [['A', 'B', 'C'], ['A', 'A', 'B', 'D']],
+      'm1': [['A', 'A', 'B', 'C'], ['A', 'B', 'D']],
+      'mm': [['A', 'A', 'B', 'C'], ['A', 'A', 'A', 'B', 'D']] };
+    const uniq = a => new Set(a).size === a.length;
+    VNP.widget('#w-join', function (v, el) {
+      const [L, Rr] = sets[v.card] || sets.mm;
+      const res = [];
+      const keys = [];
+      L.concat(Rr).forEach(k => { if (keys.indexOf(k) < 0) keys.push(k); });
+      keys.sort();
+      keys.forEach(k => {
+        const li = [], ri = [];
+        L.forEach((x, i) => { if (x === k) li.push(i); });
+        Rr.forEach((x, i) => { if (x === k) ri.push(i); });
+        if (li.length && ri.length) li.forEach(a => ri.forEach(b => res.push({ k: k, l: a, r: b })));
+        else if (li.length && (v.how === 'left' || v.how === 'outer')) li.forEach(a => res.push({ k: k, l: a, r: -1 }));
+        else if (ri.length && (v.how === 'right' || v.how === 'outer')) ri.forEach(b => res.push({ k: k, l: -1, r: b }));
+      });
+      const chip = (t, c) => '<span class="chip ' + (c || '') + '" style="margin:2px">' + t + '</span>';
+      let h = '<p style="margin:0 0 4px;font-size:13px"><strong>Left</strong> (fare 10 each): ' + L.map((k, i) => chip(k + '<sub>' + (i + 1) + '</sub>')).join('') + '</p>';
+      h += '<p style="margin:0 0 8px;font-size:13px"><strong>Right</strong>: ' + Rr.map((k, i) => chip(k + '<sub>' + (i + 1) + '</sub>')).join('') + '</p>';
+      h += '<p style="margin:0 0 4px;font-size:13px"><strong>Result rows</strong> (key: left row · right row):</p><div>';
+      res.forEach(x => { h += chip(x.k + ': ' + (x.l >= 0 ? 'L' + (x.l + 1) : '∅') + ' · ' + (x.r >= 0 ? 'R' + (x.r + 1) : '∅'), x.l < 0 || x.r < 0 ? 'bad' : 'good'); });
+      if (!res.length) h += '<em>no rows</em>';
+      h += '</div>';
+      const withLeft = res.filter(x => x.l >= 0).length;
+      const mult = withLeft > L.length;
+      if (mult) h += '<div class="callout warn" style="margin-top:10px"><strong class="callout-title">Rows multiplied</strong><p>The result has ' + withLeft + ' rows carrying a left fare, but the left table has only ' + L.length + ' rows: sum(fare) is inflated from ' + 10 * L.length + ' to ' + 10 * withLeft + '.</p></div>';
+      el.querySelector('.join-host').innerHTML = h;
+      const lu = uniq(L), ru = uniq(Rr);
+      let vres = 'not checked';
+      if (v.val) {
+        const ok = v.val === 'one_to_one' ? lu && ru : v.val === 'one_to_many' ? lu : v.val === 'many_to_one' ? ru : true;
+        vres = ok ? 'passes' : 'MergeError';
+      }
+      VNP.out(el, { nl: L.length, nr: Rr.length, nres: res.length, sumf: 10 * withLeft, vres: vres });
+    });
+  })();
+
+  /* ---------- missingness simulator ---------- */
+  (function () {
+    const N = 300;
+    let seed = 11, pop = null;
+    const gen = () => {
+      const rng = S.rng(seed), age = [], inc = [], u = [];
+      for (let i = 0; i < N; i++) {
+        const a = 20 + 40 * rng();
+        age.push(a); inc.push(Math.max(100, 300 + 15 * a + 150 * S.randn(rng))); u.push(rng());
+      }
+      const pct = arr => { const idx = arr.map((x, i) => [x, i]).sort((p, q) => p[0] - q[0]); const r = new Array(arr.length); idx.forEach((p, k) => { r[p[1]] = k / (arr.length - 1); }); return r; };
+      pop = { age: age, inc: inc, u: u, pa: pct(age), pi: pct(inc) };
+    };
+    gen();
+    const plot = VNP.plot(document.querySelector('#w-miss .plot-host'), { w: 640, h: 300, x: [15, 65], y: [0, 1900], xlabel: 'age', ylabel: 'income', xticks: 5, yticks: 5 });
+    VNP.widget('#w-miss', function (v, el, action) {
+      if (action === 'resample') { seed = Math.floor(Math.random() * 100000) + 1; gen(); }
+      const r = v.rate / 100, obs = [], mis = [], all = [];
+      for (let i = 0; i < N; i++) {
+        let p = r;
+        if (v.mech === 'mar') p = Math.min(0.95, r * 2 * (1 - pop.pa[i]));
+        else if (v.mech === 'mnar') p = Math.min(0.95, r * 2 * pop.pi[i]);
+        const miss = pop.u[i] < p;
+        (miss ? mis : obs).push([pop.age[i], pop.inc[i]]); all.push(pop.inc[i]);
+      }
+      const tm = S.mean(all), tsd = S.sd(all);
+      const om = obs.length ? S.mean(obs.map(p => p[1])) : NaN;
+      let isd = NaN;
+      if (obs.length > 1) { const filled = obs.map(p => p[1]).concat(mis.map(() => om)); isd = S.sd(filled); }
+      plot.clear();
+      plot.hline(tm, { color: 'var(--ink-3)', dash: '5 4', label: 'true mean' });
+      if (obs.length) plot.hline(om, { color: 'var(--accent)', label: 'observed mean' });
+      plot.dots(mis, { r: 3, color: 'var(--bad)', opacity: .3 });
+      plot.dots(obs, { r: 3, color: 'var(--c1)', opacity: .8 });
+      const f = x => isFinite(x) ? Math.round(x).toString() : 'n/a';
+      VNP.out(el, { truem: f(tm), obsm: f(om), bias: isFinite(om) ? (om - tm >= 0 ? '+' : '') + Math.round(om - tm) : 'n/a', truesd: f(tsd), impsd: f(isd), nmiss: mis.length });
+    });
+  })();
+
+  /* ---------- outlier detector ---------- */
+  (function () {
+    const plot = VNP.plot(document.querySelector('#w-outlier .plot-host'), { w: 640, h: 230, x: [-100, 220], y: [0, 1], xlabel: 'value', yticks: [], xticks: 8 });
+    VNP.widget('#w-outlier', function (v, el) {
+      const data = [2, 3, 4, 5, 6, 10, v.top];
+      if (v.two) data.push(Math.max(1, v.top - 20));
+      const q1 = S.quantile(data, .25), q3 = S.quantile(data, .75), iqr = q3 - q1;
+      const lo = q1 - 1.5 * iqr, hi = q3 + 1.5 * iqr;
+      const m = S.mean(data), sd = S.sd(data);
+      const fz = x => sd > 0 && Math.abs((x - m) / sd) > 3, fi = x => x < lo || x > hi;
+      plot.clear();
+      plot.rect(m - 3 * sd, 0.0, m + 3 * sd, 0.1, { color: 'var(--c3)', opacity: .3 });
+      plot.text(m, 0.14, 'mean ± 3 SD', { anchor: 'middle', size: 11, color: 'var(--ink-2)' });
+      plot.vline(lo, { color: 'var(--bad)', label: 'Q1-1.5 IQR' });
+      plot.vline(hi, { color: 'var(--bad)', label: 'Q3+1.5 IQR' });
+      const pts = data.map((x, i) => [v.cap ? Math.min(x, hi) : x, 0.4 + 0.12 * (i % 3), x]);
+      plot.dots(pts.map(p => [p[0], p[1]]), { r: 5, color: (p, i) => fi(pts[i][2]) ? 'var(--bad)' : fz(pts[i][2]) ? 'var(--warn)' : 'var(--c1)' });
+      const f = VNP.fmt;
+      VNP.out(el, { q: f(q1, 2) + ' / ' + f(q3, 2), fence: f(lo, 2) + ' … ' + f(hi, 2), sig: f(m - 3 * sd, 1) + ' … ' + f(m + 3 * sd, 1), niqr: data.filter(fi).length + ' of ' + data.length, nz: data.filter(fz).length + ' of ' + data.length });
+    });
+  })();
+
+  /* ---------- scaling calculator ---------- */
+  VNP.widget('#w-scale', function (v, el) {
+    let xs = String(v.vals).split(/[,;\s]+/).map(Number).filter(x => isFinite(x) && x === x);
+    const host = el.querySelector('.scale-host');
+    if (String(v.vals).trim() === '' || xs.length < 2) { host.innerHTML = '<p><em>Enter at least two numbers.</em></p>'; VNP.out(el, { mu: 'n/a', sd: 'n/a', rng: 'n/a', spread: 'n/a' }); return; }
+    xs = xs.slice(0, 12);
+    if (v.out) xs[xs.length - 1] = v.ov;
+    const mu = S.mean(xs), sd = S.sd(xs, 0), mn = Math.min.apply(null, xs), mx = Math.max.apply(null, xs);
+    const z = xs.map(x => sd > 0 ? (x - mu) / sd : 0), mm = xs.map(x => mx > mn ? (x - mn) / (mx - mn) : 0);
+    let h = '<div style="overflow-x:auto"><table class="tbl compact num"><thead><tr><th>x</th><th>z = (x-μ)/σ</th><th>min-max</th></tr></thead><tbody>';
+    xs.forEach((x, i) => { h += '<tr><td>' + VNP.fmt(x, 2) + '</td><td>' + VNP.fmt(z[i], 3) + '</td><td>' + VNP.fmt(mm[i], 3) + '</td></tr>'; });
+    host.innerHTML = h + '</tbody></table></div>';
+    const rest = mm.slice(0, -1);
+    VNP.out(el, { mu: VNP.fmt(mu, 2), sd: VNP.fmt(sd, 2), rng: VNP.fmt(mn, 1) + ' … ' + VNP.fmt(mx, 1), spread: rest.length > 1 ? VNP.fmt(Math.max.apply(null, rest) - Math.min.apply(null, rest), 3) : 'n/a' });
+  });
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,1184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A5 · Classification, cross-validation and pipelines — I2DS exam prep</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-page="a5a">
+<main class="page">
+
+<header class="page-head">
+  <p class="eyebrow">Auditory exercise 5 · part I</p>
+  <h1>Classification, cross-validation and pipelines</h1>
+  <p class="lede">Exercise 4 predicted a number; this exercise predicts a category. On 569 breast tumours you fit four kinds of classifier, score them with the confusion matrix, cross-validate them inside pipelines without leaking, tune them with grid and random search, and pick one. Part II (<a href="a5b.html">credit data, ROC/PR, calibration, costs, imbalance, fairness, kappa</a>) continues from here.</p>
+</header>
+
+<div class="callout key">
+  <strong class="callout-title">What you must know for the exam</strong>
+  <ul>
+    <li>Encode the target (malignant = 1 = positive class), split with <code>stratify=y</code>, and say why.</li>
+    <li>Logistic regression: sigmoid, log-odds, odds ratio \(e^{\beta_j}\), <code>predict</code> vs <code>predict_proba</code> vs <code>decision_function</code>, the 0.5 threshold, scaling and <code>C</code>.</li>
+    <li>Read a confusion matrix in scikit-learn layout (rows actual, columns predicted: TN FP / FN TP) and compute accuracy, precision, recall, F1 by hand; know which error matters for tumours and why the <code>DummyClassifier</code> is the baseline.</li>
+    <li>kNN (k, scaling), decision tree (<code>max_depth</code>, <code>min_samples_leaf</code>, <code>criterion</code>), Gaussian / Multinomial / Bernoulli naive Bayes and the tax-evasion example with Laplace smoothing by hand.</li>
+    <li>Cross-validation for classifiers: <code>StratifiedKFold</code>, <code>cross_validate</code>, repeated CV, the choice of k folds (and LOOCV), <code>GroupKFold</code>, <code>TimeSeriesSplit</code>.</li>
+    <li>Leakage: every step that learns from data belongs inside a <code>Pipeline</code>; <code>step__param</code> naming; the optimistic bias of selecting features outside the folds (0.86 against 0.47 on pure noise).</li>
+    <li>Tuning: <code>GridSearchCV</code> / <code>RandomizedSearchCV</code> (fits = combinations x folds + 1 refit), <code>best_params_</code>, <code>best_score_</code>, <code>best_estimator_</code>, <code>cv_results_</code>, why <code>best_score_</code> is optimistic, comparing models on the same folds.</li>
+  </ul>
+</div>
+
+<div class="callout tip">
+  <strong class="callout-title">About the numbers on this page</strong>
+  <p>Every number here was produced by running the notebook code (scikit-learn of the course environment, <code>SEED = 2026</code>) and agrees with the slides. The outputs <em>stored</em> inside <code>notebook.ipynb</code> are from an older run and differ in places (for example 0.371 instead of 0.374 for the malignant share, or a confusion matrix <code>[[71, 0], [1, 42]]</code> instead of <code>[[71, 1], [2, 40]]</code>). If your own rerun and the stored output disagree, trust the rerun and the slides, which is what is shown below.</p>
+</div>
+
+<section id="s1">
+  <h2>Classification and the tumour data</h2>
+  <p>In <strong>classification</strong> the response is a category: a tumour is malignant or benign, a loan is repaid or not. A model that predicts a category is a <strong>classifier</strong>; the values of the response are the <strong>classes</strong>. Most classifiers also give a probability for each class, and a probability becomes a decision only at a chosen <strong>threshold</strong> <a class="sref" data-p="5-7"></a>. Evaluation differs from regression: an error is either a missed case or a false alarm, the two may cost very different amounts, and one class may be much rarer than the other. That is why this exercise spends as much time on evaluation as on the models.</p>
+
+  <h3>The imports you should recognise</h3>
+  <p>The first slides only list the imports <a class="sref" data-p="2-4"></a>. Know which module each tool lives in; exam code questions often hide the answer in the import.</p>
+  <table class="tbl compact">
+    <thead><tr><th>Module</th><th>What you take from it in part I</th></tr></thead>
+    <tbody>
+      <tr><td><code>sklearn.linear_model</code></td><td><code>LogisticRegression</code></td></tr>
+      <tr><td><code>sklearn.neighbors</code>, <code>sklearn.tree</code></td><td><code>KNeighborsClassifier</code>, <code>DecisionTreeClassifier</code></td></tr>
+      <tr><td><code>sklearn.naive_bayes</code></td><td><code>GaussianNB</code>, <code>MultinomialNB</code>, <code>BernoulliNB</code> (and <code>CategoricalNB</code>)</td></tr>
+      <tr><td><code>sklearn.dummy</code></td><td><code>DummyClassifier</code>: the baseline</td></tr>
+      <tr><td><code>sklearn.feature_extraction.text</code></td><td><code>CountVectorizer</code>: text to word counts</td></tr>
+      <tr><td><code>sklearn.feature_selection</code></td><td><code>SelectKBest</code>, <code>f_classif</code>: keep the k strongest columns</td></tr>
+      <tr><td><code>sklearn.preprocessing</code>, <code>sklearn.pipeline</code></td><td><code>StandardScaler</code>, <code>make_pipeline</code></td></tr>
+      <tr><td><code>sklearn.metrics</code></td><td><code>confusion_matrix</code>, <code>ConfusionMatrixDisplay</code>, <code>accuracy_score</code>, <code>precision_score</code>, <code>recall_score</code>, <code>f1_score</code>, <code>classification_report</code></td></tr>
+      <tr><td><code>sklearn.model_selection</code></td><td><code>train_test_split</code>, <code>StratifiedKFold</code>, <code>RepeatedStratifiedKFold</code>, <code>GroupKFold</code>, <code>TimeSeriesSplit</code>, <code>cross_val_score</code>, <code>cross_validate</code>, <code>validation_curve</code>, <code>GridSearchCV</code>, <code>RandomizedSearchCV</code></td></tr>
+      <tr><td><code>scipy.stats</code></td><td><code>loguniform</code>: the distribution of a random search</td></tr>
+    </tbody>
+  </table>
+  <p>The remaining imports (<code>SMOTE</code>, <code>roc_curve</code>, <code>CalibratedClassifierCV</code>, <code>TunedThresholdClassifierCV</code>, <code>cohen_kappa_score</code> &hellip;) belong to <a href="a5b.html">part II</a>.</p>
+
+  <h3>The data</h3>
+  <p>Each row of <code>data/breast-cancer.csv</code> is a tumour described by 30 measurements of the cell nuclei in a fine-needle biopsy image (mean radius, smoothness, &hellip;, and their "error" and "worst" versions); the text column <code>diagnosis</code> says whether it is malignant or benign <a class="sref" data-p="7"></a>.</p>
+  <pre class="code" data-title="Load the tumours"><code>cancer = pd.read_csv(DATA / "breast-cancer.csv")
+cancer.shape, cancer["diagnosis"].value_counts()</code></pre>
+  <pre class="output">((569, 31), diagnosis
+benign       357
+malignant    212
+Name: count, dtype: int64)</pre>
+  <p>569 rows, 30 numeric predictors plus the label (so 31 columns). The classes are <em>unequal</em>: 212 / 569 = 37.3 % malignant. That is moderate imbalance, enough to make plain accuracy misleading (Section 3) and to justify stratification.</p>
+
+  <h3>Target encoding and the positive class</h3>
+  <p>A malignant tumour is the case to detect, so it is coded <strong>1</strong> and called the <strong>positive class</strong>; benign is <strong>0</strong>, the <strong>negative class</strong>. "Positive" names the class of interest, not good or bad news: here "positive" is the bad diagnosis. Precision, recall and F1 are all defined for the positive class.</p>
+  <pre class="code" data-title="Target, features, stratified split"><code>X_cells = cancer.drop(columns="diagnosis")
+y_cells = (cancer["diagnosis"] == "malignant").astype(int)
+X_fit, X_held, y_fit, y_held = train_test_split(X_cells, y_cells, test_size=0.2, stratify=y_cells,
+                                                random_state=SEED)
+len(X_fit), len(X_held), round(y_fit.mean(), 3), round(y_held.mean(), 3)</code></pre>
+  <pre class="output">(455, 114, np.float64(0.374), np.float64(0.368))</pre>
+  <ol class="steps">
+    <li><code>drop(columns="diagnosis")</code> leaves the 30 predictors; the label must never remain among the predictors.</li>
+    <li><code>(cancer["diagnosis"] == "malignant")</code> is a boolean Series; <code>.astype(int)</code> turns True/False into 1/0. The mean of a 0/1 column is the share of ones, which is why <code>y.mean()</code> is the malignant share.</li>
+    <li><code>test_size=0.2</code> gives 114 test rows (20 % of 569, rounded up) and 455 training rows.</li>
+    <li><code>stratify=y_cells</code> keeps the malignant share almost the same in both parts: 0.374 in training (170 of 455) and 0.368 in the test set (42 of 114). Without it, a small or imbalanced sample could by bad luck get a very different mix.</li>
+    <li><code>random_state=SEED</code> makes the split reproducible.</li>
+  </ol>
+  <div class="callout def"><strong class="callout-title">Names to keep straight</strong><p><code>X_fit, y_fit</code> = the 455 training tumours, on which <em>every</em> choice is made by cross-validation. <code>X_held, y_held</code> = the 114 held-out test tumours, touched once at the end. The test set contains 72 benign and 42 malignant tumours.</p></div>
+  <div class="callout warn"><strong class="callout-title">Common mistake</strong><p>Computing <code>y_held.mean()</code> and reading it as "the accuracy of the dummy model". The dummy's accuracy is the share of the <em>majority</em> class: 1 &minus; 0.368 = 0.632.</p></div>
+
+  <details class="reveal">
+    <summary>Why is <code>stratify=y</code> given the label and not the features?</summary>
+    <p>Stratification means "keep the class proportions": the splitter looks at <code>y</code>, groups rows by class and divides each class between the two parts in the requested proportion. The features play no role.</p>
+  </details>
+
+  <div class="quiz" data-section="s1"></div>
+</section>
+
+<section id="s2">
+  <h2>Logistic regression</h2>
+  <p>Linear regression on a 0/1 response would predict values below 0 and above 1, which no probability can take. <strong>Logistic regression</strong> models the probability of the positive class directly: it passes the linear combination of the predictors through the S-shaped <strong>sigmoid</strong> <a class="sref" data-p="9"></a>.</p>
+  <div class="formula">
+    \[ p(x) = P(y=1\mid x) = \frac{1}{1+e^{-(\beta_0+\beta_1x_1+\dots+\beta_px_p)}}, \qquad \log\frac{p}{1-p} = \beta_0+\beta_1x_1+\dots+\beta_px_p \]
+    <span class="cap">The probability is a sigmoid of the linear combination; equivalently the <strong>log-odds</strong> are linear in the predictors.</span>
+  </div>
+
+  <h3>Sigmoid, odds and log-odds</h3>
+  <pre class="code" data-title="From log-odds to probability"><code>log_odds_values = np.array([-4, -2, 0, 2, 4])
+pd.Series(1 / (1 + np.exp(-log_odds_values)), index=log_odds_values).round(3)</code></pre>
+  <pre class="output">-4    0.018
+-2    0.119
+ 0    0.500
+ 2    0.881
+ 4    0.982
+dtype: float64</pre>
+  <p>A linear combination of 0 is exactly \(p=0.5\); +2 gives 0.88, +4 gives 0.98, and negative values mirror them below 0.5. No combination can leave (0, 1). The <strong>odds</strong> are \(p/(1-p)\): \(p=0.2\) gives odds 0.25 (one to four), \(p=0.9\) gives odds 9. One unit more of \(x_j\) <em>adds</em> \(\beta_j\) to the log-odds, i.e. <em>multiplies the odds by</em> \(e^{\beta_j}\) (the <strong>odds ratio</strong>) <a class="sref" data-p="9-10"></a>.</p>
+
+  <div class="widget" id="w-logit">
+    <div class="widget-title">One-predictor logistic regression: slope, shift and threshold</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Slope \(\beta_1\) <input type="range" name="b1" min="0.2" max="6" step="0.1" value="2"> <output data-for="b1"></output></label>
+        <label>Midpoint (where \(p=0.5\)) <input type="range" name="mid" min="2" max="8" step="0.1" value="5"> <output data-for="mid"></output></label>
+        <label>Decision threshold <input type="range" name="thr" min="0.05" max="0.95" step="0.05" value="0.5"> <output data-for="thr"></output></label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="or"></b><span>odds ratio \(e^{\beta_1}\) per unit</span></div>
+        <div class="stat"><b data-out="xb"></b><span>boundary x for this threshold</span></div>
+        <div class="stat"><b data-out="ll"></b><span>log loss</span></div>
+        <div class="stat"><b data-out="acc"></b><span>accuracy</span></div>
+        <div class="stat"><b data-out="rec"></b><span>recall</span></div>
+        <div class="stat"><b data-out="prec"></b><span>precision</span></div>
+      </div>
+      <p class="note">Dots are 24 tumours (x = a size score; orange = malignant, 1; blue = benign, 0). Make the slope very small: the curve flattens and probabilities hover near 0.5. Make it large: the curve becomes a step, and a confidently wrong dot makes the log loss explode. Then move the threshold down: recall rises, precision falls.</p>
+    </div>
+  </div>
+
+  <h3>Maximum likelihood and log loss</h3>
+  <p>The coefficients maximise the likelihood, i.e. minimise the <strong>log loss</strong> (cross-entropy); there is no closed form, so the solver iterates (<code>max_iter</code> caps its steps) <a class="sref" data-p="9"></a>.</p>
+  <div class="formula">
+    \[ \text{log loss} = -\frac1n\sum_i\big[y_i\log p_i+(1-y_i)\log(1-p_i)\big] \]
+    <span class="cap">A confident wrong prediction costs a lot: a malignant tumour given \(p=0.1\) adds \(-\log 0.1=2.3\); given \(p=0.9\) it adds only 0.1.</span>
+  </div>
+  <p><code>LogisticRegression</code> also applies a <strong>ridge (L2) penalty</strong> by default. Its strength is controlled by <code>C</code>, the <em>inverse</em> of \(\lambda\): <strong>small <code>C</code> = strong penalty</strong> (small coefficients, simpler model, risk of underfitting), large <code>C</code> = weak penalty (risk of overfitting). The default is <code>C=1.0</code>.</p>
+
+  <h3>Fitting with scaling</h3>
+  <p>The penalty treats all coefficients alike, and the solver converges badly when columns differ by orders of magnitude (area in the thousands, smoothness near 0.1), so the predictors are standardised first, inside a pipeline.</p>
+  <pre class="code" data-title="Scaled logistic regression and its odds ratios"><code>logistic = make_pipeline(StandardScaler(), LogisticRegression()).fit(X_fit, y_fit)
+odds = pd.Series(np.exp(logistic[-1].coef_[0]), index=X_cells.columns)
+odds.sort_values().iloc[[0, 1, -2, -1]].round(2)</code></pre>
+  <pre class="output">fractal dimension error    0.53
+mean compactness           0.54
+worst texture              3.34
+radius error               3.76
+dtype: float64</pre>
+  <ul>
+    <li><code>logistic[-1]</code> indexes the pipeline: the last step, the fitted <code>LogisticRegression</code>. <code>coef_</code> has shape <code>(1, 30)</code> for a binary problem, hence <code>[0]</code>.</li>
+    <li><code>np.exp(coef)</code> turns log-odds coefficients into odds ratios. The four printed are the two smallest and the two largest.</li>
+    <li>Because the data were standardised, each coefficient is "per <em>one standard deviation</em>" of that column, which makes coefficients comparable across columns.</li>
+  </ul>
+  <div class="callout example"><strong class="callout-title">Worked interpretation</strong><p>One more standard deviation of <code>worst texture</code>, other measurements held fixed, multiplies the odds of malignancy by 3.34. A tumour with odds 1 : 1 (\(p=0.5\)) goes to odds 3.34 : 1, i.e. \(p = 3.34/4.34 = 0.77\). An odds ratio below 1, such as 0.53 for <code>fractal dimension error</code>, <em>lowers</em> the odds. Remember: ratio of <em>odds</em>, not of probabilities.</p></div>
+
+  <h3>predict, predict_proba, decision_function</h3>
+  <pre class="code" data-title="Probabilities and classes"><code>probabilities = logistic.predict_proba(X_held)[:, 1]
+pd.DataFrame({"P(malignant)": probabilities[:6].round(3), "predicted": logistic.predict(X_held)[:6],
+              "actual": y_held.to_numpy()[:6]})</code></pre>
+  <pre class="output">   P(malignant)  predicted  actual
+0         1.000          1       1
+1         0.000          0       0
+2         0.967          1       1
+3         1.000          1       1
+4         0.000          0       0
+5         0.998          1       1</pre>
+  <table class="tbl compact">
+    <thead><tr><th>Method</th><th>Returns</th><th>Shape for 114 rows</th></tr></thead>
+    <tbody>
+      <tr><td><code>predict(X)</code></td><td>the class label: the class whose probability is at least 0.5</td><td><code>(114,)</code></td></tr>
+      <tr><td><code>predict_proba(X)</code></td><td>one probability per class; columns follow <code>classes_</code> (here <code>[0, 1]</code>), rows sum to 1</td><td><code>(114, 2)</code></td></tr>
+      <tr><td><code>predict_proba(X)[:, 1]</code></td><td>P(malignant) = P(positive class)</td><td><code>(114,)</code></td></tr>
+      <tr><td><code>decision_function(X)</code></td><td>the linear combination = log-odds; &gt; 0 means class 1; \(p=\sigma(\text{value})\)</td><td><code>(114,)</code></td></tr>
+    </tbody>
+  </table>
+  <p>I checked on the fitted model: <code>1/(1+np.exp(-decision_function))</code> equals <code>predict_proba[:, 1]</code>, and <code>predict</code> equals <code>(proba &gt;= 0.5)</code> for every test row. The first test tumour has log-odds +14.3 (p = 0.9999994) and the second has &minus;9.6 (p = 0.00007). The scatter on slide 13 plots every test tumour on this one S-curve; most lie far from the dashed 0.5 line, near 0 or 1 <a class="sref" data-p="12-13"></a>.</p>
+  <div class="callout exam"><strong class="callout-title">Exam trap</strong><p>0.5 is only the <em>default</em> threshold of <code>predict</code>. For screening you may prefer a lower threshold (more positives, higher recall, lower precision); that is done by thresholding <code>predict_proba</code> yourself (Section 3 and part II). Also: the second column of <code>predict_proba</code> is the positive class only because the classes are sorted <code>[0, 1]</code>.</p></div>
+
+  <h3>Effect of C and of scaling</h3>
+  <p>I fitted the same pipeline with different <code>C</code> and scored the 114 test tumours (for illustration; real tuning uses CV):</p>
+  <table class="tbl compact num">
+    <thead><tr><th>C</th><th>0.001</th><th>0.01</th><th>0.1</th><th>1 (default)</th><th>10</th><th>100</th></tr></thead>
+    <tbody>
+      <tr><th>test accuracy</th><td>0.904</td><td>0.956</td><td class="hi">0.982</td><td>0.974</td><td>0.956</td><td>0.939</td></tr>
+      <tr><th>test recall</th><td>0.762</td><td>0.881</td><td class="hi">0.952</td><td>0.952</td><td>0.929</td><td>0.881</td></tr>
+      <tr><th>sum of |coefficients|</th><td>1.43</td><td>3.97</td><td>8.52</td><td>16.05</td><td>38.57</td><td>120.35</td></tr>
+    </tbody>
+  </table>
+  <p>Stronger penalty (small C) shrinks the coefficients; too strong underfits (0.904 at C = 0.001), too weak overfits a little (0.939 at C = 100). Without <code>StandardScaler</code>, <code>LogisticRegression()</code> on the raw columns gives a <em>ConvergenceWarning</em> ("lbfgs failed to converge after 100 iterations") and a test accuracy of 0.921 instead of 0.974: <code>max_iter=100</code> is not enough for badly scaled data. The cure is scaling (or a larger <code>max_iter</code>), not ignoring the warning.</p>
+
+  <details class="reveal task">
+    <summary>Exam-style task: a coefficient is \(\beta=0.69\) for a standardised predictor and the intercept is 0. What is \(p\) at \(x=0\) and at \(x=1\)?</summary>
+    <p>At \(x=0\): log-odds 0, so \(p=0.5\). At \(x=1\): log-odds 0.69, odds \(e^{0.69}\approx 2\), so \(p = 2/3 \approx 0.67\). The odds doubled (odds ratio \(e^{0.69}=2\)); the probability did not.</p>
+  </details>
+
+  <div class="quiz" data-section="s2"></div>
+</section>
+
+<section id="s3">
+  <h2>The confusion matrix and its metrics</h2>
+  <p>A classifier is scored by counting its decisions. The <strong>confusion matrix</strong> crosses the actual class with the predicted class; its four cells name the four outcomes <a class="sref" data-p="14"></a>:</p>
+  <div class="grid2">
+    <div class="card"><h4>True positive (TP)</h4><p>malignant, predicted malignant: a cancer found.</p></div>
+    <div class="card"><h4>False negative (FN)</h4><p>malignant, predicted benign: a <strong>missed cancer</strong>.</p></div>
+    <div class="card"><h4>False positive (FP)</h4><p>benign, predicted malignant: a <strong>false alarm</strong>.</p></div>
+    <div class="card"><h4>True negative (TN)</h4><p>benign, predicted benign: correctly cleared.</p></div>
+  </div>
+  <pre class="code" data-title="The matrix of the logistic regression on the 114 test tumours"><code>predicted_classes = logistic.predict(X_held)
+confusion_matrix(y_held, predicted_classes)</code></pre>
+  <pre class="output">array([[71,  1],
+       [ 2, 40]])</pre>
+  <figure class="fig">
+    <svg viewBox="0 0 440 230" width="440" role="img" aria-label="Confusion matrix layout: rows actual, columns predicted">
+      <text x="270" y="18" text-anchor="middle" font-size="13" fill="var(--ink-2)">predicted class</text>
+      <text x="150" y="42" text-anchor="middle" font-size="12">0 (benign)</text>
+      <text x="290" y="42" text-anchor="middle" font-size="12">1 (malignant)</text>
+      <text x="14" y="125" text-anchor="middle" font-size="13" fill="var(--ink-2)" transform="rotate(-90 14 125)">actual class</text>
+      <text x="82" y="95" text-anchor="end" font-size="12">0 (benign)</text>
+      <text x="82" y="165" text-anchor="end" font-size="12">1 (malignant)</text>
+      <rect x="90" y="52" width="120" height="60" fill="var(--good-soft)" stroke="var(--good)"/>
+      <rect x="220" y="52" width="140" height="60" fill="var(--warn-soft)" stroke="var(--warn)"/>
+      <rect x="90" y="122" width="120" height="60" fill="var(--bad-soft)" stroke="var(--bad)"/>
+      <rect x="220" y="122" width="140" height="60" fill="var(--good-soft)" stroke="var(--good)"/>
+      <text x="150" y="80" text-anchor="middle" font-size="15" font-weight="700">TN = 71</text><text x="150" y="99" text-anchor="middle" font-size="11" fill="var(--ink-2)">[0, 0]</text>
+      <text x="290" y="80" text-anchor="middle" font-size="15" font-weight="700">FP = 1</text><text x="290" y="99" text-anchor="middle" font-size="11" fill="var(--ink-2)">[0, 1] false alarm</text>
+      <text x="150" y="150" text-anchor="middle" font-size="15" font-weight="700">FN = 2</text><text x="150" y="169" text-anchor="middle" font-size="11" fill="var(--ink-2)">[1, 0] missed cancer</text>
+      <text x="290" y="150" text-anchor="middle" font-size="15" font-weight="700">TP = 40</text><text x="290" y="169" text-anchor="middle" font-size="11" fill="var(--ink-2)">[1, 1]</text>
+      <text x="225" y="212" text-anchor="middle" font-size="12" fill="var(--ink-2)">scikit-learn: rows = actual, columns = predicted, negative class first</text>
+    </svg>
+    <figcaption>The layout of <code>confusion_matrix(y_true, y_pred)</code>. Other textbooks put the positive class first or swap rows and columns, so always check which axis is which.</figcaption>
+  </figure>
+  <p>Read it row by row: of the 72 benign tumours 71 were cleared and 1 was flagged (a false alarm); of the 42 malignant tumours 40 were found and 2 were missed. <code>.ravel()</code> of the matrix gives <code>tn, fp, fn, tp</code> in this order (checked: 71, 1, 2, 40). The row sums are the class sizes (72, 42), the column sums are the numbers of predictions per class (73, 41).</p>
+  <pre class="code" data-title="Drawing it"><code>fig, ax = plt.subplots(figsize=(4.5, 4))
+ConfusionMatrixDisplay.from_predictions(y_held, predicted_classes, display_labels=["benign", "malignant"],
+                                        cmap="cividis", colorbar=False, ax=ax)
+ax.set(title="Logistic regression, 114 test tumours")
+ax.grid(False)</code></pre>
+  <p><code>ConfusionMatrixDisplay.from_predictions(y_true, y_pred, display_labels=[...])</code> draws the same matrix as a heat map; <code>display_labels</code> only names the axes (in label order), it does not reorder anything. <code>.from_estimator(model, X, y)</code> does the prediction for you. The grid is switched off because the course style turns grids on.</p>
+
+  <h3>Four metrics</h3>
+  <table class="tbl">
+    <thead><tr><th>Metric</th><th>Formula</th><th>Answers the question</th><th class="num">Here</th></tr></thead>
+    <tbody>
+      <tr><th>Accuracy</th><td>\((TP+TN)/n\)</td><td>what share of all decisions is correct?</td><td class="num">111/114 = 0.974</td></tr>
+      <tr><th>Precision</th><td>\(TP/(TP+FP)\)</td><td>of the tumours flagged malignant, how many are? (reliability of a flag)</td><td class="num">40/41 = 0.976</td></tr>
+      <tr><th>Recall (sensitivity)</th><td>\(TP/(TP+FN)\)</td><td>of the malignant tumours, how many are found? (how few cancers are missed)</td><td class="num">40/42 = 0.952</td></tr>
+      <tr><th>F1</th><td>\(2PR/(P+R)\)</td><td>harmonic mean; high only if both are high</td><td class="num">0.964</td></tr>
+    </tbody>
+  </table>
+  <p>Precision divides by the <em>predicted positives</em> (a column of the matrix); recall divides by the <em>actual positives</em> (a row). The harmonic mean punishes imbalance between the two: precision 1.0 with recall 0.1 has arithmetic mean 0.55 but \(F1 = 2\cdot1.0\cdot0.1/1.1 = 0.18\), because the model finds almost nothing. Specificity \(TN/(TN+FP) = 71/72 = 0.986\) is the recall of the negative class <a class="sref" data-p="15-16"></a>.</p>
+  <pre class="code" data-title="The same numbers from scikit-learn"><code>pd.Series({"accuracy": accuracy_score(y_held, predicted_classes),
+           "precision": precision_score(y_held, predicted_classes),
+           "recall": recall_score(y_held, predicted_classes),
+           "F1": f1_score(y_held, predicted_classes)}).round(3)</code></pre>
+  <pre class="output">accuracy     0.974
+precision    0.976
+recall       0.952
+F1           0.964
+dtype: float64</pre>
+  <p>All four default to the class labelled <code>1</code> (<code>pos_label=1</code>). If the target were the strings "benign"/"malignant" you would have to pass <code>pos_label="malignant"</code>. Note the argument order of every metric function: <code>(y_true, y_pred)</code>; swapping them transposes the confusion matrix and swaps precision with recall.</p>
+
+  <div class="widget" id="w-cm">
+    <div class="widget-title">Confusion-matrix calculator (preloaded with the notebook's matrix)</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>TN <input type="number" name="tn" min="0" max="999" value="71" style="width:5em"></label>
+        <label>FP <input type="number" name="fp" min="0" max="999" value="1" style="width:5em"></label>
+        <label>FN <input type="number" name="fn" min="0" max="999" value="2" style="width:5em"></label>
+        <label>TP <input type="number" name="tp" min="0" max="999" value="40" style="width:5em"></label>
+        <button class="btn small" type="button" data-action="p05">Logistic, 0.5</button>
+        <button class="btn small" type="button" data-action="p01">threshold 0.1</button>
+        <button class="btn small" type="button" data-action="p09">threshold 0.9</button>
+        <button class="btn small" type="button" data-action="dummy">Dummy</button>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="acc"></b><span>accuracy</span></div>
+        <div class="stat"><b data-out="prec"></b><span>precision</span></div>
+        <div class="stat"><b data-out="rec"></b><span>recall</span></div>
+        <div class="stat"><b data-out="f1"></b><span>F1</span></div>
+        <div class="stat"><b data-out="spec"></b><span>specificity</span></div>
+        <div class="stat"><b data-out="bal"></b><span>balanced accuracy</span></div>
+      </div>
+      <p class="note">The presets are real: the same logistic model with <code>predict_proba &gt;= t</code> on the 114 test tumours (t = 0.1: 63/9/0/42; t = 0.9: 72/0/7/35) and the dummy that says "benign" to all (72/0/42/0). Lower the threshold and FN falls while FP rises; the dummy has accuracy 0.632, recall 0 and an undefined precision (shown as 0).</p>
+    </div>
+  </div>
+
+  <h3>classification_report and the support</h3>
+  <pre class="code"><code>print(classification_report(y_held, predicted_classes, target_names=["benign", "malignant"]))</code></pre>
+  <pre class="output">              precision    recall  f1-score   support
+
+      benign       0.97      0.99      0.98        72
+   malignant       0.98      0.95      0.96        42
+
+    accuracy                           0.97       114
+   macro avg       0.97      0.97      0.97       114
+weighted avg       0.97      0.97      0.97       114</pre>
+  <p>The report prints precision, recall and F1 <em>per class</em> (each class in turn treated as positive) plus the <strong>support</strong>, the number of rows of the class. The <strong>macro average</strong> is the plain mean of the two class values (classes count equally); the <strong>weighted average</strong> weights them by support. The "malignant" row equals the positive-class metrics above; the "benign" recall (0.99 = 71/72) is the specificity. <code>target_names</code> must follow the sorted label order (0 then 1).</p>
+
+  <h3>The baseline: DummyClassifier</h3>
+  <pre class="code"><code>dummy = DummyClassifier(strategy="most_frequent").fit(X_fit, y_fit)
+dummy_predictions = dummy.predict(X_held)
+round(accuracy_score(y_held, dummy_predictions), 3), recall_score(y_held, dummy_predictions)</code></pre>
+  <pre class="output">(0.632, 0.0)</pre>
+  <p><code>DummyClassifier(strategy="most_frequent")</code> ignores the predictors and predicts the most frequent training class (benign) for every row. Its accuracy is the share of benign tumours, 0.632, and its recall of the malignant class is 0. Every real model must beat this baseline; and an "accuracy of 63 %" tells you nothing until you know it. A model that predicts nothing malignant has <em>no</em> precision (0/0), which scikit-learn reports as 0 with a warning; the notebook silences that warning.</p>
+
+  <div class="callout exam"><strong class="callout-title">Which error matters for tumours?</strong><p>In screening, a <strong>missed cancer (FN)</strong> costs far more than a <strong>false alarm (FP)</strong>, which only leads to another test. So <strong>recall</strong> is the metric that matters most, with precision beside it. The default 0.5 threshold is not sacred: lowering it trades precision for recall. Thresholds of 0.1 / 0.3 / 0.5 / 0.7 / 0.9 on this model give (FP, FN) = (9, 0), (3, 0), (1, 2), (0, 4), (0, 7): recall 1.00, 1.00, 0.95, 0.90, 0.83 and precision 0.82, 0.93, 0.98, 1.00, 1.00 (my run).</p></div>
+
+  <details class="reveal task">
+    <summary>Exam-style task: <code>confusion_matrix</code> prints <code>[[50, 10], [5, 35]]</code>. Compute accuracy, precision, recall, F1 for the positive class (label 1).</summary>
+    <p>TN = 50, FP = 10, FN = 5, TP = 35, n = 100. Accuracy = (35+50)/100 = 0.85. Precision = 35/(35+10) = 0.778. Recall = 35/(35+5) = 0.875. F1 = 2(0.778)(0.875)/(0.778+0.875) = 0.824. Row sums: 60 actual negatives, 40 actual positives.</p>
+  </details>
+
+  <div class="quiz" data-section="s3"></div>
+</section>
+
+<section id="s4">
+  <h2>Nearest neighbours and a decision tree</h2>
+  <p>Two other families of classifier make no assumption about the shape of the boundary between the classes <a class="sref" data-p="19"></a>.</p>
+  <div class="grid2">
+    <div class="card"><h4>k-nearest neighbours</h4>
+      <ol class="steps"><li>Compute the distance \(\sqrt{\sum_j(a_j-b_j)^2}\) from the new tumour to every training tumour.</li><li>Keep the \(k\) training tumours with the smallest distances.</li><li>Predict the class that most of those \(k\) have (<code>predict_proba</code> = the share of each class among them).</li></ol>
+      <p>There is no training in the usual sense: <code>fit</code> only stores the data; the work happens at prediction time.</p></div>
+    <div class="card"><h4>Decision tree</h4>
+      <p>A sequence of yes/no questions, each about <em>one</em> column ("is the worst radius at most 16.8?"). A row follows the answers down to a <strong>leaf</strong>, and the prediction is the majority class of the training rows in that leaf (their class shares are the probabilities). A threshold on one column ignores the units of the others, so <strong>a tree needs no scaling</strong>.</p></div>
+  </div>
+  <div class="callout warn"><strong class="callout-title">kNN needs scaled columns</strong><p>A distance adds up the differences in every column, so a measurement in the hundreds (the area) decides every distance and the smoothness (about 0.1) is ignored. Put <code>StandardScaler</code> in front, inside a pipeline. <strong>k</strong> is the hyperparameter: <code>k=1</code> copies the single closest tumour (low bias, high variance, overfits noise); a large <code>k</code> averages away real differences (underfits; at \(k=n\) it is the majority-class dummy).</p></div>
+
+  <pre class="code" data-title="Three classifiers on the one split"><code>classifiers = {
+    "k nearest neighbours, unscaled": KNeighborsClassifier(n_neighbors=5),
+    "k nearest neighbours": make_pipeline(StandardScaler(), KNeighborsClassifier(n_neighbors=5)),
+    "decision tree": DecisionTreeClassifier(random_state=SEED),
+}
+pd.DataFrame({name: {"accuracy": accuracy_score(y_held, model.fit(X_fit, y_fit).predict(X_held)),
+                     "recall": recall_score(y_held, model.predict(X_held))}
+              for name, model in classifiers.items()}).T.round(3)</code></pre>
+  <pre class="output">                                accuracy  recall
+k nearest neighbours, unscaled     0.912   0.857
+k nearest neighbours               0.974   0.976
+decision tree                      0.947   0.976</pre>
+  <ul>
+    <li>The dictionary maps a name to a (not yet fitted) model; the comprehension fits each on the <em>training</em> rows and scores it on the <em>test</em> rows. <code>model.fit(...)</code> returns the model, so <code>.predict</code> can be chained on it.</li>
+    <li>Scaling lifts kNN from 0.912 to 0.974 accuracy and recall from 0.857 to 0.976: the same algorithm, only the distance changed.</li>
+    <li><code>DecisionTreeClassifier(random_state=SEED)</code> has no depth limit, so it grows until every leaf is pure (depth 6, 19 leaves on this training set, training accuracy 1.0, but test accuracy 0.947).</li>
+    <li>These test scores come from the test set, which a real analysis would not touch until the end. They are shown once to make a point: one split of 114 tumours is noisy, and a choice between models must rest on cross-validation of the training rows <a class="sref" data-p="20"></a>.</li>
+  </ul>
+
+  <div class="widget" id="w-knn">
+    <div class="widget-title">k-nearest neighbours on a 2-D toy set: k and scaling</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>k <input type="range" name="k" min="1" max="31" step="2" value="5"> <output data-for="k"></output></label>
+        <label><input type="checkbox" name="scale" checked> standardise the two columns first</label>
+        <button class="btn small" type="button" data-action="reseed">New data</button>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="tr"></b><span>training accuracy (a point counts as its own neighbour)</span></div>
+        <div class="stat"><b data-out="te"></b><span>accuracy on 200 new points</span></div>
+      </div>
+      <p class="note">Two columns: "area" (SD about 200) and "smoothness" (SD about 0.02), both drawn here in standard-deviation units. The class depends on both. Untick the box: distances are then computed in raw units, so area decides everything, the regions become vertical stripes and test accuracy drops. With k = 1 the training accuracy is 100 % but the boundary is ragged; a very large k flattens it towards one class.</p>
+    </div>
+  </div>
+
+  <h3>The tree: what you can tune</h3>
+  <table class="tbl compact">
+    <thead><tr><th>Parameter</th><th>Meaning</th><th>Effect</th></tr></thead>
+    <tbody>
+      <tr><td><code>max_depth</code></td><td>maximum number of questions on a path (<code>None</code> = unlimited)</td><td>smaller: simpler, underfits; larger: overfits</td></tr>
+      <tr><td><code>min_samples_leaf</code></td><td>every leaf must hold at least this many rows</td><td>larger: smoother, fewer leaves</td></tr>
+      <tr><td><code>min_samples_split</code></td><td>a node with fewer rows is not split (the grid search of Section 8 uses it)</td><td>larger: stops earlier</td></tr>
+      <tr><td><code>criterion</code></td><td>impurity measure used to choose the question: <code>"gini"</code> (\(1-\sum_c p_c^2\)), <code>"entropy"</code> or <code>"log_loss"</code> (\(-\sum_c p_c\log p_c\))</td><td>usually similar trees</td></tr>
+      <tr><td><code>random_state</code></td><td>tie-breaking among equally good splits</td><td>reproducibility</td></tr>
+    </tbody>
+  </table>
+  <p>At each node the tree tries every column and threshold and takes the question that lowers the (weighted) impurity of the two children the most; it is <em>greedy</em>: it never looks ahead. Exercise 6 opens the tree in detail; here you only need these parameters and how to look at a tree. <code>sklearn.tree.plot_tree(model, feature_names=...)</code> draws it and <code>export_text(model, feature_names=list(X.columns))</code> prints it as text. A tree of depth 2 fitted on the 455 training tumours (my run) is</p>
+  <pre class="output" data-lang="text">|--- worst radius &lt;= 16.80
+|   |--- worst concave points &lt;= 0.14
+|   |   |--- class: 0
+|   |--- worst concave points &gt;  0.14
+|   |   |--- class: 1
+|--- worst radius &gt;  16.80
+|   |--- mean texture &lt;= 15.02
+|   |   |--- class: 0
+|   |--- mean texture &gt;  15.02
+|   |   |--- class: 1</pre>
+  <p>Four leaves, two questions on every path. Depth against fit (training set 455, test set 114; my run): depth 1: train 0.925 / test 0.912 (2 leaves); depth 2: 0.949 / 0.930 (4 leaves); depth 3: 0.974 / 0.947 (8 leaves); unlimited: 1.000 / 0.947 (19 leaves). The most important column of the full tree is <code>worst radius</code>.</p>
+
+  <div class="widget" id="w-tree">
+    <div class="widget-title">A small greedy Gini tree on the same toy set</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>max_depth <input type="range" name="depth" min="1" max="8" step="1" value="2"> <output data-for="depth"></output></label>
+        <label>min_samples_leaf <input type="range" name="msl" min="1" max="15" step="1" value="1"> <output data-for="msl"></output></label>
+        <button class="btn small" type="button" data-action="reseed">New data</button>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="leaves"></b><span>leaves</span></div>
+        <div class="stat"><b data-out="tr"></b><span>training accuracy</span></div>
+        <div class="stat"><b data-out="te"></b><span>accuracy on 200 new points</span></div>
+      </div>
+      <p class="note">Each leaf is a rectangle (every question cuts one axis, so no scaling is involved). Raise <code>max_depth</code>: training accuracy climbs to 100 % while the accuracy on new points stops improving or falls; <code>min_samples_leaf</code> pulls it back. This is overfitting, and the validation curve of Section 8 measures it.</p>
+    </div>
+  </div>
+
+  <details class="reveal">
+    <summary>Why does a tree not need <code>StandardScaler</code> but kNN does?</summary>
+    <p>A tree compares one column with a threshold; rescaling that column rescales the threshold equally, so the same rows go left and right. kNN adds up differences of <em>all</em> columns into one distance, so a column with a large numeric range dominates it.</p>
+  </details>
+
+  <div class="quiz" data-section="s4"></div>
+</section>
+
+<section id="s5">
+  <h2>Naive Bayes</h2>
+  <p>Bayes' theorem (Exercise 2) gives the probability of a class \(c\) for a row \(x=(x_1,\dots,x_p)\) <a class="sref" data-p="23"></a>:</p>
+  <div class="formula">
+    \[ P(c\mid x)=\frac{P(c)\,P(x\mid c)}{P(x)}\ \propto\ P(c)\prod_{j}P(x_j\mid c) \]
+    <span class="cap">The denominator is the same for every class, so the class with the largest numerator wins. The <em>naive</em> step: the columns are independent <em>within each class</em>, so the joint likelihood becomes a product of one-column probabilities that can simply be counted.</span>
+  </div>
+  <p>Estimating \(P(x\mid c)\) for every combination of \(p\) columns would need enormous data; with the naive assumption each factor is: the <strong>share of a label within the class</strong> for a label column, or a <strong>normal density with the class's mean and variance</strong> for a number. Training is just counting, so naive Bayes is very fast.</p>
+
+  <h3>The tax-evasion example by hand</h3>
+  <p>The ten records of <code>data/tax-evasion.csv</code> (income in thousands) <a class="sref" data-p="24"></a>:</p>
+  <table class="tbl compact">
+    <thead><tr><th>tid</th><th>refund</th><th>status</th><th class="num">income</th><th>evade</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td>yes</td><td>single</td><td class="num">125</td><td>no</td></tr>
+      <tr><td>2</td><td>no</td><td>married</td><td class="num">100</td><td>no</td></tr>
+      <tr><td>3</td><td>no</td><td>single</td><td class="num">70</td><td>no</td></tr>
+      <tr><td>4</td><td>yes</td><td>married</td><td class="num">120</td><td>no</td></tr>
+      <tr><td>5</td><td>no</td><td>divorced</td><td class="num">95</td><td class="hi">yes</td></tr>
+      <tr><td>6</td><td>no</td><td>married</td><td class="num">60</td><td>no</td></tr>
+      <tr><td>7</td><td>yes</td><td>divorced</td><td class="num">220</td><td>no</td></tr>
+      <tr><td>8</td><td>no</td><td>single</td><td class="num">85</td><td class="hi">yes</td></tr>
+      <tr><td>9</td><td>no</td><td>married</td><td class="num">75</td><td>no</td></tr>
+      <tr><td>10</td><td>no</td><td>single</td><td class="num">90</td><td class="hi">yes</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Task:</strong> classify a single taxpayer with a refund and an income of 80. First the estimates, with <code>pd.crosstab(..., normalize="columns")</code> giving shares <em>within a class</em> <a class="sref" data-p="25"></a>:</p>
+  <pre class="code"><code>tax = pd.read_csv(DATA / "tax-evasion.csv")
+priors = tax["evade"].value_counts(normalize=True)
+refund = pd.crosstab(tax["refund"], tax["evade"], normalize="columns")
+status = pd.crosstab(tax["status"], tax["evade"], normalize="columns")
+income = tax.groupby("evade")["income"].agg(["mean", "var"])
+priors.round(3).to_dict(), refund.round(3), status.round(3), income</code></pre>
+  <pre class="output">({'no': 0.7, 'yes': 0.3}, evade      no  yes
+refund            
+no      0.571  1.0
+yes     0.429  0.0, evade        no    yes
+status                
+divorced  0.143  0.333
+married   0.571  0.000
+single    0.286  0.667,          mean     var
+evade                   
+no     110.0  2975.0
+yes     90.0    25.0)</pre>
+  <table class="tbl compact num">
+    <thead><tr><th>Estimate</th><th>class no (7 rows)</th><th>class yes (3 rows)</th></tr></thead>
+    <tbody>
+      <tr><th>prior \(P(c)\)</th><td>7/10 = 0.7</td><td>3/10 = 0.3</td></tr>
+      <tr><th>\(P(\text{refund}=\text{yes}\mid c)\)</th><td>3/7 = 0.429</td><td class="bad">0/3 = 0</td></tr>
+      <tr><th>\(P(\text{status}=\text{single}\mid c)\)</th><td>2/7 = 0.286</td><td>2/3 = 0.667</td></tr>
+      <tr><th>income mean, sample variance</th><td>110, 2975</td><td>90, 25</td></tr>
+    </tbody>
+  </table>
+  <div class="formula">
+    \[ f(x\mid c)=\frac{1}{\sqrt{2\pi s_c^2}}\exp\!\Big(-\frac{(x-\bar x_c)^2}{2s_c^2}\Big),\quad f(80\mid\text{no})=\frac{e^{-900/5950}}{\sqrt{2\pi\cdot2975}}=0.00629,\quad f(80\mid\text{yes})=\frac{e^{-100/50}}{\sqrt{2\pi\cdot25}}=0.0108 \]
+    <span class="cap">Income enters through the normal density of each class, with the <em>sample</em> variance (divides by \(n_c-1\), which is what <code>.var()</code> gives). At 80 the narrow density of the evaders is higher than the wide density of the others <a class="sref" data-p="26"></a>.</span>
+  </div>
+  <pre class="code"><code>def normal_density(x: float, mean: float, variance: float) -> float:
+    return float(np.exp(-(x - mean) ** 2 / (2 * variance)) / np.sqrt(2 * np.pi * variance))
+
+
+scores = {c: priors[c] * refund.loc["yes", c] * status.loc["single", c]
+          * normal_density(80, income.loc[c, "mean"], income.loc[c, "var"]) for c in ["no", "yes"]}
+{c: round(float(score), 6) for c, score in scores.items()}</code></pre>
+  <pre class="output">{'no': 0.000539, 'yes': 0.0}</pre>
+  <p>By hand: \(0.7\cdot0.429\cdot0.286\cdot0.00629=0.000539\) for <em>no</em>. For <em>yes</em> the refund factor is 0, so the score is 0 <strong>whatever the other columns say</strong> <a class="sref" data-p="27"></a>.</p>
+
+  <h3>Laplace smoothing</h3>
+  <p><strong>Laplace smoothing</strong> adds 1 (more generally \(\alpha\)) to every count, so the share of a label becomes \((\text{count}+1)/(n_c+k)\) for a column with \(k\) labels and no estimate is ever exactly 0. The priors and the normal densities are not smoothed.</p>
+  <pre class="code"><code>def smoothed(column: str, value: str, c: str) -> float:
+    in_class = tax[tax["evade"] == c]
+    return float(((in_class[column] == value).sum() + 1) / (len(in_class) + tax[column].nunique()))
+
+
+smooth = {c: priors[c] * smoothed("refund", "yes", c) * smoothed("status", "single", c)
+          * normal_density(80, income.loc[c, "mean"], income.loc[c, "var"]) for c in ["no", "yes"]}
+{c: round(float(score), 6) for c, score in smooth.items()}, round(smooth["no"] / sum(smooth.values()), 3)</code></pre>
+  <pre class="output">({'no': 0.000587, 'yes': 0.000324}, np.float64(0.644))</pre>
+  <table class="tbl compact num">
+    <thead><tr><th>Smoothed estimate</th><th>class no</th><th>class yes</th></tr></thead>
+    <tbody>
+      <tr><th>refund = yes (k = 2)</th><td>(3+1)/(7+2) = 0.444</td><td>(0+1)/(3+2) = 0.2</td></tr>
+      <tr><th>status = single (k = 3)</th><td>(2+1)/(7+3) = 0.3</td><td>(2+1)/(3+3) = 0.5</td></tr>
+      <tr><th>score</th><td>0.7 x 0.444 x 0.3 x 0.00629 = 0.000587</td><td>0.3 x 0.2 x 0.5 x 0.0108 = 0.000324</td></tr>
+    </tbody>
+  </table>
+  <p>The decision is still <strong>no</strong>, but not forced by a single zero. Dividing a score by the sum of both gives the probability under the model: \(0.000587/(0.000587+0.000324)=0.644\) <a class="sref" data-p="28"></a>. Products of many small numbers underflow, so implementations add <em>logarithms</em> instead (<code>predict_log_proba</code>).</p>
+
+  <div class="widget" id="w-nb">
+    <div class="widget-title">Naive Bayes by hand on the tax-evasion table</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Refund <select name="refund"><option value="yes" selected>yes</option><option value="no">no</option></select></label>
+        <label>Status <select name="status"><option value="single" selected>single</option><option value="married">married</option><option value="divorced">divorced</option></select></label>
+        <label>Income <input type="range" name="inc" min="40" max="230" step="1" value="80"> <output data-for="inc"></output></label>
+        <label>Laplace \(\alpha\) <input type="range" name="alpha" min="0" max="3" step="0.5" value="1"> <output data-for="alpha"></output></label>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="s_no"></b><span>score of class no</span></div>
+        <div class="stat"><b data-out="s_yes"></b><span>score of class yes</span></div>
+        <div class="stat"><b data-out="p_yes"></b><span>P(evade = yes)</span></div>
+        <div class="stat"><b data-out="dec"></b><span>decision</span></div>
+      </div>
+      <p class="note">With the defaults (refund yes, single, 80, \(\alpha=1\)) you get the notebook's 0.000587 / 0.000324 and P(no) = 0.644. Set \(\alpha=0\): the evaders' score collapses to 0 because nobody who evaded had a refund. Now change the refund to "no": the evaders' column becomes 1.0 and the decision flips. The curves show the two class densities of income; the vertical line is the record. The smoothed share is (count + \(\alpha\)) / (\(n_c\) + \(\alpha k\)).</p>
+    </div>
+  </div>
+
+  <h3>The variants of naive Bayes in scikit-learn</h3>
+  <table class="tbl compact">
+    <thead><tr><th>Class</th><th>Column type</th><th>Model of \(P(x_j\mid c)\)</th><th>Used here for</th></tr></thead>
+    <tbody>
+      <tr><td><code>GaussianNB</code></td><td>numbers</td><td>normal density; learns <code>theta_</code> (means) and <code>var_</code> (variances), shape <code>(n_classes, n_features)</code></td><td>the 30 tumour measurements</td></tr>
+      <tr><td><code>CategoricalNB</code></td><td>labels coded as integers</td><td>share of each label in the class</td><td>(the refund/status columns of the tax data, which the notebook did by hand)</td></tr>
+      <tr><td><code>MultinomialNB</code></td><td>counts</td><td>bag of words: how often each word occurs</td><td>the six titles</td></tr>
+      <tr><td><code>BernoulliNB</code></td><td>0/1 columns</td><td>whether each word appears; absent words count as evidence</td><td>the six titles, as presence</td></tr>
+    </tbody>
+  </table>
+  <p>The smoothing parameter of the discrete variants is <code>alpha</code> (default 1.0 = Laplace; <code>alpha</code> close to 0 = no smoothing).</p>
+
+  <h3>Gaussian naive Bayes on the tumours</h3>
+  <pre class="code"><code>gaussian = make_pipeline(StandardScaler(), GaussianNB())
+cross_val_score(gaussian, X_fit, y_fit, cv=StratifiedKFold(5, shuffle=True, random_state=SEED)).mean().round(3)</code></pre>
+  <pre class="output">np.float64(0.93)</pre>
+  <p>Accuracy 0.93 in 5-fold CV on the training tumours, below the logistic regression (Section 8: 0.978). Many measurements (radius, perimeter, area of a nucleus) are strongly correlated within each class, so the independence assumption is far from true and the same evidence is counted several times; its probabilities also tend to be too extreme. The scaler is harmless for <code>GaussianNB</code> (each column is modelled separately) but keeps the pipeline pattern uniform <a class="sref" data-p="29"></a>.</p>
+
+  <h3>Naive Bayes for text</h3>
+  <p>The <strong>multinomial</strong> model treats a document as a <em>bag of words</em>: it counts every word and ignores order. With Laplace smoothing the probability of word \(w\) in class \(c\) is</p>
+  <div class="formula">
+    \[ P(w\mid c)=\frac{\text{count of }w\text{ in class }c+1}{N_c+|V|} \]
+    <span class="cap">\(N_c\) = total number of word occurrences in class \(c\), \(|V|\) = size of the vocabulary.</span>
+  </div>
+  <pre class="code"><code>titles = pd.DataFrame({
+    "title": ["Obama meets the senate", "The senate votes on the budget", "Obama signs the budget",
+              "The team wins the final", "Basketball team signs a star", "A star wins the basketball final"],
+    "topic": ["politics", "politics", "politics", "sports", "sports", "sports"],
+})
+words = CountVectorizer(stop_words=["the", "a", "on"])
+counts = words.fit_transform(titles["title"])
+text_model = MultinomialNB(alpha=1.0).fit(counts, titles["topic"])
+" ".join(words.get_feature_names_out())</code></pre>
+  <pre class="output">'basketball budget final meets obama senate signs star team votes wins'</pre>
+  <p><code>CountVectorizer</code> lowercases the titles, splits them into words, drops the listed stop words and counts every remaining word per title; <code>fit_transform</code> learns the vocabulary (11 words, alphabetical, <code>get_feature_names_out()</code>) and returns a sparse document-by-word count matrix (6 x 11) <a class="sref" data-p="30-31"></a>. A word learned in <code>fit</code> but unseen in a new text counts 0; a word never seen in <code>fit</code> is <strong>ignored</strong> by <code>transform</code>.</p>
+  <pre class="code"><code>new_title = ["Obama likes basketball"]
+title_counts = words.transform(new_title)
+title_probabilities = np.exp(text_model.predict_log_proba(title_counts))
+pd.DataFrame(title_probabilities, columns=text_model.classes_).round(3), text_model.predict(title_counts)</code></pre>
+  <pre class="output">(   politics  sports
+ 0     0.548   0.452, array(['politics'], dtype='&lt;U8'))</pre>
+  <div class="callout example"><strong class="callout-title">The multinomial result by hand</strong>
+    <p>"likes" is not in the vocabulary, so only <em>obama</em> and <em>basketball</em> count. Politics titles hold \(N=3+3+3=9\) words, sports titles \(N=3+4+4=11\); \(|V|=11\). Obama occurs 2 times in politics and 0 in sports; basketball 0 times in politics and 2 in sports.</p>
+    <p>Politics: \(0.5\cdot\frac{2+1}{9+11}\cdot\frac{0+1}{9+11}=0.5\cdot0.15\cdot0.05=0.00375\). Sports: \(0.5\cdot\frac{0+1}{11+11}\cdot\frac{2+1}{11+11}=0.00310\). Normalised: \(0.00375/(0.00375+0.00310)=0.548\). The two words nearly cancel, and the larger class (11 words) gives each word a smaller smoothed probability, so politics wins narrowly.</p></div>
+  <p>The <strong>Bernoulli</strong> model uses only presence, which suits short texts where a word rarely repeats. It is fitted on the same counts turned into 0/1:</p>
+  <pre class="code"><code>presence = BernoulliNB().fit(counts > 0, titles["topic"])
+presence.predict(title_counts > 0), np.exp(presence.predict_log_proba(title_counts > 0)).round(3)</code></pre>
+  <pre class="output">(array(['politics'], dtype='&lt;U8'), array([[0.692, 0.308]]))</pre>
+  <p>Bernoulli also uses every vocabulary word that does <em>not</em> appear. The new title lacks <em>team, star, wins, final</em>, which are common in the sports titles, so their absence counts for politics: 0.692 against 0.308 <a class="sref" data-p="32-33"></a>.</p>
+  <h3>Text in a pipeline</h3>
+  <p>Counting words learns a vocabulary, so inside cross-validation it must be refitted on every training fold: put it in a pipeline with the classifier. The raw strings go straight into <code>fit</code>/<code>predict</code> (checked on the six titles: it predicts <code>politics</code> with probabilities 0.548 / 0.452, the same as above).</p>
+  <pre class="code"><code>text_pipe = make_pipeline(CountVectorizer(stop_words=["the", "a", "on"]), MultinomialNB(alpha=1.0))
+text_pipe.fit(titles["title"], titles["topic"])
+text_pipe.predict(["Obama likes basketball"])      # array(['politics'], ...)
+text_pipe.predict_proba(["Obama likes basketball"]).round(3)   # [[0.548, 0.452]]</code></pre>
+  <p>The step names are the lower-cased class names, <code>countvectorizer</code> and <code>multinomialnb</code>, so a grid over the smoothing would use <code>multinomialnb__alpha</code>. <code>TfidfVectorizer</code> (not used in the notebook) is the drop-in replacement that weights words by how rare they are across documents instead of counting them.</p>
+  <div class="callout exam"><strong class="callout-title">Exam trap</strong><p>Naive Bayes needs <em>no</em> distance and <em>no</em> scaling, a single zero count kills a class unless you smooth, and the "naive" part is independence <em>given the class</em> (not independence of the columns overall). Multinomial counts frequency; Bernoulli counts presence and penalises absence.</p></div>
+
+  <div class="quiz" data-section="s5"></div>
+</section>
+
+<section id="s6">
+  <h2>Cross-validation for classifiers</h2>
+  <p>Exercise 4 introduced k-fold cross-validation: split the training rows into k folds, train on k&minus;1 folds, score on the remaining one, rotate, and average. For classification the folds are <strong>stratified</strong>: each fold keeps the class shares of the whole training set <a class="sref" data-p="36"></a>. With the 455 training tumours (170 malignant) and 5 folds, every training part has 364 rows and every validation fold 91 rows with <em>exactly 34 malignant</em>. Plain shuffled <code>KFold</code> on the same rows gives 33, 36, 37, 38 and 26 malignant tumours per fold (my run): a fold of 26 is a noisier, differently balanced test.</p>
+
+  <pre class="code" data-title="StratifiedKFold and cross_validate"><code>strata = StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED)
+small_tree = DecisionTreeClassifier(criterion="entropy", max_depth=3, min_samples_leaf=3, random_state=SEED)
+tree_scores = cross_validate(small_tree, X_fit, y_fit, scoring=["precision", "recall", "f1"], cv=strata)
+pd.DataFrame(tree_scores).drop(columns=["fit_time", "score_time"]).round(3)</code></pre>
+  <pre class="output">   test_precision  test_recall  test_f1
+0           1.000        0.912    0.954
+1           0.868        0.971    0.917
+2           0.846        0.971    0.904
+3           1.000        0.824    0.903
+4           0.969        0.912    0.939</pre>
+  <pre class="code"><code>round(tree_scores["test_f1"].mean(), 3), round(tree_scores["test_f1"].std(), 3)</code></pre>
+  <pre class="output">(np.float64(0.923), np.float64(0.02))</pre>
+  <ul>
+    <li><code>StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED)</code> is an <em>object</em> that defines the folds. <code>shuffle=True</code> shuffles each class before splitting; <code>random_state</code> fixes it. Reusing the same object for every model gives all models the <strong>same folds</strong>, which is what a fair comparison needs.</li>
+    <li><code>cross_validate</code> returns a <em>dict</em> of arrays with one entry per fold: <code>fit_time</code>, <code>score_time</code> and <code>test_&lt;metric&gt;</code> for each name in <code>scoring</code> (add <code>return_train_score=True</code> for <code>train_&lt;metric&gt;</code>). Wrapping it in <code>pd.DataFrame</code> gives one row per fold (5 rows) and the notebook drops the two timing columns.</li>
+    <li><code>cross_val_score(model, X, y, cv=..., scoring=...)</code> is the one-metric shortcut: it returns only the array of 5 scores. Its default scoring is the model's <code>score</code>: accuracy for a classifier. Passing an integer <code>cv=5</code> to a classifier already means <em>unshuffled</em> stratified folds, but a splitter object makes shuffling and the seed explicit.</li>
+    <li>The tree has precision 0.846 to 1.000 and recall 0.824 to 0.971 across folds: five folds, five different pictures. The mean F1 is 0.923 and the standard deviation 0.02 (NumPy's <code>.std()</code> divides by n, <code>ddof=0</code>) <a class="sref" data-p="36"></a>.</li>
+  </ul>
+
+  <h3>How much a score moves</h3>
+  <p>A single held-out split gives a score that depends on which rows land in it. The notebook scores the scaled logistic regression on 200 random stratified 80/20 splits of all 569 tumours, and then by 5-fold CV repeated with 200 different shuffles <a class="sref" data-p="37"></a>.</p>
+  <pre class="code"><code>model = make_pipeline(StandardScaler(), LogisticRegression())
+holdout = []
+for seed in range(200):
+    X_tr, X_te, y_tr, y_te = train_test_split(X_cells, y_cells, test_size=0.2, stratify=y_cells,
+                                              random_state=seed)
+    holdout.append(accuracy_score(y_te, model.fit(X_tr, y_tr).predict(X_te)))
+repeated = RepeatedStratifiedKFold(n_splits=5, n_repeats=200, random_state=SEED)
+fold_accuracy = cross_val_score(model, X_cells, y_cells, cv=repeated, scoring="accuracy")
+fold_accuracy = fold_accuracy.reshape(200, 5).mean(axis=1)
+spread = pd.DataFrame({"one 80/20 split": holdout, "5-fold mean": fold_accuracy}).describe()
+spread.loc[["mean", "std", "min", "max"]].round(4)</code></pre>
+  <pre class="output">      one 80/20 split  5-fold mean
+mean           0.9772       0.9774
+std            0.0131       0.0035
+min            0.9298       0.9684
+max            1.0000       0.9859</pre>
+  <ul>
+    <li><code>RepeatedStratifiedKFold(n_splits=5, n_repeats=200)</code> yields 5 x 200 = <strong>1000</strong> (train, validation) pairs, so <code>cross_val_score</code> returns 1000 scores; <code>reshape(200, 5)</code> puts one repeat per row and <code>.mean(axis=1)</code> averages the five folds of each repeat: 200 CV estimates.</li>
+    <li>Both columns have the same mean (about 0.977): neither is biased. But one 80/20 split scores anywhere from 0.930 to 1.000 (SD 0.013) while the mean of five folds varies four times less (SD 0.0035). A single split is a lottery; averaging over folds is far more stable.</li>
+    <li>The spread measures how much the score depends on the <em>split of this dataset</em>, not how it would vary on new datasets.</li>
+  </ul>
+
+  <h3>Choosing the number of folds</h3>
+  <pre class="code"><code>rows = {}
+for k in [2, 3, 5, 10, 20]:
+    k_scores = cross_val_score(model, X_fit, y_fit, cv=StratifiedKFold(k, shuffle=True, random_state=SEED))
+    rows[k] = {"mean accuracy": k_scores.mean(), "fold std": k_scores.std()}
+pd.DataFrame(rows).round(4)</code></pre>
+  <pre class="output">                   2       3       5       10      20
+mean accuracy  0.9714  0.9649  0.9736  0.9670  0.9671
+fold std       0.0065  0.0081  0.0149  0.0203  0.0361</pre>
+  <p>The fold standard deviation <em>grows</em> with k (0.0065 at k = 2, 0.0361 at k = 20), because each validation fold gets smaller (about 23 rows at k = 20) and a score on a handful of rows is noisy; the mean accuracy barely moves here. In general <a class="sref" data-p="38"></a>:</p>
+  <table class="tbl compact">
+    <thead><tr><th>Small k (2, 3)</th><th>Large k (10, 20, n)</th></tr></thead>
+    <tbody>
+      <tr><td>few fits, cheap</td><td>k fits: expensive</td></tr>
+      <tr><td>each model trains on fewer rows (e.g. 50 % at k = 2): the estimate is <strong>pessimistic</strong> (biased upwards in error)</td><td>each model trains on almost all rows: little bias</td></tr>
+      <tr><td>big validation folds: stable fold scores</td><td>tiny validation folds: noisy fold scores; training sets overlap heavily so the models are highly correlated</td></tr>
+    </tbody>
+  </table>
+  <p>5 or 10 is the usual compromise. <strong>Leave-one-out</strong> (<code>LeaveOneOut()</code>, k = number of rows) is the extreme: with the 455 training tumours it makes 455 fits and every validation "fold" is one row, which can only be right or wrong (0/1), so per-fold metrics like precision are meaningless and only the average counts. For the scaled logistic regression its accuracy is 0.9648 (my run). Cost grows linearly with k.</p>
+
+  <h3>Splits that follow the data</h3>
+  <p>A random split assumes the rows are independent. Two common kinds of data break that, and each has its own splitter <a class="sref" data-p="39"></a>:</p>
+  <div class="grid2">
+    <div class="card"><h4>Grouped rows: <code>GroupKFold</code></h4><p>Several images of one patient, several loans of one customer. If a patient's rows are spread over training and validation, the model is scored on a patient it has already seen. <code>GroupKFold</code> keeps every group inside exactly one fold: <code>cv.split(X, y, groups=groups)</code>, and <code>cross_val_score(..., groups=groups, cv=GroupKFold(4))</code>.</p></div>
+    <div class="card"><h4>Ordered rows: <code>TimeSeriesSplit</code></h4><p>Daily sales, sensor logs. A shuffled split trains on the future and scores on the past. <code>TimeSeriesSplit</code> always trains on <em>earlier</em> rows and validates on <em>later</em> ones; the training window grows and the folds are never shuffled.</p></div>
+  </div>
+  <pre class="code"><code>rows_12 = np.arange(12)
+groups = np.repeat(["A", "B", "C", "D"], 3)
+time_splits = list(TimeSeriesSplit(n_splits=4).split(rows_12))
+pd.DataFrame({
+    "grouped": ["".join(groups[held]) for _, held in GroupKFold(n_splits=4).split(rows_12, groups=groups)],
+    "time: train": [f"{fit.min()}-{fit.max()}" for fit, _ in time_splits],
+    "time: validate": [f"{held.min()}-{held.max()}" for _, held in time_splits],
+}, index=[f"split {i + 1}" for i in range(4)])</code></pre>
+  <pre class="output">        grouped time: train time: validate
+split 1     DDD         0-3            4-5
+split 2     CCC         0-5            6-7
+split 3     BBB         0-7            8-9
+split 4     AAA         0-9          10-11</pre>
+  <ul>
+    <li><code>np.repeat(["A","B","C","D"], 3)</code> = <code>A A A B B B C C C D D D</code>: 12 rows in 4 groups of 3. <code>split</code> yields pairs of index arrays; the code keeps only the validation indices (<code>held</code>) and looks up their group labels. Each validation fold is one whole group: <code>DDD</code>, <code>CCC</code>, &hellip; Note that <code>GroupKFold</code> does not stratify (its <code>shuffle</code> option defaults to <code>False</code>).</li>
+    <li><code>TimeSeriesSplit(n_splits=4)</code> on 12 rows: the validation block is \(12//(4+1)=2\) rows; train 0&ndash;3 / validate 4&ndash;5, train 0&ndash;5 / validate 6&ndash;7, &hellip;, train 0&ndash;9 / validate 10&ndash;11. The first rows are never validated, and the training window only grows to the right. (With <code>n_splits=3</code> on 12 rows: validate blocks of 3, trains 0&ndash;2, 0&ndash;5, 0&ndash;8, checked.)</li>
+  </ul>
+
+  <div class="widget" id="w-cv">
+    <div class="widget-title">Cross-validation splitters: who is trained on, who is validated</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Splitter <select name="kind"><option value="kfold">KFold (no shuffle)</option><option value="kshuf">KFold, shuffled</option><option value="strat" selected>StratifiedKFold, shuffled</option><option value="group">GroupKFold</option><option value="time">TimeSeriesSplit</option></select></label>
+        <label>n_splits <input type="range" name="k" min="2" max="6" step="1" value="4"> <output data-for="k"></output></label>
+        <button class="btn small" type="button" data-action="reseed">Reshuffle</button>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="pos"></b><span>malignant rows (&bull;) per validation fold</span></div>
+        <div class="stat"><b data-out="leak"></b><span>groups present in both train and validation</span></div>
+        <div class="stat"><b data-out="fut"></b><span>folds that train on rows later than a validation row</span></div>
+      </div>
+      <p class="note">24 rows: 8 are positive (a dot), and consecutive rows belong to the same group (colour band under the row: 6 groups of 4). Orange = validation, blue = training, empty = unused. Try each splitter: Stratified keeps the dot count almost equal; plain KFold can put them unevenly; only GroupKFold has 0 shared groups; only TimeSeriesSplit never trains on the future (and leaves the earliest rows out of validation). The splitter is an idealised copy of scikit-learn's rules.</p>
+    </div>
+  </div>
+
+  <details class="reveal task">
+    <summary>Exam-style task: 10-fold CV with <code>cross_val_score</code> on 1000 rows and a grid of 12 combinations. How many model fits does <code>GridSearchCV(..., cv=10)</code> perform?</summary>
+    <p>12 x 10 = 120 fits during the search, plus 1 refit of the best combination on all 1000 rows (<code>refit=True</code> by default) = <strong>121</strong>.</p>
+  </details>
+
+  <div class="quiz" data-section="s6"></div>
+</section>
+
+<section id="s7">
+  <h2>Pipelines and leakage in the folds</h2>
+  <p>Exercise 3 showed that a preparation step fitted on <em>all</em> rows learns from rows it is later judged on. Inside cross-validation the same holds for every fold: <strong>each preparation step must be refitted on the training folds of each split</strong>. A <strong>pipeline</strong> does exactly that, because <code>cross_validate</code> (and every search) refits the <em>whole</em> pipeline on each split <a class="sref" data-p="41-42"></a>. In plain words: if the held-out fold has been seen while preparing the data, it is no longer new data, and its score is too good.</p>
+
+  <h3>What a pipeline is</h3>
+  <pre class="code"><code>model = make_pipeline(StandardScaler(), LogisticRegression())
+# the same thing, with explicit names:
+model = Pipeline([("scale", StandardScaler()), ("clf", LogisticRegression())])
+model.named_steps            # {'standardscaler': ..., 'logisticregression': ...}
+model[-1]                    # the last step (the classifier); model[:-1] is the preprocessing part</code></pre>
+  <ul>
+    <li><code>make_pipeline(*steps)</code> names each step by its <strong>lower-cased class name</strong>: <code>standardscaler</code>, <code>logisticregression</code>. <code>Pipeline([(name, step), &hellip;])</code> lets you choose the names.</li>
+    <li>All steps but the last must be <em>transformers</em> (<code>fit</code> + <code>transform</code>); the last may be a transformer or an estimator. <code>pipe.fit(X, y)</code> runs <code>fit_transform</code> through the transformers and <code>fit</code> on the last step; <code>pipe.predict(X)</code> runs <code>transform</code> through the transformers and <code>predict</code> at the end, so the scaler applies the <em>training</em> mean and SD to new rows.</li>
+    <li>A hyperparameter of a step is addressed as <strong><code>stepname__parameter</code></strong> with <em>two</em> underscores: <code>logisticregression__C</code>, <code>selectkbest__k</code>, <code>kneighborsclassifier__n_neighbors</code>, <code>multinomialnb__alpha</code>. This is how grids and random searches reach inside a pipeline; <code>pipe.get_params()</code> lists every valid name.</li>
+  </ul>
+
+  <div class="callout warn"><strong class="callout-title">Which steps leak?</strong><p>Anything that <em>learns from data</em> before the split: scalers (mean, SD), imputers (the mean to fill), encoders that look at the target, feature selection (especially: it looks at <code>y</code>), PCA, vectorisers (vocabulary), resamplers. A step that only applies a fixed rule (take the log, drop a column by name) cannot leak.</p></div>
+
+  <h3>The leakage experiment</h3>
+  <p>Fitting the <strong>scaler</strong> on all rows before cross-validation leaks only a little, because the mean and the SD barely move. On the tumours I measured 0.9758 (scaled outside) against 0.9736 (scaled inside the pipeline): a bias of 0.002. A step that looks at the <strong>response</strong> leaks much more. <strong>Feature selection</strong> keeps the columns most associated with the labels; selected on all rows it chooses columns that happen to match the labels of the held-out folds as well. The demonstration uses 100 rows of pure noise, 5,000 random columns and random labels, so no model can do better than chance (accuracy 0.5).</p>
+  <pre class="code" data-title="Selection outside the folds against inside the pipeline"><code>noise = np.random.default_rng(SEED).normal(size=(100, 5000))
+labels = np.random.default_rng(SEED + 1).integers(0, 2, size=100)
+selected = SelectKBest(f_classif, k=20).fit_transform(noise, labels)
+before = cross_val_score(LogisticRegression(), selected, labels, cv=strata).mean()
+inside = cross_val_score(make_pipeline(SelectKBest(f_classif, k=20), LogisticRegression()), noise, labels,
+                         cv=strata).mean()
+round(before, 3), round(inside, 3)</code></pre>
+  <pre class="output">(np.float64(0.86), np.float64(0.47))</pre>
+  <ol class="steps">
+    <li><code>noise</code> is a 100 x 5000 matrix of standard-normal numbers and <code>labels</code> are 100 coin flips from a <em>different</em> generator (<code>SEED + 1</code>): the columns and the labels are unrelated by construction.</li>
+    <li><code>SelectKBest(f_classif, k=20).fit_transform(noise, labels)</code> computes an ANOVA F statistic of every column against the labels <strong>on all 100 rows</strong> and keeps the 20 best. Among 5,000 random columns some always correlate with the labels by chance. <strong>This is the leak</strong>: the labels of the future validation folds were used to pick the columns.</li>
+    <li><code>before</code>: cross-validating a logistic regression on the 20 already-chosen columns gives <strong>0.86</strong>, a fantasy.</li>
+    <li><code>inside</code>: the selector sits in a pipeline, so on each split it is fitted on the 80 training rows only, and the validation rows are transformed with the columns chosen there. The score is <strong>0.47</strong>, i.e. chance, which is the truth.</li>
+  </ol>
+  <p>The optimistic bias is 0.86 &minus; 0.47 = <strong>0.39</strong> in accuracy on this draw (the mean over 20 different noise draws, my run: 0.882 against 0.516). Selected inside the pipeline, the procedure scores close to chance; every step that learns from the data sees the training folds only <a class="sref" data-p="42"></a>.</p>
+  <figure class="fig">
+    <svg viewBox="0 0 520 150" width="520" role="img" aria-label="Bar chart: cross-validated accuracy on random labels, 0.86 outside and 0.47 inside the pipeline">
+      <text x="10" y="30" font-size="12">selected on all rows, then CV</text>
+      <rect x="190" y="14" width="258" height="26" fill="var(--bad)" opacity=".85"/><text x="198" y="32" font-size="13" fill="var(--surface)" font-weight="700">0.86</text>
+      <text x="10" y="80" font-size="12">selected inside the pipeline</text>
+      <rect x="190" y="64" width="141" height="26" fill="var(--c1)" opacity=".9"/><text x="198" y="82" font-size="13" fill="var(--surface)" font-weight="700">0.47</text>
+      <line x1="190" y1="8" x2="190" y2="104" stroke="var(--ink-3)"/><line x1="340" y1="8" x2="340" y2="104" stroke="var(--ink)" stroke-dasharray="5 4"/>
+      <text x="340" y="120" text-anchor="middle" font-size="11" fill="var(--ink-2)">chance = 0.5</text>
+      <text x="190" y="120" text-anchor="middle" font-size="11" fill="var(--ink-2)">0</text><text x="490" y="120" text-anchor="middle" font-size="11" fill="var(--ink-2)">1</text>
+      <text x="340" y="142" text-anchor="middle" font-size="11" fill="var(--ink-2)">cross-validated accuracy on random labels</text>
+    </svg>
+    <figcaption>The same 100 rows of noise: a leaky procedure "predicts" random labels with 86 % accuracy.</figcaption>
+  </figure>
+
+  <div class="callout exam"><strong class="callout-title">The rule</strong><p>Split first, then fit every learned step on the training part only. Inside cross-validation that means: <strong>put every fitted step in the pipeline and give the <em>pipeline</em> to <code>cross_val_score</code>/<code>cross_validate</code>/<code>GridSearchCV</code></strong>, never pre-transformed data. A test of a leak: "did any step see the validation rows or their labels when it was fitted?"</p></div>
+
+  <div class="widget" id="w-leak">
+    <div class="widget-title">Leak or no leak?</div>
+    <div class="widget-body">
+      <div class="leak-q"></div>
+      <div class="controls">
+        <button class="btn small" type="button" data-action="yes">It leaks</button>
+        <button class="btn small" type="button" data-action="no">No leak</button>
+        <button class="btn small" type="button" data-action="next">Next snippet</button>
+      </div>
+      <div class="readout">
+        <div class="stat"><b data-out="score"></b><span>correct</span></div>
+        <div class="stat"><b data-out="idx"></b><span>snippet</span></div>
+      </div>
+      <p class="leak-fb note">Read the snippet, then decide.</p>
+    </div>
+  </div>
+
+  <details class="reveal">
+    <summary>Why is selecting features on the training set only (before CV) still wrong?</summary>
+    <p>If you select on the 455 training rows and then cross-validate on those same 455, every validation fold was inside the selection step. Only a step refitted inside each split is clean. The test set, which never took part, is clean.</p>
+  </details>
+
+  <div class="quiz" data-section="s7"></div>
+</section>
+
+<section id="s8">
+  <h2>Tuning hyperparameters and choosing the classifier</h2>
+  <p>A <strong>hyperparameter</strong> (k, <code>max_depth</code>, <code>C</code>, &hellip;) is set before fitting, so it is chosen by comparing held-out scores, never training scores. A <strong>validation curve</strong> plots training and cross-validated score against one hyperparameter; <code>validation_curve</code> cross-validates the tree for every <code>max_depth</code> from 1 to 12 <a class="sref" data-p="43-44"></a>.</p>
+  <pre class="code"><code>depth_range = np.arange(1, 13)
+train_scores, valid_scores = validation_curve(DecisionTreeClassifier(random_state=SEED), X_fit, y_fit,
+                                              param_name="max_depth", param_range=depth_range, cv=strata,
+                                              scoring="accuracy")
+int(depth_range[valid_scores.mean(axis=1).argmax()]), round(valid_scores.mean(axis=1).max(), 3)</code></pre>
+  <pre class="output">(2, np.float64(0.934))</pre>
+  <p><code>train_scores</code> and <code>valid_scores</code> have shape <code>(12, 5)</code> (depths x folds), so <code>.mean(axis=1)</code> averages the folds. Training accuracy reaches 1 once the tree can put every tumour in a pure leaf; validation accuracy stops improving after two levels: best depth 2 with accuracy 0.934. Deeper trees only memorise.</p>
+
+  <h3>Grid search</h3>
+  <p><strong>Grid search</strong> tries every combination of the listed values, cross-validates each, and then <strong>refits the best combination on all rows it received</strong>, so the fitted search behaves like a model <a class="sref" data-p="45"></a>.</p>
+  <pre class="code"><code>parameters = {
+    "criterion": ["gini", "entropy", "log_loss"],
+    "max_depth": [None, 1, 2, 3, 4, 5],
+    "min_samples_split": [2, 3, 4, 5],
+}
+grid_search = GridSearchCV(DecisionTreeClassifier(random_state=SEED), param_grid=parameters, cv=strata,
+                           scoring="recall")
+grid_search.fit(X_fit, y_fit)
+grid_search.best_params_, round(grid_search.best_score_, 3)</code></pre>
+  <pre class="output">({'criterion': 'entropy', 'max_depth': 2, 'min_samples_split': 2},
+ np.float64(0.959))</pre>
+  <ul>
+    <li>3 x 6 x 4 = <strong>72 combinations</strong>, 5 folds each: <strong>360 fits</strong>, plus 1 final refit = 361. Cost multiplies: one more hyperparameter with 5 values would make 1,800 fits.</li>
+    <li><code>scoring="recall"</code> makes the search prefer the tree that misses the fewest malignant tumours, the metric chosen in Section 3. The default would be accuracy.</li>
+    <li>Attributes after <code>fit</code>: <code>best_params_</code> (dict), <code>best_score_</code> (mean CV score of the best combination, 0.959), <code>best_estimator_</code> (the refitted model: a ready <code>DecisionTreeClassifier</code>), <code>best_index_</code>, <code>cv_results_</code> (dict of arrays: <code>params</code>, <code>mean_test_score</code>, <code>std_test_score</code>, <code>rank_test_score</code>, <code>split0_test_score</code> &hellip;, times; wrap it in <code>pd.DataFrame</code>). <code>refit=True</code> is the default; <code>grid_search.predict(X)</code> uses the refitted best model.</li>
+    <li>Ties: in my run <strong>eight</strong> of the 72 combinations share the best mean recall 0.9588 (all depth 2, entropy or log_loss, any <code>min_samples_split</code>); <code>best_params_</code> returns the first of them in grid order (index 32). So <code>min_samples_split</code> did not matter here.</li>
+  </ul>
+
+  <h3>Random search</h3>
+  <p><strong>Random search</strong> samples a fixed number <code>n_iter</code> of combinations from <em>distributions</em>. When only a few hyperparameters matter, it tries more distinct values of each for the same budget (a 3 x 3 grid tries 3 values of each parameter; 9 random points try 9) <a class="sref" data-p="46"></a>.</p>
+  <pre class="code"><code>random_search = RandomizedSearchCV(make_pipeline(StandardScaler(), LogisticRegression()),
+                                   param_distributions={"logisticregression__C": stats.loguniform(1e-3, 100)},
+                                   n_iter=20, cv=strata, scoring="recall", random_state=SEED)
+random_search.fit(X_fit, y_fit)
+round(random_search.best_params_["logisticregression__C"], 3), round(random_search.best_score_, 3)</code></pre>
+  <pre class="output">(np.float64(0.618), np.float64(0.959))</pre>
+  <ul>
+    <li><code>stats.loguniform(1e-3, 100)</code> draws C so that its <em>logarithm</em> is uniform between 0.001 and 100: right for a scale parameter spanning orders of magnitude. A plain uniform would almost never try small values.</li>
+    <li>The key is <code>logisticregression__C</code>: step name, two underscores, parameter. 20 draws x 5 folds = 100 fits + 1 refit. <code>random_state</code> makes the draws reproducible. Chosen C = 0.618, mean recall 0.959.</li>
+  </ul>
+  <div class="callout warn"><strong class="callout-title">The best score is optimistic</strong><p><code>best_score_</code> is the <em>largest</em> of many noisy scores, so it is biased upwards: the search chooses hyperparameters, and the <strong>test set</strong> measures the result. To estimate the whole tuning procedure honestly without a test set use <strong>nested CV</strong>: a <code>GridSearchCV</code> (inner loop) passed to <code>cross_val_score</code> (outer loop). With C in [0.01, 0.1, 1, 10] on the scaled logistic regression the inner search picks C = 0.1 (CV accuracy 0.9736) and the nested estimate is 0.9736 (my run). It costs outer folds x inner fits.</p></div>
+
+  <div class="widget" id="w-grid">
+    <div class="widget-title">Grid search against random search on one surface</div>
+    <div class="widget-body">
+      <div class="controls">
+        <label>Budget (evaluations) <input type="range" name="n" min="4" max="49" step="1" value="9"> <output data-for="n"></output></label>
+        <button class="btn small" type="button" data-action="reseed">New random draw</button>
+      </div>
+      <div class="plot-host"></div>
+      <div class="readout">
+        <div class="stat"><b data-out="g"></b><span>best score, grid</span></div>
+        <div class="stat"><b data-out="r"></b><span>best score, random</span></div>
+        <div class="stat"><b data-out="gv"></b><span>distinct values of the important parameter, grid</span></div>
+        <div class="stat"><b data-out="rv"></b><span>same, random</span></div>
+      </div>
+      <p class="note">The score depends sharply on the horizontal hyperparameter (a narrow ridge near 0.62) and hardly on the vertical one. Squares = grid points, circles = random points. A grid wastes most of its budget re-testing the same few horizontal values; random search tries a new horizontal value every time. Press "New random draw" several times: random usually, not always, beats the grid at equal budget.</p>
+    </div>
+  </div>
+
+  <h3>Choosing the classifier</h3>
+  <p>The candidates are compared on the <strong>same stratified folds</strong> and the same metrics, so their scores differ only because the models differ <a class="sref" data-p="47"></a>. The searches already refitted their best models on the 455 training tumours, so <code>best_estimator_</code> is a ready model.</p>
+  <pre class="code"><code>candidates = {
+    "most frequent class": DummyClassifier(strategy="most_frequent"),
+    "Gaussian naive Bayes": make_pipeline(StandardScaler(), GaussianNB()),
+    "logistic regression": random_search.best_estimator_,
+    "k nearest neighbours": make_pipeline(StandardScaler(), KNeighborsClassifier(n_neighbors=5)),
+    "decision tree": grid_search.best_estimator_,
+}
+comparison = pd.DataFrame({
+    name: {metric: cross_val_score(model, X_fit, y_fit, cv=strata, scoring=metric).mean()
+           for metric in ["accuracy", "precision", "recall", "f1"]}
+    for name, model in candidates.items()}).T
+comparison.round(3)</code></pre>
+  <pre class="output">                      accuracy  precision  recall     f1
+most frequent class      0.626      0.000   0.000  0.000
+Gaussian naive Bayes     0.930      0.921   0.888  0.904
+logistic regression      0.978      0.982   0.959  0.970
+k nearest neighbours     0.965      0.994   0.912  0.951
+decision tree            0.921      0.859   0.959  0.902</pre>
+  <ul>
+    <li>The dict comprehension is a loop over models (rows) and metrics (columns); <code>.T</code> transposes so models are rows. Each cell is one 5-fold <code>cross_val_score</code> mean with the same <code>strata</code> object.</li>
+    <li><strong>Gaussian naive Bayes</strong> is clearly weaker than the other three. <strong>Logistic regression</strong> has the highest accuracy (0.978) and F1 (0.970) and shares the highest recall (0.959) with the tree, which gets it with far more false alarms (precision 0.859). <strong>kNN</strong> has the highest precision (0.994) but misses more cancers (recall 0.912). The dummy: accuracy 0.626 (the benign share of the training data) and zero for the rest <a class="sref" data-p="48"></a>.</li>
+    <li>Decision rule: the metric chosen for the problem (recall for screening) first, then F1/precision as tie-breakers; simpler and faster model if scores tie.</li>
+  </ul>
+  <pre class="code"><code>chosen = random_search.best_estimator_
+print(classification_report(y_held, chosen.predict(X_held), target_names=["benign", "malignant"]))</code></pre>
+  <pre class="output">              precision    recall  f1-score   support
+
+      benign       0.99      0.99      0.99        72
+   malignant       0.98      0.98      0.98        42
+
+    accuracy                           0.98       114
+   macro avg       0.98      0.98      0.98       114
+weighted avg       0.98      0.98      0.98       114</pre>
+  <p>The test set is used <strong>once</strong>, for the chosen model: it finds almost every malignant tumour (recall 0.98, i.e. 41 of 42) with few false alarms <a class="sref" data-p="49-50"></a>. Test scores are never used to go back and choose another model.</p>
+
+  <div class="quiz" data-section="s8"></div>
+</section>
+
+<section id="s9">
+  <h2>Summary and exam checklist</h2>
+  <div class="grid2">
+    <div class="card"><h4>Workflow</h4><ol class="steps"><li>Encode the target, positive class = the case to detect.</li><li><code>train_test_split(..., stratify=y)</code>; park the test set.</li><li>Baseline with <code>DummyClassifier</code>.</li><li>Models inside pipelines (scaling for logistic, kNN).</li><li>Compare and tune by stratified CV on the training rows (same folds).</li><li>Pick by the metric that matches the costs; test once.</li></ol></div>
+    <div class="card"><h4>Numbers to remember</h4><ul><li>569 rows, 212 malignant (37 %); split 455 / 114; test = 72 benign + 42 malignant.</li><li>Logistic test matrix [[71, 1], [2, 40]]: acc 0.974, precision 0.976, recall 0.952, F1 0.964.</li><li>Dummy: acc 0.632, recall 0.</li><li>Tax example: 0.000539 / 0 without smoothing, 0.000587 / 0.000324 (P = 0.644) with.</li><li>Leak: 0.86 outside vs 0.47 inside.</li><li>Grid: 72 x 5 = 360 fits.</li></ul></div>
+  </div>
+  <table class="tbl compact">
+    <thead><tr><th>Model</th><th>Needs scaling?</th><th>Key hyperparameters</th><th>Weak point</th></tr></thead>
+    <tbody>
+      <tr><td>Logistic regression</td><td>yes</td><td><code>C</code> (inverse penalty), <code>max_iter</code></td><td>linear boundary</td></tr>
+      <tr><td>kNN</td><td>yes, essential</td><td><code>n_neighbors</code></td><td>slow prediction, scale-sensitive</td></tr>
+      <tr><td>Decision tree</td><td>no</td><td><code>max_depth</code>, <code>min_samples_leaf</code>, <code>criterion</code></td><td>overfits when deep</td></tr>
+      <tr><td>Naive Bayes</td><td>no</td><td><code>alpha</code> (discrete variants)</td><td>independence assumption, extreme probabilities</td></tr>
+    </tbody>
+  </table>
+  <details class="reveal task">
+    <summary>Exam-style task: a 5-fold <code>RandomizedSearchCV</code> with <code>n_iter=30</code> over a pipeline (scaler + kNN). How many fits, and what is the name of the k parameter?</summary>
+    <p>30 x 5 = 150 fits + 1 refit = 151. The parameter is <code>kneighborsclassifier__n_neighbors</code>.</p>
+  </details>
+  <details class="reveal task">
+    <summary>Exam-style task: your colleague reports 0.97 accuracy after <code>X2 = SelectKBest(f_classif, k=10).fit_transform(X, y)</code> followed by 10-fold <code>cross_val_score</code> on <code>X2</code>. What is wrong and how do you fix it?</summary>
+    <p>The selector saw the labels of every validation fold, so the score is optimistic (leak). Fix: <code>cross_val_score(make_pipeline(SelectKBest(f_classif, k=10), model), X, y, cv=...)</code>.</p>
+  </details>
+  <p>Continue with <a href="a5b.html">part II</a>: credit data, thresholds and costs, ROC/PR curves, calibration, class imbalance, fairness and kappa.</p>
+  <div class="quiz" data-section="s9"></div>
+</section>
+
+<!--SECTIONS-END-->
+
+</main>
+<script src="../assets/manifest.js"></script>
+<script src="../assets/app.js"></script>
+<script>
+VNP.onReady(function () {
+  const S = VNP.stats;
+  const sig = z => 1 / (1 + Math.exp(-z));
+  const f2 = (x, d) => (isFinite(x) ? x.toFixed(d === undefined ? 3 : d) : 'n/a');
+
+  /* ---------- 1-D logistic regression ---------- */
+  (function () {
+    const rng = S.rng(11);
+    const pts = [];
+    for (let i = 0; i < 12; i++) pts.push([Math.min(9.5, Math.max(0.5, 3.8 + 1.3 * S.randn(rng))), 0]);
+    for (let i = 0; i < 12; i++) pts.push([Math.min(9.5, Math.max(0.5, 6.2 + 1.3 * S.randn(rng))), 1]);
+    const plot = VNP.plot(document.querySelector('#w-logit .plot-host'), { w: 640, h: 280, x: [0, 10], y: [-0.08, 1.08], xlabel: 'size score x', ylabel: 'P(malignant)', xticks: 10, yticks: [0, 0.25, 0.5, 0.75, 1] });
+    VNP.widget('#w-logit', function (v, el) {
+      const b1 = v.b1, mid = v.mid, t = v.thr;
+      const p = x => sig(b1 * (x - mid));
+      plot.clear();
+      plot.fn(p, { from: 0, to: 10, color: 'var(--c1)', n: 200 });
+      plot.hline(t, { color: 'var(--ink-3)' });
+      const xb = mid + Math.log(t / (1 - t)) / b1;
+      plot.vline(xb, { color: 'var(--c2)', label: 'boundary' });
+      plot.dots(pts.map(q => [q[0], q[1] === 1 ? 1 : 0]), { r: 4.5, color: (d, i) => pts[i][1] === 1 ? 'var(--c2)' : 'var(--c1)', opacity: .85 });
+      let ll = 0, tp = 0, fp = 0, fn = 0, tn = 0;
+      pts.forEach(q => {
+        const pp = Math.min(1 - 1e-9, Math.max(1e-9, p(q[0])));
+        ll += -(q[1] * Math.log(pp) + (1 - q[1]) * Math.log(1 - pp));
+        const pr = pp >= t ? 1 : 0;
+        if (pr && q[1]) tp++; else if (pr) fp++; else if (q[1]) fn++; else tn++;
+      });
+      VNP.out(el, { or: Math.exp(b1), xb: xb, ll: ll / pts.length, acc: (tp + tn) / pts.length, rec: tp + fn ? tp / (tp + fn) : 0, prec: tp + fp ? tp / (tp + fp) : 0 }, 3);
+    });
+  })();
+
+  /* ---------- confusion-matrix calculator ---------- */
+  (function () {
+    const host = document.querySelector('#w-cm .plot-host');
+    const presets = { p05: [71, 1, 2, 40], p01: [63, 9, 0, 42], p09: [72, 0, 7, 35], dummy: [72, 0, 42, 0] };
+    VNP.widget('#w-cm', function (v, el, action) {
+      if (action && presets[action]) {
+        ['tn', 'fp', 'fn', 'tp'].forEach((k, i) => { el.querySelector('[name=' + k + ']').value = presets[action][i]; v[k] = presets[action][i]; });
+      }
+      const tn = Math.max(0, +v.tn || 0), fp = Math.max(0, +v.fp || 0), fn = Math.max(0, +v.fn || 0), tp = Math.max(0, +v.tp || 0);
+      const n = tn + fp + fn + tp;
+      const d = (a, b) => b > 0 ? a / b : 0;
+      const prec = d(tp, tp + fp), rec = d(tp, tp + fn), spec = d(tn, tn + fp);
+      host.innerHTML = '<table class="tbl num compact" style="margin:0 auto;text-align:center"><thead><tr><th></th><th>pred 0 (benign)</th><th>pred 1 (malignant)</th><th>row sum</th></tr></thead><tbody>' +
+        '<tr><th>actual 0 (benign)</th><td class="good">TN = ' + tn + '</td><td class="hi">FP = ' + fp + '</td><td>' + (tn + fp) + '</td></tr>' +
+        '<tr><th>actual 1 (malignant)</th><td class="bad">FN = ' + fn + '</td><td class="good">TP = ' + tp + '</td><td>' + (fn + tp) + '</td></tr>' +
+        '<tr><th>column sum</th><td>' + (tn + fn) + '</td><td>' + (fp + tp) + '</td><td>n = ' + n + '</td></tr></tbody></table>';
+      VNP.out(el, { acc: d(tp + tn, n), prec: prec, rec: rec, f1: prec + rec > 0 ? 2 * prec * rec / (prec + rec) : 0, spec: spec, bal: (rec + spec) / 2 }, 3);
+    });
+  })();
+
+  /* ---------- toy data for kNN and tree ---------- */
+  function toy(seed, n) {
+    const r = S.rng(seed), a = [];
+    for (let i = 0; i < n; i++) {
+      const z1 = S.randn(r), z2 = S.randn(r);
+      a.push({ z1: z1, z2: z2, y: (z1 + z2 + 0.6 * S.randn(r)) > 0 ? 1 : 0 });
+    }
+    return a;
+  }
+  const COL = y => y ? 'var(--c2)' : 'var(--c1)';
+
+  /* ---------- kNN ---------- */
+  (function () {
+    let seed = 5;
+    const plot = VNP.plot(document.querySelector('#w-knn .plot-host'), { w: 560, h: 380, x: [-3, 3], y: [-3, 3], xlabel: 'area (standardised)', ylabel: 'smoothness (standardised)', grid: false });
+    const SD1 = 200, SD2 = 0.02;
+    VNP.widget('#w-knn', function (v, el, action) {
+      if (action === 'reseed') seed += 7;
+      const tr = toy(seed, 60), te = toy(seed + 1000, 200);
+      const w1 = v.scale ? 1 : SD1, w2 = v.scale ? 1 : SD2;
+      const k = Math.min(v.k, tr.length);
+      const pred = (a, b) => {
+        const d = tr.map(p => ({ d: (w1 * (p.z1 - a)) ** 2 + (w2 * (p.z2 - b)) ** 2, y: p.y }));
+        d.sort((u, w) => u.d - w.d);
+        let s = 0; for (let i = 0; i < k; i++) s += d[i].y;
+        return s * 2 > k ? 1 : 0;
+      };
+      plot.clear();
+      const G = 30, st = 6 / G;
+      for (let i = 0; i < G; i++) for (let j = 0; j < G; j++) {
+        const a = -3 + (i + .5) * st, b = -3 + (j + .5) * st;
+        plot.rect(-3 + i * st, -3 + j * st, -3 + (i + 1) * st, -3 + (j + 1) * st, { color: COL(pred(a, b)), opacity: .2, stroke: 'none' });
+      }
+      plot.dots(tr.map(p => [p.z1, p.z2]), { r: 4, color: (d, i) => COL(tr[i].y), opacity: .95, stroke: 'var(--ink)' });
+      const acc = set => set.filter(p => pred(p.z1, p.z2) === p.y).length / set.length;
+      VNP.out(el, { tr: acc(tr), te: acc(te) }, 3);
+    });
+  })();
+
+  /* ---------- tree ---------- */
+  (function () {
+    let seed = 5;
+    const plot = VNP.plot(document.querySelector('#w-tree .plot-host'), { w: 560, h: 380, x: [-3, 3], y: [-3, 3], xlabel: 'area (standardised)', ylabel: 'smoothness (standardised)', grid: false });
+    const gini = (idx, d) => { if (!idx.length) return 0; const p = idx.reduce((s, i) => s + d[i].y, 0) / idx.length; return 2 * p * (1 - p); };
+    function build(d, idx, depth, maxd, msl, box, leaves) {
+      const n = idx.length, p1 = idx.reduce((s, i) => s + d[i].y, 0);
+      const mk = () => { const nd = { leaf: true, y: p1 * 2 >= n && n > 0 ? 1 : 0 }; if (n === 0) nd.y = 0; leaves.push({ box: box, y: nd.y }); return nd; };
+      if (depth >= maxd || p1 === 0 || p1 === n || n < 2 * msl) return mk();
+      let best = null; const g0 = gini(idx, d);
+      ['z1', 'z2'].forEach(f => {
+        const s = idx.slice().sort((a, b) => d[a][f] - d[b][f]);
+        for (let i = msl; i <= n - msl; i++) {
+          if (i < n && d[s[i - 1]][f] === d[s[i]][f]) continue;
+          const L = s.slice(0, i), R = s.slice(i);
+          const g = (L.length * gini(L, d) + R.length * gini(R, d)) / n;
+          if (g < g0 - 1e-12 && (!best || g < best.g)) best = { g: g, f: f, t: (d[s[i - 1]][f] + d[s[i]][f]) / 2, L: L, R: R };
+        }
+      });
+      if (!best) return mk();
+      const bl = box.slice(), br = box.slice();
+      if (best.f === 'z1') { bl[2] = best.t; br[0] = best.t; } else { bl[3] = best.t; br[1] = best.t; }
+      return { f: best.f, t: best.t, l: build(d, best.L, depth + 1, maxd, msl, bl, leaves), r: build(d, best.R, depth + 1, maxd, msl, br, leaves) };
+    }
+    const walk = (nd, p) => nd.leaf ? nd.y : walk(p[nd.f] <= nd.t ? nd.l : nd.r, p);
+    VNP.widget('#w-tree', function (v, el, action) {
+      if (action === 'reseed') seed += 7;
+      const tr = toy(seed, 60), te = toy(seed + 1000, 200);
+      const leaves = [];
+      const tree = build(tr, tr.map((_, i) => i), 0, v.depth, v.msl, [-3, -3, 3, 3], leaves);
+      plot.clear();
+      leaves.forEach(l => plot.rect(l.box[0], l.box[1], l.box[2], l.box[3], { color: COL(l.y), opacity: .22, stroke: 'var(--ink-3)' }));
+      plot.dots(tr.map(p => [p.z1, p.z2]), { r: 4, color: (d, i) => COL(tr[i].y), opacity: .95, stroke: 'var(--ink)' });
+      const acc = set => set.filter(p => walk(tree, p) === p.y).length / set.length;
+      VNP.out(el, { leaves: String(leaves.length), tr: acc(tr), te: acc(te) }, 3);
+    });
+  })();
+
+  /* ---------- naive Bayes ---------- */
+  (function () {
+    const T = [['yes','single',125,'no'],['no','married',100,'no'],['no','single',70,'no'],['yes','married',120,'no'],['no','divorced',95,'yes'],['no','married',60,'no'],['yes','divorced',220,'no'],['no','single',85,'yes'],['no','married',75,'no'],['no','single',90,'yes']];
+    const cls = ['no', 'yes'];
+    const rows = c => T.filter(r => r[3] === c);
+    const mean = a => a.reduce((s, x) => s + x, 0) / a.length;
+    const vr = a => { const m = mean(a); return a.reduce((s, x) => s + (x - m) ** 2, 0) / (a.length - 1); };
+    const dens = (x, m, s2) => Math.exp(-((x - m) ** 2) / (2 * s2)) / Math.sqrt(2 * Math.PI * s2);
+    const info = {};
+    cls.forEach(c => { const r = rows(c), inc = r.map(q => q[2]); info[c] = { n: r.length, m: mean(inc), v: vr(inc), r: r }; });
+    const plot = VNP.plot(document.querySelector('#w-nb .plot-host'), { w: 600, h: 230, x: [0, 260], y: [0, 0.085], xlabel: 'income (thousands)', ylabel: 'density', yticks: 4 });
+    VNP.widget('#w-nb', function (v, el) {
+      const a = +v.alpha;
+      const sh = (col, val, c, k) => (info[c].r.filter(q => q[col] === val).length + a) / (info[c].n + a * k);
+      const sc = {};
+      cls.forEach(c => { sc[c] = (info[c].n / 10) * sh(0, v.refund, c, 2) * sh(1, v.status, c, 3) * dens(v.inc, info[c].m, info[c].v); });
+      const tot = sc.no + sc.yes;
+      plot.clear();
+      plot.fn(x => dens(x, info.no.m, info.no.v), { from: 0, to: 260, color: 'var(--c1)' });
+      plot.fn(x => dens(x, info.yes.m, info.yes.v), { from: 0, to: 260, color: 'var(--c2)' });
+      plot.vline(v.inc, { color: 'var(--ink-3)', label: 'record' });
+      plot.text(170, 0.078, 'blue: evade = no', { color: 'var(--c1)' });
+      plot.text(170, 0.07, 'orange: evade = yes', { color: 'var(--c2)' });
+      VNP.out(el, { s_no: sc.no.toExponential(3), s_yes: sc.yes.toExponential(3), p_yes: tot > 0 ? sc.yes / tot : 0, dec: tot > 0 ? (sc.yes > sc.no ? 'evade = yes' : 'evade = no') : 'undefined' }, 3);
+    });
+  })();
+
+  /* ---------- CV splitters ---------- */
+  (function () {
+    const n = 24, pos = new Set([0, 1, 2, 3, 4, 5, 12, 20]);
+    const grp = i => Math.floor(i / 4);
+    let seed = 3;
+    const plot = VNP.plot(document.querySelector('#w-cv .plot-host'), { w: 640, h: 300, x: [-0.3, n], y: [-0.2, 7.2], xlabel: 'row', xticks: 12, yticks: [], grid: false });
+    function splits(kind, k, rng) {
+      const all = Array.from({ length: n }, (_, i) => i);
+      const out = [];
+      const fromFolds = fo => fo.map(val => ({ val: val, train: all.filter(i => val.indexOf(i) < 0) }));
+      if (kind === 'time') {
+        const ts = Math.floor(n / (k + 1));
+        for (let i = 0; i < k; i++) { const s = n - (k - i) * ts; out.push({ train: all.slice(0, s), val: all.slice(s, s + ts) }); }
+        return out;
+      }
+      if (kind === 'kfold' || kind === 'kshuf') {
+        const order = kind === 'kshuf' ? S.shuffle(all.slice(), rng) : all;
+        let p = 0; const fo = [];
+        for (let f = 0; f < k; f++) { const sz = Math.floor(n / k) + (f < n % k ? 1 : 0); fo.push(order.slice(p, p + sz)); p += sz; }
+        return fromFolds(fo);
+      }
+      if (kind === 'strat') {
+        const fo = Array.from({ length: k }, () => []); let c = 0;
+        [0, 1].forEach(cl => S.shuffle(all.filter(i => (pos.has(i) ? 1 : 0) === cl), rng).forEach(i => { fo[c % k].push(i); c++; }));
+        return fromFolds(fo);
+      }
+      const kk = Math.min(k, 6), fo = Array.from({ length: kk }, () => []);
+      for (let g = 5; g >= 0; g--) {
+        let b = 0; for (let f = 1; f < kk; f++) if (fo[f].length < fo[b].length) b = f;
+        for (let i = 0; i < n; i++) if (grp(i) === g) fo[b].push(i);
+      }
+      return fromFolds(fo);
+    }
+    VNP.widget('#w-cv', function (v, el, action) {
+      if (action === 'reseed') seed += 5;
+      const sp = splits(v.kind, v.k, S.rng(seed));
+      plot.clear();
+      const gc = ['var(--c3)', 'var(--c4)', 'var(--c5)', 'var(--c6)', 'var(--c1)', 'var(--c2)'];
+      for (let i = 0; i < n; i++) plot.rect(i, -0.15, i + 0.9, 0.1, { color: gc[grp(i)], opacity: .8, stroke: 'none' });
+      const posCounts = []; let leak = 0, fut = 0;
+      sp.forEach((s, si) => {
+        const y = sp.length - si;
+        const set = {}; s.val.forEach(i => set[i] = 'v'); s.train.forEach(i => set[i] = 't');
+        for (let i = 0; i < n; i++) {
+          const t = set[i];
+          plot.rect(i, y * 0.95 + 0.2, i + 0.9, y * 0.95 + 0.9, { color: t === 'v' ? 'var(--c2)' : t === 't' ? 'var(--c1)' : 'var(--surface-2)', opacity: t ? .85 : .5, stroke: 'var(--line)' });
+          if (pos.has(i) && t) plot.dots([[i + 0.45, y * 0.95 + 0.55]], { r: 2.6, color: 'var(--surface)', opacity: 1 });
+        }
+        plot.text(-0.1, y * 0.95 + 0.45, 'split ' + (si + 1), { anchor: 'end', size: 10 });
+        posCounts.push(s.val.filter(i => pos.has(i)).length);
+        const vg = new Set(s.val.map(grp)); if (s.train.some(i => vg.has(grp(i)))) leak++;
+        if (s.train.some(i => s.val.some(j => j < i))) fut++;
+      });
+      VNP.out(el, { pos: posCounts.join(' / '), leak: leak + ' of ' + sp.length + ' folds', fut: fut + ' of ' + sp.length }, 0);
+    });
+  })();
+
+  /* ---------- grid vs random ---------- */
+  (function () {
+    let seed = 4;
+    const plot = VNP.plot(document.querySelector('#w-grid .plot-host'), { w: 520, h: 340, x: [0, 1], y: [0, 1], xlabel: 'important hyperparameter (e.g. log C, scaled)', ylabel: 'unimportant one', grid: false });
+    const f = (x, y) => 0.03 + 0.92 * Math.exp(-(((x - 0.62) / 0.07) ** 2)) * (0.85 + 0.15 * Math.exp(-(((y - 0.35) / 0.5) ** 2)));
+    VNP.widget('#w-grid', function (v, el, action) {
+      if (action === 'reseed') seed += 3;
+      const n = v.n, m = Math.max(1, Math.floor(Math.sqrt(n)));
+      plot.clear();
+      const G = 40;
+      for (let i = 0; i < G; i++) for (let j = 0; j < G; j++) plot.rect(i / G, j / G, (i + 1) / G, (j + 1) / G, { color: 'var(--c3)', opacity: f((i + .5) / G, (j + .5) / G) * .6, stroke: 'none' });
+      const grid = []; for (let i = 0; i < m; i++) for (let j = 0; j < m; j++) grid.push([(i + .5) / m, (j + .5) / m]);
+      const r = S.rng(seed), rnd = []; for (let i = 0; i < n; i++) rnd.push([r(), r()]);
+      grid.forEach(p => plot.rect(p[0] - .012, p[1] - .012, p[0] + .012, p[1] + .012, { color: 'var(--c1)', opacity: 1, stroke: 'var(--ink)' }));
+      plot.dots(rnd, { r: 3.5, color: 'var(--c2)', opacity: .9, stroke: 'var(--ink)' });
+      const best = a => a.reduce((b, p) => Math.max(b, f(p[0], p[1])), 0);
+      VNP.out(el, { g: f2(best(grid)), r: f2(best(rnd)), gv: m + ' (' + m * m + ' points)', rv: n + ' (' + n + ' points)' }, 3);
+    });
+  })();
+
+  /* ---------- leak or no leak ---------- */
+  (function () {
+    const Q = [
+      ['X_s = StandardScaler().fit_transform(X)\ncross_val_score(LogisticRegression(), X_s, y, cv=5)', true, 'The scaler learned mean and SD from every row, including the validation folds. The leak is small for a scaler (0.9758 against 0.9736 here) but it is a leak.'],
+      ['pipe = make_pipeline(StandardScaler(), LogisticRegression())\ncross_val_score(pipe, X, y, cv=5)', false, 'The pipeline is refitted on the training folds of every split, so the scaler never sees a validation row.'],
+      ['X_sel = SelectKBest(f_classif, k=20).fit_transform(X, y)\ncross_val_score(LogisticRegression(), X_sel, y, cv=5)', true, 'Feature selection looks at the labels of all rows. On noise it turned chance (0.47) into 0.86. The big leak.'],
+      ['pipe = make_pipeline(SelectKBest(f_classif, k=20), LogisticRegression())\ncross_val_score(pipe, X, y, cv=5)', false, 'Selection is inside the pipeline: refitted on each training fold. The honest score is about chance on noise.'],
+      ['sc = StandardScaler().fit(X_train)\nmodel.fit(sc.transform(X_train), y_train)\nmodel.score(sc.transform(X_test), y_test)', false, 'The scaler is fitted on the training rows only; the test rows are only transformed.'],
+      ['for k in range(1, 30):\n    scores[k] = knn(k).fit(X_train, y_train).score(X_test, y_test)\nbest_k = max(scores, key=scores.get)  # report scores[best_k]', true, 'The hyperparameter was chosen on the test set, so the reported test score is optimistic. Choose k by CV on the training rows and use the test set once.'],
+      ['X_all = X.fillna(X.mean())      # impute with the mean of all rows\nX_train, X_test, y_train, y_test = train_test_split(X_all, y)', true, 'The mean used for imputation contains the test rows. Fit the imputer on the training rows only (inside a pipeline).'],
+      ['cross_val_score(model, X, y, cv=GroupKFold(5), groups=patient_id)', false, 'GroupKFold keeps every patient in one fold, so no patient is seen in training and in validation.'],
+      ['cross_val_score(model, X_daily, y_daily, cv=KFold(5, shuffle=True))  # predict tomorrow\'s sales', true, 'A shuffled split trains on days after the validation day (temporal leakage). Use TimeSeriesSplit.'],
+      ['gs = GridSearchCV(pipe, grid, cv=5).fit(X_train, y_train)\ngs.score(X_test, y_test)', false, 'The search used only the training rows; the test set is used once on the refitted best model.']
+    ];
+    const root = document.querySelector('#w-leak');
+    let i = 0, right = 0, answered = false;
+    VNP.widget('#w-leak', function (v, el, action) {
+      const q = el.querySelector('.leak-q'), fb = el.querySelector('.leak-fb');
+      if (action === 'next') { i = (i + 1) % Q.length; answered = false; fb.textContent = 'Read the snippet, then decide.'; }
+      if ((action === 'yes' || action === 'no') && !answered) {
+        answered = true;
+        const ok = (action === 'yes') === Q[i][1];
+        if (ok) right++;
+        fb.innerHTML = (ok ? '<strong>Correct.</strong> ' : '<strong>Not quite.</strong> ') + (Q[i][1] ? 'It leaks. ' : 'No leak. ') + Q[i][2];
+      }
+      q.innerHTML = '';
+      const pre = document.createElement('pre'); pre.className = 'code'; const c = document.createElement('code'); c.textContent = Q[i][0]; pre.appendChild(c); q.appendChild(pre);
+      VNP.out(el, { score: right + ' answered right', idx: (i + 1) + ' / ' + Q.length }, 0);
+    });
+  })();
+
+});
+</script>
+</body>
+</html>
