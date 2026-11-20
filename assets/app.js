@@ -13,6 +13,16 @@
   VNP.data = window.VNP_DATA = window.VNP_DATA || {};
   VNP.pages = VNP.pages || {};
 
+  /* GTA VI theme layer: fonts, theme stylesheet and the decoration / radio script (assets/gta6.*). */
+  (function loadTheme() {
+    const head = document.head;
+    const add = (tag, attrs) => { const el = document.createElement(tag); Object.assign(el, attrs); head.append(el); return el; };
+    add('link', { rel: 'preconnect', href: 'https://fonts.gstatic.com', crossOrigin: 'anonymous' });
+    add('link', { rel: 'stylesheet', href: 'https://fonts.googleapis.com/css2?family=Anton&family=Bebas+Neue&family=Inter:wght@400;600;700&display=swap' });
+    add('link', { rel: 'stylesheet', href: ROOT + 'assets/gta6.css' });
+    add('script', { src: ROOT + 'assets/gta6.js', defer: true });
+  })();
+
   document.body.classList.add('booting');
 
   /* ------------------------------------------------------------------ helpers */

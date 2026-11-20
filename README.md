@@ -40,6 +40,19 @@ Then open <http://localhost:8000> in your browser. Stop the server with `Ctrl+C`
 In the repository settings, go to **Pages**, set the source to the `main` branch and the root folder.
 The site will be served at `https://<user>.github.io/i2ds-exam-prep/`.
 
+## Theme and radio
+
+The site wears a GTA VI–inspired theme (`assets/gta6.css`, `assets/gta6.js`, loaded by `app.js`): a sunset / neon
+palette for both light and dark mode, a car that drives along the bottom road as you scroll, scroll reveals,
+a Three.js "night drive" scene on the dashboard and a "mission passed" banner when you mark a section done.
+GSAP, Three.js and the fonts come from public CDNs; without them the site still works, just plainer.
+Animations are switched off when the system asks for reduced motion.
+
+The **Neon FM** player (bottom right) plays YouTube embeds. It starts with Rockstar's official GTA VI trailers;
+paste any YouTube or YouTube Music playlist link (for example the official soundtrack) into it to switch.
+The track and position are remembered, so it carries on when you open another page (if the browser blocks
+autoplay, tap "keep the radio playing"). YouTube embeds do not work from `file://`, so serve the folder.
+
 ## Notes
 
 - **Formulas** are rendered with KaTeX loaded from a CDN, so they need an internet connection.
